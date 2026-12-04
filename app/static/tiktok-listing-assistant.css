@@ -40,3 +40,7 @@ html:has(.listing-app){scroll-behavior:auto}
  .listing-app .search-row{grid-template-columns:minmax(0,1fr)}
  .listing-app .game-search-row{grid-template-columns:minmax(0,1fr)}
 }
+
+#assistant-log { max-height: 22rem; overflow-y: auto; overflow-wrap: anywhere; }
+#assistant-log p { margin: .5rem 0; }
+#assistant-form textarea { flex: 1 1 auto; min-width: 0; }

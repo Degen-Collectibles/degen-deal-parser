@@ -14,7 +14,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.csrf import issue_token
 from app.db import get_session
-from app.models import AppSetting, AuditLog, TikTokProduct, User
+from app.models import AppSetting, AuditLog, TikTokProduct, TikTokReturn, User
 from app.routers import tiktok_listing_assistant as routes
 from app.tiktok import listing_assistant as service
 
@@ -31,16 +31,17 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv('TIKTOK_LISTING_ASSISTANT_ENABLED', 'true')
     monkeypatch.setenv('TIKTOK_LISTING_STOCK_TRANSFERS_ENABLED', 'true')
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(engine, tables=[User.__table__, AppSetting.__table__, AuditLog.__table__, TikTokProduct.__table__])
+    SQLModel.metadata.create_all(engine, tables=[User.__table__, AppSetting.__table__, AuditLog.__table__, TikTokProduct.__table__, TikTokReturn.__table__])
     with Session(engine) as session:
         session.add(User(id=1, username='listing-test', password_hash='unused', role='admin'))
+        session.add(User(id=2, username='staff-test', password_hash='unused', role='employee'))
         session.commit()
     app = FastAPI()
     app.add_middleware(SessionMiddleware, secret_key='test-only-listing-key')
 
     @app.middleware('http')
     async def actor(request, call_next):
-        request.state.current_user = SimpleNamespace(id=1, role=request.headers.get('x-role', 'admin'), is_active=request.headers.get('x-active', 'true') == 'true')
+        request.state.current_user = SimpleNamespace(id=int(request.headers.get('x-user-id', '1')), role=request.headers.get('x-role', 'admin'), is_active=request.headers.get('x-active', 'true') == 'true')
         return await call_next(request)
 
     @app.get('/csrf')
@@ -1288,3 +1289,92 @@ def test_adjusted_base_price_keeps_both_variant_semantics(client, rip_price, exp
     d['fields'].update(fulfillment_mode='both', quantity='10', price='456.36', price_mode='5', rip_price=rip_price)
     payload = service.build_payload(d, 'AS_DRAFT', ['uploaded-image'])
     assert [s['price']['amount'] for s in payload['skus']] == ['456.36', expected]
+
+def test_employee_pilot_draft_handoff(client, monkeypatch):
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "true")
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_USER_IDS", "2,3")
+    client.headers.update({"x-role": "employee", "x-user-id": "2"})
+    assert client.get(BASE + "/drafts/truncated").status_code == 404
+    assert client.get(BASE + "/drafts/truncated", headers={"x-role": "manager"}).status_code == 404
+    draft = prepared(client)
+    draft = write(client, draft, "save", {"fields": {**draft["fields"], "duplicates_confirmed": True}})
+    assert not draft["fields"]["duplicates_confirmed"]
+    assert draft["created_by"] == 2 and not draft["fields"]["review_confirmed"]
+    url = BASE + "/drafts/" + draft["id"]
+    assert client.post(url + "/submit", json={"mode": "LISTING"}).status_code == 403
+    assert client.post(url + "/stock/confirm", json={}).status_code == 403
+    assert client.get(url, headers={"x-user-id": "3"}).status_code == 404
+    assert client.get(BASE + "/drafts", headers={"x-user-id": "3"}).json()["drafts"] == []
+    assert client.get(BASE, headers={"x-user-id": "4"}).status_code == 403
+    client.headers.update({"x-role": "manager", "x-user-id": "1"})
+    assert client.get(url).json()["id"] == draft["id"]
+    draft = write(client, draft, "save", {"fields": {**draft["fields"], "review_confirmed": True}})
+    assert draft["fields"]["review_confirmed"]
+    def simulated_shop(ctx, path, body=None):
+        if path.endswith("/listing_check"):
+            return {"check_result": "PASS"}
+        return {"id": "789", "product_id": "789", "status": "PENDING"}
+
+    with patch.object(routes, "duplicates", return_value=[{"id": "456"}]), patch.object(routes, "context", return_value={"shop_id": "shop", "shop_cipher": "cipher"}), patch.object(routes, "shop_fields", side_effect=metadata), \
+            patch.object(routes, "shop_call", side_effect=simulated_shop) as calls, \
+            patch("scripts.tiktok_backfill.upload_tiktok_product_image", return_value="image-uri"), \
+            patch("scripts.tiktok_backfill.upsert_tiktok_product_row"):
+        for confirmation in ({}, {"reviewed_duplicate_ids": ["obsolete"]}):
+            denied = client.post(url + "/submit", json={"mode": "LISTING", "version": draft["version"], **confirmation})
+            assert denied.status_code == 422
+        calls.assert_not_called()
+        for _ in range(2):
+            result = write(client, draft, "submit", {"mode": "LISTING", "reviewed_duplicate_ids": ["456"]})
+            assert result["duplicate_review"] == {"manager_id": 1, "product_ids": ["456"]}
+            assert result["product_id"] == "789"
+        assert sum(call.args[1] == "/product/202309/products" for call in calls.call_args_list) == 1
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "false")
+    assert client.get(url, headers={"x-role": "employee", "x-user-id": "2"}).status_code == 403
+
+
+def test_employee_refund_batch(client, monkeypatch):
+    from datetime import timedelta
+    from app.models import utcnow
+
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "true")
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_USER_IDS", "1")
+    now = utcnow()
+    session_generator = client.app.dependency_overrides[get_session]()
+    with next(session_generator) as session:
+        session.add(AuditLog(action="tiktok.refunds.sync_ok", created_at=now))
+        for case, amount, age in [("R01", "7.25", 0), ("R02", None, 50)]:
+            session.add(TikTokReturn(record_key="return:" + case, external_id=case,
+                kind="return", order_id="O99", status="RETURN_OR_REFUND_REQUEST_PENDING",
+                request_type="PARTIAL_REFUND", currency="USD", refund_total=float(amount or 0),
+                raw_json=json.dumps({"refund_amount": {"refund_total": amount}}),
+                update_time=now - timedelta(days=age), synced_at=now - timedelta(days=age)))
+        session.add(TikTokReturn(record_key="cancellation:C03", external_id="C03", kind="cancellation",
+            order_id="O88", status="CANCELLATION_REQUEST_COMPLETE", currency="USD", refund_total=5.43,
+            raw_json='{"refund_amount":{"refund_total":"5.43"}}', synced_at=now))
+        session.commit()
+    session_generator.close()
+    url = BASE + "/refund-status"
+    client.headers["x-role"] = "employee"
+    response = client.post(url, json={"ids": ["O99", "R01", "O00", "O99", "O88", "C03"]})
+    assert response.status_code == 200
+    result = response.json()["matches"]
+    assert [row["case_id"] for row in result["O99"]] == ["R01", "R02"]
+    assert result["O99"][1]["outside_lookback"] and not result["O99"][1]["stale"]
+    assert result["O99"][1]["amount"] is None
+    assert response.json()["sync"]["state"] == "current"
+    assert result["O88"] == result["C03"]
+    assert result["O88"][0]["kind"] == "cancellation" and result["O88"][0]["amount"] == 5.43
+    assert result["R01"][0]["amount"] == 7.25 and not result["R01"][0]["stale"]
+    assert result["O00"] == []
+    assert client.post(url, json={"ids": ["R01"] * 51}).status_code == 422
+    assert client.post(url, json={"ids": ["R01"]}, headers={"x-user-id": "4"}).status_code == 403
+    assert client.post(url, json={"ids": ["R01"]}, headers={"X-CSRF-Token": ""}).status_code == 403
+
+    session_generator = client.app.dependency_overrides[get_session]()
+    with next(session_generator) as session:
+        session.add(AuditLog(action="tiktok.refunds.sync_failed", created_at=now + timedelta(seconds=1)))
+        session.commit()
+    session_generator.close()
+    result = client.post(url, json={"ids": ["O00", "O88"]}).json()
+    assert result["sync"]["state"] == "failed" and result["sync"]["last_success"]
+    assert result["matches"]["O00"] == [] and result["matches"]["O88"][0]["stale"]

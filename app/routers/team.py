@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from .. import permissions as perms
+from ..tiktok.employee_access import allowed as tiktok_employee_allowed
 from ..auth import (
     BadCurrentPasswordError,
     LoginRateLimitedError,
@@ -844,6 +845,7 @@ def _nav_context(session: Session, user: User) -> dict:
         "nav_items": nav,
         "admin_nav_items": admin_nav,
         "tools_nav_items": ops_nav,
+        "tiktok_employee_allowed": tiktok_employee_allowed(user),
         "schedule_href": schedule_href,
         "can_edit_schedule": can_edit_schedule,
         "inbox_kinds": inbox_kinds,

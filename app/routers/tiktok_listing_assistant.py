@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+from datetime import timedelta, timezone
 from difflib import SequenceMatcher
 
 import httpx
@@ -14,8 +16,11 @@ from sqlmodel import Session, select
 
 from ..csrf import CSRFProtectedRoute, issue_token
 from ..db import get_session
-from ..models import AppSetting, TikTokProduct
+from ..config import get_settings
+from ..models import AppSetting, AuditLog, TikTokProduct, TikTokReturn, utcnow
 from ..shared import get_request_user, templates
+from ..tiktok.tiktok_finance import refund_sync_health
+from ..tiktok import employee_access
 from ..tiktok import listing_assistant as service
 from ..tiktok import listing_defaults as defaults
 from ..tiktok import listing_games as games
@@ -39,13 +44,39 @@ def validate_listing(ctx, payload):
     return result
 
 
-def authorized(request: Request):
+def listing_user(request: Request):
     if os.environ.get("TIKTOK_LISTING_ASSISTANT_ENABLED", "true").lower() in {"0", "false", "off"}:
         raise HTTPException(404, "Listing assistant is disabled.")
     user = getattr(request.state, "current_user", None) or get_request_user(request)
-    if not user or not user.is_active or user.role not in {"admin", "manager"}:
-        raise HTTPException(403, "Only admins and managers can prepare or submit listings.")
+    if not user or not user.is_active:
+        raise HTTPException(403, "An active Degen account is required.")
     request.state.current_user = user
+    return user
+
+
+def authorized(request: Request):
+    user = listing_user(request)
+    if not employee_access.manager(user):
+        raise HTTPException(403, "Manager access required.")
+    return user
+
+
+def preparer(request: Request, session: Session = Depends(get_session)):
+    user = listing_user(request)
+    manager = employee_access.manager(user)
+    if not manager and not employee_access.allowed(user):
+        raise HTTPException(403, "Listing preparation access required.")
+    draft_id = request.path_params.get("draft_id")
+    if draft_id:
+        try:
+            if manager:
+                service.draft_key(draft_id)  # Validate handoff links before loading the editor.
+            else:
+                draft, _ = service.load_draft(session, draft_id)
+                if draft.get("created_by") != user.id:
+                    raise LookupError("Listing draft not found.")
+        except (ValueError, LookupError):
+            raise HTTPException(404, "Listing draft not found.")
     return user
 
 
@@ -132,17 +163,59 @@ def duplicates(session, name):
 
 
 @router.get("")
-def page(request: Request, user=Depends(authorized)):
+def page(request: Request, user=Depends(preparer)):
     return templates.TemplateResponse(request, "tiktok_listing_assistant.html", {
         "current_user": user, "csrf_token": issue_token(request), "title": "Photo to listing",
         "preview_mode": getattr(request.state, "listing_preview", False),
-        "stock_transfers_enabled": stock_transfers_enabled(),
+        "stock_transfers_enabled": employee_access.manager(user) and stock_transfers_enabled(),
+        "employee_assistant": employee_access.allowed(user),
         "listing_games": [name for name, _ in games.PRIMARY_GAMES],
     })
 
 
+@router.post("/refund-status")
+def refund_status(body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
+    if not employee_access.allowed(user):
+        raise HTTPException(404, "Employee assistant is disabled.")
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or any(
+        not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) for value in ids
+    ):
+        raise HTTPException(422, "Enter 1-50 order or return IDs.")
+    ids = list(dict.fromkeys(ids))
+    rows = session.exec(select(TikTokReturn).where(
+        TikTokReturn.kind.in_(("return", "cancellation")),
+        TikTokReturn.external_id.in_(ids) | TikTokReturn.order_id.in_(ids),
+    ).order_by(TikTokReturn.update_time.desc().nulls_last(), TikTokReturn.record_key)).all()
+    matches = {value: [] for value in ids}
+    now = utcnow()
+    health = refund_sync_health(session, now)
+    lookback = timedelta(days=max(1, get_settings().tiktok_finance_sync_lookback_days))
+    for row in rows:
+        synced = row.synced_at.replace(tzinfo=timezone.utc)
+        updated = row.update_time.replace(tzinfo=timezone.utc) if row.update_time else None
+        # Older imports defaulted missing amounts to zero. Only report an amount
+        # when TikTok supplied it in the source record.
+        try:
+            source = json.loads(row.raw_json)
+            reported = (source.get("refund_amount") or {}).get("refund_total")
+        except (AttributeError, TypeError, ValueError):
+            reported = None
+        case = {"kind": row.kind, "case_id": row.external_id, "order_id": row.order_id, "status": row.status,
+                "request_type": row.request_type, "amount": row.refund_total if reported not in (None, "") else None,
+                "currency": row.currency, "updated": updated, "synced": synced, "stale": health["state"] != "current",
+                "outside_lookback": (updated or synced) < now - lookback}
+        for value in {row.order_id, row.external_id}:
+            if value in matches:
+                matches[value].append(case)
+    session.add(AuditLog(actor_user_id=user.id, action="tiktok.refunds.lookup",
+                         details_json=json.dumps({"requested_ids": ids, "matched_cases": len(rows)})))
+    session.commit()
+    return {"matches": matches, "sync": health}
+
+
 @router.get("/games")
-def search_games(q: str = "", user=Depends(authorized)):
+def search_games(q: str = "", user=Depends(preparer)):
     try:
         return games.search(q.strip())
     except Exception as exc:
@@ -150,16 +223,18 @@ def search_games(q: str = "", user=Depends(authorized)):
 
 
 @router.get("/drafts")
-def list_drafts(user=Depends(authorized), session: Session = Depends(get_session)):
+def list_drafts(user=Depends(preparer), session: Session = Depends(get_session)):
     rows = session.exec(select(AppSetting).where(AppSetting.key.startswith(service.PREFIX, autoescape=True))).all()
     drafts = [json.loads(row.value) for row in rows]
+    if not employee_access.manager(user):
+        drafts = [draft for draft in drafts if draft.get("created_by") == user.id]
     return {"drafts": [{"id": d["id"], "title": d["fields"].get("title") or d["fields"].get("product_name") or "Untitled sealed product",
                         "status": d["status"], "updated_at": d["updated_at"]}
                        for d in sorted(drafts, key=lambda d: d["updated_at"], reverse=True)[:50]]}
 
 
 @router.get("/packaging")
-def packaging(user=Depends(authorized), session: Session = Depends(get_session)):
+def packaging(user=Depends(preparer), session: Session = Depends(get_session)):
     rows = session.exec(select(AppSetting).where(AppSetting.key.startswith("tiktok_listing_packaging:", autoescape=True))).all()
     return {"presets": [json.loads(row.value) for row in rows]}
 
@@ -181,12 +256,12 @@ def save_packaging(body: dict, user=Depends(authorized), session: Session = Depe
 
 
 @router.post("/drafts")
-def new_draft(user=Depends(authorized), session: Session = Depends(get_session)):
+def new_draft(user=Depends(preparer), session: Session = Depends(get_session)):
     return public(service.create_draft(session, user.id))
 
 
 @router.get("/drafts/{draft_id}")
-def get_draft(draft_id: str, user=Depends(authorized), session: Session = Depends(get_session)):
+def get_draft(draft_id: str, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = service.load_draft(session, draft_id)
         from ..tiktok.listing_jobs import expire_job
@@ -198,7 +273,7 @@ def get_draft(draft_id: str, user=Depends(authorized), session: Session = Depend
 
 
 @router.get("/drafts/{draft_id}/images/{kind}")
-def image(draft_id: str, kind: str, user=Depends(authorized), session: Session = Depends(get_session)):
+def image(draft_id: str, kind: str, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, _ = service.load_draft(session, draft_id)
         return Response(service.read_asset(draft["assets"][kind]), media_type="image/png", headers={"Cache-Control": "private, no-store"})
@@ -207,7 +282,7 @@ def image(draft_id: str, kind: str, user=Depends(authorized), session: Session =
 
 
 @router.post("/drafts/{draft_id}/photo")
-async def photo(draft_id: str, request: Request, file: UploadFile = File(...), user=Depends(authorized), session: Session = Depends(get_session)):
+async def photo(draft_id: str, request: Request, file: UploadFile = File(...), user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         form = await request.form()
         draft, previous = editable(session, draft_id, int(form.get("version", 0)))
@@ -227,7 +302,7 @@ async def photo(draft_id: str, request: Request, file: UploadFile = File(...), u
 
 
 @router.post("/drafts/{draft_id}/search")
-async def search(draft_id: str, body: dict, user=Depends(authorized), session: Session = Depends(get_session)):
+async def search(draft_id: str, body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get("version"))
         query = str(body.get("query", "")).strip()
@@ -256,7 +331,7 @@ async def search(draft_id: str, body: dict, user=Depends(authorized), session: S
 
 
 @router.post("/drafts/{draft_id}/select")
-def select_product(draft_id: str, body: dict, user=Depends(authorized), session: Session = Depends(get_session)):
+def select_product(draft_id: str, body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get("version"))
         index = body.get("index")
@@ -289,7 +364,7 @@ def select_product(draft_id: str, body: dict, user=Depends(authorized), session:
 
 
 @router.post('/drafts/{draft_id}/autofill')
-def autofill(draft_id: str, body: dict, user=Depends(authorized), session: Session = Depends(get_session)):
+def autofill(draft_id: str, body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get('version'))
         product = draft.get('selected_product') or {}
@@ -345,7 +420,7 @@ def autofill(draft_id: str, body: dict, user=Depends(authorized), session: Sessi
 
 
 @router.post("/drafts/{draft_id}/source")
-async def upload_source(draft_id: str, request: Request, file: UploadFile = File(...), user=Depends(authorized), session: Session = Depends(get_session)):
+async def upload_source(draft_id: str, request: Request, file: UploadFile = File(...), user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         form = await request.form()
         draft, previous = editable(session, draft_id, int(form.get("version", 0)))
@@ -368,7 +443,7 @@ BOOL_FIELDS = {"product_confirmed", "image_confirmed", "shipping_confirmed", "re
 
 
 @router.post("/drafts/{draft_id}/save")
-def save(draft_id: str, body: dict, user=Depends(authorized), session: Session = Depends(get_session)):
+def save(draft_id: str, body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get("version"))
         fields = body.get("fields")
@@ -453,6 +528,10 @@ def save(draft_id: str, body: dict, user=Depends(authorized), session: Session =
         if clean.get("category_id", old.get("category_id")) != old.get("category_id"):
             clean["attributes"] = {}
             draft.pop('shop_metadata', None)
+        # Duplicate approval is a manager decision for this submission only.
+        clean["duplicates_confirmed"] = False
+        if not employee_access.manager(user):
+            clean["review_confirmed"] = False
         draft["fields"].update(clean)
         draft['missing_defaults'] = defaults.missing_fields(draft['fields'], draft.get('shop_metadata', {}))
         draft["duplicates"] = duplicates(session, draft["fields"].get("product_name", ""))
@@ -462,7 +541,7 @@ def save(draft_id: str, body: dict, user=Depends(authorized), session: Session =
 
 
 @router.post("/drafts/{draft_id}/design", status_code=202)
-def design(draft_id: str, body: dict, background_tasks: BackgroundTasks, user=Depends(authorized), session: Session = Depends(get_session)):
+def design(draft_id: str, body: dict, background_tasks: BackgroundTasks, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get("version"))
         if not draft["assets"].get("source"):
@@ -496,7 +575,7 @@ def design(draft_id: str, body: dict, background_tasks: BackgroundTasks, user=De
 
 
 @router.post('/drafts/{draft_id}/restore-image')
-def restore_image(draft_id: str, body: dict, user=Depends(authorized), session: Session = Depends(get_session)):
+def restore_image(draft_id: str, body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get('version'))
         key = body.get('key')
@@ -528,7 +607,7 @@ def available_categories(categories):
 
 
 @router.post('/drafts/{draft_id}/use-source-image')
-def use_source_image(draft_id: str, body: dict, user=Depends(authorized), session: Session = Depends(get_session)):
+def use_source_image(draft_id: str, body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get('version'))
         if not draft['assets'].get('source'):
@@ -544,7 +623,7 @@ def use_source_image(draft_id: str, body: dict, user=Depends(authorized), sessio
 
 
 @router.get("/shop-fields")
-def shop_fields(category_id: str = "", user=Depends(authorized), session: Session = Depends(get_session)):
+def shop_fields(category_id: str = "", user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         ctx = context(session)
         categories = shop_call(ctx, "/product/202309/categories").get("categories", [])
@@ -560,7 +639,7 @@ def shop_fields(category_id: str = "", user=Depends(authorized), session: Sessio
 
 
 @router.post('/drafts/{draft_id}/shop-fields')
-def draft_shop_fields(draft_id: str, body: dict, user=Depends(authorized), session: Session = Depends(get_session)):
+def draft_shop_fields(draft_id: str, body: dict, user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         draft, previous = editable(session, draft_id, body.get('version'))
         category = str(draft['fields'].get('category_id') or '')
@@ -580,7 +659,7 @@ def draft_shop_fields(draft_id: str, body: dict, user=Depends(authorized), sessi
 
 
 @router.get("/brands")
-def brands(q: str = "", category_id: str = "", user=Depends(authorized), session: Session = Depends(get_session)):
+def brands(q: str = "", category_id: str = "", user=Depends(preparer), session: Session = Depends(get_session)):
     try:
         if not 1 <= len(q.strip()) <= 100:
             raise ValueError("Enter a brand name to search.")
@@ -604,7 +683,9 @@ def submit(draft_id: str, body: dict, user=Depends(authorized), session: Session
         from uuid import uuid4
         draft["submission_key"] = str(uuid4())
         payload = service.build_payload(draft, mode, ["preflight"])
-        if duplicates(session, draft["fields"].get("product_name", "")) and not draft["fields"].get("duplicates_confirmed"):
+        matches = duplicates(session, draft["fields"].get("product_name", ""))
+        match_ids = sorted(match["id"] for match in matches)
+        if match_ids and body.get("reviewed_duplicate_ids") != match_ids:
             raise ValueError("Review the matching listings and confirm a separate listing is intended.")
         ctx = context(session)
         metadata = shop_fields(payload["category_id"], user, session)
@@ -621,6 +702,7 @@ def submit(draft_id: str, body: dict, user=Depends(authorized), session: Session
                 match = next((v for v in attr.get("values", []) if v.get("name") == value), None)
                 mapped_attrs.append({"id": str(attr["id"]), "values": [{"id": str(match["id"])} if match else {"name": value}]})
         payload["product_attributes"] = mapped_attrs
+        draft["duplicate_review"] = {"manager_id": user.id, "product_ids": match_ids}
         draft["status"] = "submitting"
         draft["submitted_mode"] = mode
         service.save_draft(session, draft, previous, user.id, "submission_started")
