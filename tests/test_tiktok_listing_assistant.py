@@ -1378,3 +1378,47 @@ def test_employee_refund_batch(client, monkeypatch):
     result = client.post(url, json={"ids": ["O00", "O88"]}).json()
     assert result["sync"]["state"] == "failed" and result["sync"]["last_success"]
     assert result["matches"]["O00"] == [] and result["matches"]["O88"][0]["stale"]
+
+
+def test_manager_chat_context_authorization_and_draft_retry(client, monkeypatch):
+    from uuid import uuid4
+    from contextlib import contextmanager
+    from app.tiktok import shop_chat
+
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "true")
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_USER_IDS", "2")
+    monkeypatch.setattr(shop_chat.rate_limit, "check", lambda *a, **kw: True)
+    cid = str(uuid4())
+    body = {"conversation": cid, "message": "Find the product", "request_id": str(uuid4()), "version": 0}
+    address = BASE + "/chat"
+    with patch.object(shop_chat, "get_ai_client"), patch.object(shop_chat, "run_chat_turn") as model:
+        def run(**kwargs):
+            runner = kwargs["runner"]
+            assert not runner.db.in_transaction()
+            assert "error" in runner.call_tool("publish", {})
+            if kwargs["messages"][-1]["content"] == "Find the product":
+                runner.call_tool("products", {"search": "Pikachu"})
+                return "Pikachu box", []
+            assert "Pikachu box" in kwargs["messages"][-2]["content"]
+            assert "Prior shop tool observations" in kwargs["messages"][-2]["content"]
+            runner.call_tool("prepare_draft", {"product_name": "Pikachu box"})
+            return "Draft ready", []
+        model.side_effect = run
+        assert client.post(address, json=body, headers={"x-user-id": "2", "x-role": "employee"}).status_code == 403
+        assert client.post(address, json=body, headers={"x-role":"manager"}).json()["version"] == 1
+        body.update(version=1, request_id=str(uuid4()), message="Draft that one")
+        result = client.post(address, json=body).json()
+        turn = result["turns"][-1]
+        assert "evidence" not in turn
+        assert client.get(BASE + "/drafts/" + turn["draft_id"]).json()["fields"]["product_name"] == "Pikachu box"
+        assert client.post(address, json=body).json() == result
+        assert model.call_count == 2
+        dependency = client.app.dependency_overrides[get_session]
+        with contextmanager(dependency)() as db:
+            audits = db.exec(select(AuditLog).where(AuditLog.action == "tiktok.chat.turn")).all()
+            assert len(audits) == 2
+            assert {json.loads(row.details_json)["calls"][0]["tool"] for row in audits} == {"products", "prepare_draft"}
+        assert client.get(address + "/" + cid, headers={"x-role":"manager", "x-user-id":"2"}).json()["turns"] == []
+        assert client.post(address, json=dict(body, request_id=str(uuid4()))).status_code == 409
+        monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "false")
+        assert client.post(address, json=body).status_code == 404

@@ -11,18 +11,21 @@
 {% set staff_drafting = employee_assistant and current_user.role not in ('admin','manager') %}
 <main class="listing-app">
   {% if preview_mode %}<p class="badge">Local demo · {% if listing_preview_live_ai|default(false) %}Live AI · TikTok submission simulated{% else %}AI and TikTok submissions are simulated{% endif %}</p>{% endif %}
-  <header class="listing-header"><div><p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p><h1>{{ 'TikTok assistant' if employee_assistant else 'Photo to listing' }}</h1>{% if not employee_assistant %}<p class="muted">A clean product image. Your Degen style. Ready for review.</p>{% endif %}</div>{% if not employee_assistant %}<span class="badge">Admin & manager</span>{% endif %}</header>
+  <header class="listing-header"><div>{% if not manager_chat %}<p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p>{% endif %}<h1>{{ 'TikTok assistant' if employee_assistant else 'Photo to listing' }}</h1>{% if not employee_assistant %}<p class="muted">A clean product image. Your Degen style. Ready for review.</p>{% endif %}</div>{% if not employee_assistant %}<span class="badge">Admin & manager</span>{% endif %}</header>
 {% if employee_assistant %}
-  <section class="panel" aria-label="Employee assistant">
+  <section class="panel{% if manager_chat %} shop-chat{% endif %}" aria-label="TikTok shop chat">
+    {% if manager_chat %}<div class="chat-tools"><button type="button" id="chat-new" class="quiet">New chat</button></div>
+    <div id="chat-starters"><button type="button">How did our latest stream do?</button><button type="button">Which refunds need attention?</button><button type="button">What sold best this week?</button></div>{% endif %}
     <div id="assistant-log" role="log" aria-live="polite"></div>
     <form id="assistant-form">
-      <label for="assistant-message">Ask about refunds or prepare a sealed listing</label>
-      <div class="actions"><textarea id="assistant-message" rows="2" maxlength="3500" required placeholder="Make a listing for … or paste order IDs to check refunds"></textarea><button class="primary">Send</button></div>
+      <label for="assistant-message">{{ 'Message the shop assistant' if manager_chat else 'Ask about refunds or prepare a sealed listing' }}</label>
+      <div class="actions"><textarea id="assistant-message" rows="2" maxlength="3500" required placeholder="{{ 'How did last night’s stream do?' if manager_chat else 'Make a listing for … or paste order IDs to check refunds' }}"></textarea><button class="primary">Send</button></div>
     </form>
   </section>
   {% endif %}
 <div id="notice" role="status" aria-live="polite" hidden></div>
 <div id="image-recovery" hidden><button type="button" id="retry-image">Try again</button> <button type="button" id="change-image">Change image/details</button></div>
+  {% if manager_chat %}<details id="listing-editor"><summary>Listing drafts and editor</summary>{% endif %}
   <section id="draft-picker" class="panel">
     <div class="section-head"><div><h2>Start with a product</h2><p class="muted">Take a photo or find a sealed product by name.</p></div><button id="new-draft" class="primary">New listing</button></div>
     <div id="draft-list" class="draft-list"></div>
@@ -94,7 +97,8 @@
       <div id="stock-transfer" hidden><h3>Move sealed stock to Live Rip</h3><p>Pause the listing in TikTok Seller Center first. Keep it paused until the transfer is verified, and avoid editing stock elsewhere during the transfer.</p><button id="refresh-stock">Refresh available stock</button><p id="stock-counts" role="status"></p><label>Units to move<input id="transfer-amount" type="number" min="1" step="1"></label><button id="preview-transfer">Preview transfer</button><p id="transfer-summary" role="status"></p><button id="confirm-transfer" hidden>Confirm stock transfer</button><button id="reconcile-transfer" hidden>Check transfer outcome</button></div>
     </section>
   </div>
+{% if manager_chat %}</details>{% endif %}
 </main>
-<script id="listing-config" type="application/json">{{ {"csrf": csrf_token}|tojson }}</script>
+<script id="listing-config" type="application/json">{{ {"csrf": csrf_token, "managerChat": manager_chat|default(false), "userId": current_user.id|default(0)}|tojson }}</script>
 <script src="/static/tiktok-listing-assistant.js" defer></script>
 </body></html>
