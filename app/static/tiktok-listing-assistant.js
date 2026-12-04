@@ -68,6 +68,9 @@
     const response = await fetch(base + path, {method: method || (body ? 'POST' : 'GET'),
       headers: {'X-CSRF-Token': csrf, ...(!upload && body ? {'Content-Type': 'application/json'} : {})},
       body: body ? (upload ? body : JSON.stringify(body)) : undefined});
+    if (!response.headers.get('content-type')?.includes('json') && !response.ok) {
+      throw new Error('The request did not finish. Reload the conversation or try again.');
+    }
     const result = await response.json();
     if (!response.ok) {
       const error = new Error(typeof result.detail === 'string' ? result.detail : result.detail?.message || 'Unable to complete this step. Check the fields and try again.');
@@ -405,6 +408,7 @@
     const log = $('assistant-log');
     log.append(line);
     log.scrollTop = log.scrollHeight;
+    return line;
   }
   async function showRefunds(ids, pendingOnly) {
     const {matches, sync} = await api('/refund-status', {ids});
@@ -517,6 +521,72 @@
     }
     say('Ask me to make a listing for a sealed product or check refunds by order or return ID.');
   }
+  const conversationKey = 'degen-shop-chat-' + config.userId;
+  let conversation, chatVersion = 0, retryTurn = null;
+  function newConversation() {
+    conversation = crypto.randomUUID();
+    sessionStorage.setItem(conversationKey, conversation);
+    chatVersion = 0;
+    retryTurn = null;
+    $('chat-starters').hidden = false;
+    $('assistant-message').value = '';
+    $('assistant-log').replaceChildren();
+  }
+  function renderChat(state) {
+    $('chat-starters').hidden = state.turns.length > 0;
+    $('assistant-log').replaceChildren();
+    for (const turn of state.turns) {
+      say('You: ' + turn.question).classList.add('chat-question');
+      const line = say(turn.answer, turn.draft_id);
+      const textNode = line.firstChild;
+      if (textNode?.nodeType === Node.TEXT_NODE) {
+        const parts = turn.answer.split(/(\*\*[^*]+\*\*)/g);
+        textNode.replaceWith(...parts.map(part => {
+          if (!part.startsWith('**') || !part.endsWith('**')) return part;
+          const strong = document.createElement('strong');
+          strong.textContent = part.slice(2, -2);
+          return strong;
+        }));
+      }
+      for (const [label, url] of Object.entries(turn.sources || {})) {
+        const link = document.createElement('a');
+        link.href = url;
+        link.textContent = label;
+        line.append(' · ', link);
+      }
+    }
+    chatVersion = state.version;
+  }
+  async function askManager(message) {
+    const input = $('assistant-message');
+    if (retryTurn?.message !== message) {
+      retryTurn = {conversation, version: chatVersion, request_id: crypto.randomUUID(), message};
+    }
+    say('You: ' + message).classList.add('chat-question');
+    try {
+      renderChat(await api('/chat', retryTurn));
+      retryTurn = null;
+    } catch (error) {
+      input.value = message;
+      const state = await api('/chat/' + conversation);
+      renderChat(state);
+      if (state.last_request === retryTurn.request_id) {
+        input.value = '';
+        retryTurn = null;
+        return;
+      }
+      if (state.version !== retryTurn.version) retryTurn = null;
+      throw error;
+    }
+  }
+  if (config.managerChat) {
+    $('chat-new').onclick = newConversation;
+    for (const prompt of $('chat-starters').querySelectorAll('button')) {
+      prompt.onclick = () => { $('assistant-message').value = prompt.textContent; assistantForm.requestSubmit(); };
+    }
+    conversation = sessionStorage.getItem(conversationKey);
+    if (!conversation) newConversation();
+  }
   if (assistantForm) $('assistant-message').onkeydown = event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -528,15 +598,22 @@
     const input = $('assistant-message'), message = input.value.trim();
     if (!message || busy) return;
     input.value = '';
-    say('You: ' + message);
-    task(() => answer(message));
+    if (config.managerChat) task(() => askManager(message));
+    else { say('You: ' + message); task(() => answer(message)); }
   };
   task(async () => {
+    let historyError;
+    if (config.managerChat) {
+      try { renderChat(await api('/chat/' + conversation)); }
+      catch (error) { historyError = error; }
+    }
     await list(); await loadPresets();
     const id = new URLSearchParams(location.search).get('draft');
     if (id) {
+      if ($('listing-editor')) $('listing-editor').open = true;
       hydrate(await api('/drafts/' + encodeURIComponent(id)));
       step(draft.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1);
     }
+    if (historyError) throw historyError;
   });
 })();

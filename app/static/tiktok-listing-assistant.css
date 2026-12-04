@@ -44,3 +44,15 @@ html:has(.listing-app){scroll-behavior:auto}
 #assistant-log { max-height: 22rem; overflow-y: auto; overflow-wrap: anywhere; }
 #assistant-log p { margin: .5rem 0; }
 #assistant-form textarea { flex: 1 1 auto; min-width: 0; }
+
+#listing-editor > summary {cursor:pointer; padding:1rem; font-weight:600}
+.chat-tools {display:flex; justify-content:flex-end}
+.shop-chat #assistant-log {max-height:55vh; scrollbar-gutter:stable}
+.shop-chat #assistant-log p {padding:.8rem 1rem; max-width:75ch}
+.shop-chat #assistant-log .chat-question {margin-left:auto; width:fit-content; background:#202a3c; border-radius:12px}
+.shop-chat #assistant-form .actions {margin:0; padding-top:.5rem; align-items:flex-end; border:0}
+.shop-chat #assistant-form textarea {flex:1 1 14rem; margin:0}
+#chat-starters {display:flex; flex-wrap:wrap; gap:.6rem; margin:1rem 0 1.5rem}
+#chat-starters[hidden] {display:none}
+#assistant-log p {white-space:pre-wrap; overflow-wrap:anywhere}
+#assistant-log .chat-question {font-weight:600}

@@ -6,6 +6,7 @@ import json
 import os
 import re
 from datetime import timedelta, timezone
+from uuid import UUID
 from difflib import SequenceMatcher
 
 import httpx
@@ -20,7 +21,7 @@ from ..config import get_settings
 from ..models import AppSetting, AuditLog, TikTokProduct, TikTokReturn, utcnow
 from ..shared import get_request_user, templates
 from ..tiktok.tiktok_finance import refund_sync_health
-from ..tiktok import employee_access
+from ..tiktok import employee_access, shop_chat
 from ..tiktok import listing_assistant as service
 from ..tiktok import listing_defaults as defaults
 from ..tiktok import listing_games as games
@@ -169,8 +170,30 @@ def page(request: Request, user=Depends(preparer)):
         "preview_mode": getattr(request.state, "listing_preview", False),
         "stock_transfers_enabled": employee_access.manager(user) and stock_transfers_enabled(),
         "employee_assistant": employee_access.allowed(user),
+        "manager_chat": manager_chat_enabled(user),
         "listing_games": [name for name, _ in games.PRIMARY_GAMES],
     })
+
+
+def manager_chat_enabled(user):
+    return (employee_access.allowed(user) and employee_access.manager(user)
+            and os.getenv("TIKTOK_MANAGER_CHAT_ENABLED", "true").lower() not in {"0", "false", "off"})
+
+
+def chat_manager(user=Depends(authorized)):
+    if not manager_chat_enabled(user):
+        raise HTTPException(404, "Shop chat is disabled.")
+    return user
+
+
+@router.get("/chat/{conversation}")
+def chat_history(conversation: UUID, user=Depends(chat_manager), session: Session = Depends(get_session)):
+    return shop_chat.visible(shop_chat.transcript(session, user.id, conversation))
+
+
+@router.post("/chat")
+def manager_chat(body: shop_chat.Turn, user=Depends(chat_manager), session: Session = Depends(get_session)):
+    return shop_chat.visible(shop_chat.respond(session, user.id, body))
 
 
 @router.post("/refund-status")
