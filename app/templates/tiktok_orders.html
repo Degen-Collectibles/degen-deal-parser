@@ -467,6 +467,7 @@
 
     <script>
         const _baselineTotal = {{ unfiltered_total }};
+        const baselineReceipt = {{ latest_received_at|default(none)|tojson }};
         const _baselineLatestUpdatedAt = {{ latest_updated_at|tojson }};
 
         function _userIsInteracting() {
@@ -485,7 +486,7 @@
                     data.latest_updated_at &&
                     (!_baselineLatestUpdatedAt || data.latest_updated_at > _baselineLatestUpdatedAt)
                 );
-                if (hasNewRows || hasNewUpdates) {
+                if (hasNewRows || hasNewUpdates || data.latest_received_at !== baselineReceipt) {
                     if (!_userIsInteracting()) {
                         location.reload();
                     }

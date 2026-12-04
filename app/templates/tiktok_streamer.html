@@ -2103,7 +2103,6 @@
         try { _surpriseSets = JSON.parse({{ surprise_sets_json|tojson }}); } catch (e) {}
         var _surpriseSetsScopeLabel = {{ surprise_sets_scope_label|tojson }};
         var _openSurpriseSetIds = new Set();
-        var _knownIds = new Set(_orders.map(function(o) { return o.tiktok_order_id; }));
         var _muted = false;
         var _audioCtx = null;
         var _liveAnalytics = {};
@@ -2607,9 +2606,14 @@
         }
 
         function refundLabel(order) {
-            var s = (order.order_status || order.financial_status || 'refund').toLowerCase().trim();
-            if (s.indexOf('cancel') >= 0) return 'CANCELLED';
-            if (s.indexOf('partial') >= 0) return 'PARTIAL REFUND';
+            var s = [order.order_status, order.financial_status].map(function(v) {
+                return (v || '').toLowerCase().trim();
+            }).filter(function(v) { return REFUND_STATUSES.has(v); });
+            if (s.some(function(v) { return ['cancelled','canceled','cancel'].includes(v); })) return 'CANCELLED';
+            if (s.includes('refund_complete') || s.includes('refunded')) return 'REFUNDED';
+            if (s.includes('partially_refunded')) return 'PARTIAL REFUND';
+            if (s.some(function(v) { return v.includes('cancel'); })) return 'CANCELLATION REQUESTED';
+            if (s.some(function(v) { return v.includes('request'); })) return 'RETURN / REFUND REQUESTED';
             return 'REFUND';
         }
 
@@ -2851,27 +2855,7 @@
         function clearVisibleOrders() {
             _orders = [];
             window.__streamerOrders = _orders;
-            _knownIds.clear();
             list.innerHTML = '';
-        }
-
-        function reconcileVisibleOrderIds(currentOrderIds) {
-            if (!Array.isArray(currentOrderIds)) return false;
-            var scopedIds = new Set(currentOrderIds.map(function(id) { return String(id); }));
-            var beforeLen = _orders.length;
-            if (scopedIds.size === 0) {
-                if (beforeLen > 0) {
-                    clearVisibleOrders();
-                    return true;
-                }
-                return false;
-            }
-            _orders = _orders.filter(function(o) { return scopedIds.has(String(o.tiktok_order_id)); });
-            if (_orders.length === beforeLen) return false;
-            _knownIds = new Set(_orders.map(function(o) { return o.tiktok_order_id; }));
-            window.__streamerOrders = _orders;
-            renderAll();
-            return true;
         }
 
         function orderGroupInfo(order) {
@@ -2933,87 +2917,6 @@
                 if (!seen[key]) { seen[key] = true; count++; }
             }
             return count;
-        }
-
-        function prependRows(newOrders) {
-            if (!hasPreciseCreatorOrders()) {
-                renderAll();
-                return;
-            }
-            if (newOrders.length === 0) return;
-            emptyState.style.display = 'none';
-            list.style.display = '';
-
-            var useStreams = _streamSessions.length > 0;
-
-            var firstExistingRow = list.querySelector('.order-row');
-            var existingGroupKey = null;
-            var existingInfo = null;
-            if (firstExistingRow) {
-                var oid = firstExistingRow.getAttribute('data-order-id');
-                var existingOrder = _orders.find(function(o) { return o.tiktok_order_id === oid; });
-                if (existingOrder) {
-                    if (useStreams) {
-                        existingInfo = orderGroupInfo(existingOrder);
-                        existingGroupKey = existingInfo.key;
-                    } else {
-                        existingGroupKey = orderDateKey(existingOrder);
-                    }
-                }
-            }
-
-            var newInfo = null;
-            var newGroupKey;
-            if (useStreams) {
-                newInfo = orderGroupInfo(newOrders[0]);
-                newGroupKey = newInfo.key;
-            } else {
-                newGroupKey = orderDateKey(newOrders[0]);
-            }
-
-            var needDivider = existingGroupKey && newGroupKey !== existingGroupKey;
-
-            if (needDivider) {
-                var existingDivider = list.querySelector('.stream-divider');
-                if (!existingDivider) {
-                    var divEl = document.createElement('div');
-                    if (useStreams && existingInfo && existingInfo.stream) {
-                        divEl.innerHTML = streamDividerHtml(existingInfo.stream);
-                    } else if (existingGroupKey) {
-                        var eDateStr = firstExistingRow ? orderDateKey(
-                            _orders.find(function(o) { return o.tiktok_order_id === firstExistingRow.getAttribute('data-order-id'); }) || {}
-                        ) : '';
-                        if (eDateStr) divEl.innerHTML = dateDividerHtml(eDateStr);
-                    }
-                    if (divEl.firstChild) list.insertBefore(divEl.firstChild, firstExistingRow || list.firstChild);
-                }
-            }
-
-            var fragment = document.createElement('div');
-            var rowsHtml = newOrders.map(function(o) { return renderRow(o, true); }).join('');
-            if (needDivider) {
-                if (useStreams && newInfo && newInfo.stream) {
-                    rowsHtml = streamDividerHtml(newInfo.stream) + rowsHtml;
-                } else {
-                    var nDateStr = orderDateKey(newOrders[0]);
-                    if (nDateStr) rowsHtml = dateDividerHtml(nDateStr) + rowsHtml;
-                }
-            }
-            fragment.innerHTML = rowsHtml;
-
-            var topDivider = list.firstChild && list.firstChild.classList &&
-                             list.firstChild.classList.contains('stream-divider') ? list.firstChild : null;
-            if (!needDivider && topDivider) {
-                var refNode = topDivider.nextSibling;
-                while (fragment.firstChild) {
-                    list.insertBefore(fragment.firstChild, refNode);
-                }
-            } else {
-                while (fragment.lastChild) {
-                    list.insertBefore(fragment.lastChild, list.firstChild);
-                }
-            }
-            bindRowClicks();
         }
 
         /* ---- Toasts ---- */
@@ -3328,6 +3231,7 @@
 
         function buildOrderPollUrl() {
             var params = new URLSearchParams();
+            params.set('snapshot', '1');
             if (_latestUpdatedAt) params.set('since', _latestUpdatedAt);
             if (_creatorFilterEnabled && _selectedCreator) {
                 params.set('creator', _selectedCreator);
@@ -3453,29 +3357,6 @@
         }
 
         /* ---- Order polling ---- */
-        function handleRefundUpdate(order) {
-            var existingEl = list.querySelector('[data-order-id="' + escAttr(order.tiktok_order_id) + '"]');
-            if (existingEl) existingEl.remove();
-
-            var idx = _orders.findIndex(function(o) { return o.tiktok_order_id === order.tiktok_order_id; });
-            if (idx >= 0) {
-                _orders.splice(idx, 1);
-            }
-            _orders.unshift(order);
-
-            var fragment = document.createElement('div');
-            fragment.innerHTML = renderRow(order, false);
-            var newEl = fragment.firstChild;
-            newEl.classList.add('is-refund-alert');
-            list.insertBefore(newEl, list.firstChild);
-            emptyState.style.display = 'none';
-            list.style.display = '';
-            bindRowClicks();
-
-            showRefundToast(order);
-            playAlertSound();
-        }
-
         function showRefundToast(order) {
             var firstItem = order.items && order.items.length > 0 ? order.items[0] : null;
             var el = document.createElement('div');
@@ -3525,6 +3406,28 @@
             } catch (e) {}
         }
 
+        function applyOrderSnapshot(currentOrders) {
+            var previous = new Map(_orders.map(function(o) { return [o.tiktok_order_id, o]; }));
+            if (JSON.stringify(_orders) === JSON.stringify(currentOrders)) return;
+            _orders = currentOrders;
+            window.__streamerOrders = _orders;
+            renderAll();
+            currentOrders.forEach(function(o) {
+                var prior = previous.get(o.tiktok_order_id);
+                if (isRefundOrder(o)) {
+                    if (!prior || !isRefundOrder(prior) || refundLabel(o) !== refundLabel(prior)) {
+                        showRefundToast(o);
+                        playAlertSound();
+                    }
+                } else if (!prior && o.push_as_sale) {
+                    var high = _highValueThreshold > 0 && o.total_price >= _highValueThreshold;
+                    var vip = _vipBuyerThreshold > 0 && o.buyer_lifetime_spent >= _vipBuyerThreshold;
+                    showToast(o, high, vip);
+                    if (high || vip) playHighValueChime(); else playChime();
+                }
+            });
+        }
+
         async function pollOrders() {
             if (document.hidden) return;
             if (_orderPollInFlight) return;
@@ -3562,60 +3465,7 @@
                 if (!hasPreciseCreatorOrders()) return;
 
                 var currentOrders = data.orders || [];
-                var reconciledVisibleOrders = reconcileVisibleOrderIds(data.current_order_ids);
-                if (reconciledVisibleOrders && _orders.length === 0 && currentOrders.length === 0) {
-                    renderAll();
-                    return;
-                }
-
-                var newOrders = [];
-                var refundUpdates = [];
-
-                currentOrders.forEach(function(o) {
-                    if (!_knownIds.has(o.tiktok_order_id)) {
-                        newOrders.push(o);
-                    } else if (isRefundOrder(o)) {
-                        var existing = _orders.find(function(ex) { return ex.tiktok_order_id === o.tiktok_order_id; });
-                        if (existing && !isRefundOrder(existing)) {
-                            refundUpdates.push(o);
-                        }
-                    }
-                });
-
-                var MAX_ORDERS = 500;
-                if (newOrders.length > 0) {
-                    newOrders.forEach(function(o) {
-                        _knownIds.add(o.tiktok_order_id);
-                        _orders.unshift(o);
-                    });
-                    while (_orders.length > MAX_ORDERS) {
-                        var removed = _orders.pop();
-                        if (removed) _knownIds.delete(removed.tiktok_order_id);
-                    }
-                    var allRows = list.querySelectorAll('.order-row');
-                    while (allRows.length > MAX_ORDERS) {
-                        list.removeChild(allRows[allRows.length - 1]);
-                        allRows = list.querySelectorAll('.order-row');
-                    }
-                    prependRows(newOrders);
-                    var nonRefundNew = newOrders.filter(function(o) { return !isRefundOrder(o); });
-                    var anySpecial = false;
-                    nonRefundNew.forEach(function(o) {
-                        var isHighValue = (o.total_price || 0) >= _highValueThreshold && _highValueThreshold > 0;
-                        var isVip = (o.buyer_lifetime_spent || 0) >= _vipBuyerThreshold && _vipBuyerThreshold > 0;
-                        showToast(o, isHighValue, isVip);
-                        if (isHighValue || isVip) anySpecial = true;
-                    });
-                    if (nonRefundNew.length > 0) {
-                        if (anySpecial) playHighValueChime(); else playChime();
-                    }
-
-                    var refundNew = newOrders.filter(function(o) { return isRefundOrder(o); });
-                    refundNew.forEach(function(o) { showRefundToast(o); });
-                    if (refundNew.length > 0) playAlertSound();
-                }
-
-                refundUpdates.forEach(function(o) { handleRefundUpdate(o); });
+                applyOrderSnapshot(currentOrders);
             } catch (e) {
                 console.warn('Poll error:', e);
             } finally {

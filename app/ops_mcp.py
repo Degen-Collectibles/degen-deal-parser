@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from pydantic import Field
-from sqlalchemy import text
+from sqlalchemy import or_, text
 from sqlmodel import Session, func, select
 
 from .db import Session as DbSession
@@ -46,6 +46,7 @@ from .reporting import (
     build_tiktok_buyer_insights,
     build_tiktok_product_performance,
     build_tiktok_reporting_summary,
+    classify_tiktok_reporting_status,
     external_order_net_revenue,
     get_financial_rows,
     get_shopify_reporting_rows,
@@ -1367,18 +1368,33 @@ class DegenOpsMcpHarness:
         status_filter = (status or "").strip()
         with self._session() as session:
             summary_rows = get_tiktok_order_rows(session, start=start)
-            rows = get_tiktok_order_rows(
-                session,
-                start=start,
-                financial_status=status_filter or None,
-                search=(search or "").strip() or None,
-                limit=safe_limit,
-            )
+            query = (search or "").strip()
+            term = query.removeprefix("#")
+            rows = []
+            if term:
+                exact = select(TikTokOrder).where(or_(
+                    TikTokOrder.tiktok_order_id == term,
+                    TikTokOrder.order_number.in_([query, term]),
+                ))
+                rows = session.exec(exact.order_by(TikTokOrder.id.desc()).limit(safe_limit)).all()
+            if not rows:
+                rows = get_tiktok_order_rows(session, start=start, search=term or None,
+                                            limit=None if status_filter else safe_limit)
+            if status_filter:
+                status_key = status_filter.lower()
+                if status_key in {"paid", "refunded", "pending"}:
+                    rows = [row for row in rows if classify_tiktok_reporting_status(row) == status_key]
+                else:
+                    rows = [row for row in rows if status_key in {
+                        (row.order_status or "").lower(), (row.fulfillment_status or "").lower(),
+                        (row.financial_status or "").lower(),
+                    }]
+                rows = rows[:safe_limit]
         return {
             "orders": [_tiktok_order_to_mcp_row(row) for row in rows],
             "summary": build_tiktok_reporting_summary(summary_rows),
             "range": {"days": safe_days, "limit": safe_limit},
-            "filters": {"financial_status": status_filter, "search": search or ""},
+            "filters": {"status": status_filter, "search": search or ""},
             "evidence": [{"source": "tiktok_orders", "url": "/tiktok/orders"}],
             "read_only": True,
         }
