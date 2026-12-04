@@ -25,7 +25,7 @@ if str(ROOT_DIR) not in sys.path:
 load_dotenv(ROOT_DIR / ".env")
 
 from app.db import init_db, is_sqlite_lock_error, managed_session  # noqa: E402
-from app.models import TikTokAuth, TikTokCreatorAuth, TikTokOrder, TikTokProduct, utcnow  # noqa: E402
+from app.models import AppSetting, TikTokAuth, TikTokCreatorAuth, TikTokOrder, TikTokProduct, utcnow  # noqa: E402
 from app.runtime_logging import structured_log_line  # noqa: E402
 from app.tiktok.tiktok_ingest import (  # noqa: E402
     TIKTOK_DEFAULT_API_BASE_URL,
@@ -611,25 +611,24 @@ def order_record_from_payload(
     if not isinstance(payment_info, dict):
         payment_info = {}
 
-    total_price = money_to_float(
-        _first_present(payment_info, ("total_amount", "sub_total"))
-        or _first_present(
+    total_raw = _first_present(payment_info, ("total_amount",))
+    if total_raw is None:
+        total_raw = _first_present(
             payload,
             ("total_amount", "payment_amount", "pay_amount", "total_price", "actual_amount", "order_amount"),
         )
-    )
-    total_tax_raw = (
-        _first_present(payment_info, ("tax", "taxes"))
-        or _first_present(payload, ("tax_amount", "total_tax", "tax", "vat_amount"))
-    )
+    total_price = money_to_float(total_raw)
+    total_tax_raw = _first_present(payment_info, ("tax", "taxes"))
+    if total_tax_raw is None:
+        total_tax_raw = _first_present(payload, ("tax_amount", "total_tax", "tax", "vat_amount"))
     tax_value = money_to_float(total_tax_raw) if total_tax_raw is not None else None
-    subtotal_price_raw = _first_present(payment_info, ("sub_total",)) or _first_present(
-        payload, ("subtotal_price", "goods_amount", "item_amount", "sub_total")
-    )
+    subtotal_price_raw = _first_present(payment_info, ("sub_total",))
+    if subtotal_price_raw is None:
+        subtotal_price_raw = _first_present(payload, ("subtotal_price", "goods_amount", "item_amount", "sub_total"))
     subtotal_price = money_to_float(subtotal_price_raw)
-    if subtotal_price_raw is None and tax_value is not None:
+    if subtotal_price_raw is None and tax_value is not None and total_raw is not None:
         subtotal_price = round(max(total_price - tax_value, 0.0), 2)
-    subtotal_ex_tax = round(total_price - tax_value, 2) if tax_value is not None else None
+    subtotal_ex_tax = round(total_price - tax_value, 2) if tax_value is not None and total_raw is not None else None
 
     line_items = (
         payload.get("line_items")
@@ -644,6 +643,8 @@ def order_record_from_payload(
 
     return {
         "tiktok_order_id": order_id,
+        "currency": payload.get("currency") or payload.get("currency_code") or payment_info.get("currency"),
+        "seller_id": payload.get("seller_id") or payload.get("sellerId"),
         "shop_id": str(_first_present(payload, ("shop_id", "shopId")) or shop_id or "").strip() or None,
         "shop_cipher": str(_first_present(payload, ("shop_cipher", "shopCipher")) or shop_cipher or "").strip() or None,
         "order_number": str(
@@ -696,17 +697,26 @@ def upsert_tiktok_order(
         select(TikTokOrder).where(TikTokOrder.tiktok_order_id == record["tiktok_order_id"])
     ).first()
 
+    has_update_time = _first_present(payload, ("update_time", "updated_time", "updated_at", "order_update_time")) is not None
     if existing is None:
+        if not has_update_time:
+            record["updated_at"] = datetime.fromtimestamp(0, timezone.utc)
         if not dry_run:
             session.add(TikTokOrder(**record))
         return "inserted"
 
     # A search page or detail fetch taken before a newer webhook/lookup must not
     # roll order state back; it may only fill blanks.
-    has_update_time = _first_present(payload, ("update_time", "updated_time", "updated_at", "order_update_time")) is not None
     older_snapshot = has_update_time and tiktok_order_update_is_older(existing.updated_at, record.get("updated_at"))
 
+    visible_change = False
     for field_name, value in record.items():
+        if field_name == "received_at":
+            continue
+        if not has_update_time and (
+            field_name == "updated_at" or (field_name in {"order_status", "financial_status", "fulfillment_status"} and getattr(existing, field_name, None))
+        ):
+            continue
         if older_snapshot and (
             field_name == "updated_at"
             or not _tiktok_value_is_blank(field_name, getattr(existing, field_name, None), missing_in_payload=True)
@@ -731,13 +741,22 @@ def upsert_tiktok_order(
             if _tiktok_value_is_blank(field_name, value, missing_in_payload=missing_in_payload):
                 if not _tiktok_value_is_blank(field_name, existing_value, missing_in_payload=False):
                     continue
+        if field_name not in {"raw_payload", "source"} and getattr(existing, field_name, None) != value:
+            if isinstance(value, datetime) and isinstance(getattr(existing, field_name, None), datetime):
+                previous = getattr(existing, field_name)
+                if previous.replace(tzinfo=previous.tzinfo or timezone.utc) == value.replace(tzinfo=value.tzinfo or timezone.utc):
+                    continue
+            visible_change = True
         setattr(existing, field_name, value)
+    if visible_change:
+        existing.received_at = datetime.now(timezone.utc)
     if not dry_run:
         session.add(existing)
     return "updated"
 
 
 _TIKTOK_ENRICHABLE_FIELDS = (
+    "seller_id",
     "shop_id",
     "shop_cipher",
     "order_number",
@@ -762,6 +781,7 @@ _TIKTOK_ENRICHABLE_FIELDS = (
 _TIKTOK_EMPTY_LINE_ITEMS = {"[]", "", None}
 
 _TIKTOK_PAYLOAD_FIELD_ALIASES = {
+    "seller_id": ("seller_id", "sellerId"),
     "shop_id": ("shop_id", "shopId"),
     "shop_cipher": ("shop_cipher", "shopCipher"),
     "order_number": ("order_number", "order_no", "order_sn", "id"),
@@ -790,7 +810,7 @@ def _tiktok_payload_has_enrichable_field(payload: dict[str, Any], field_name: st
     aliases = _TIKTOK_PAYLOAD_FIELD_ALIASES.get(field_name, (field_name,))
     if field_name == "total_price":
         payment_info = payload.get("payment") or payload.get("payment_info") or {}
-        if isinstance(payment_info, dict) and _first_present(payment_info, ("total_amount", "sub_total")) is not None:
+        if isinstance(payment_info, dict) and _first_present(payment_info, ("total_amount",)) is not None:
             return True
     if field_name == "subtotal_price":
         payment_info = payload.get("payment") or payload.get("payment_info") or {}
@@ -809,6 +829,8 @@ def _tiktok_payload_has_enrichable_field(payload: dict[str, Any], field_name: st
 
 def _tiktok_value_is_blank(field_name: str, value: Any, *, missing_in_payload: bool = False) -> bool:
     """True if the incoming payload value is effectively missing/empty."""
+    if field_name == "affiliate_attribution_json" and value == "{}":
+        return True
     if value is None:
         return True
     if field_name in ("line_items_json", "line_items_summary_json"):
@@ -2423,6 +2445,31 @@ def backfill_tiktok_creator_affiliate_attributions(
     return summary
 
 
+def _reconcile_older_orders(session, client, *, since, base_url, app_key, app_secret,
+                            access_token, shop_id, shop_cipher):
+    """Rotate through this shop's older rows, one detail batch per scheduled pull."""
+    if since is None or not (shop_id or shop_cipher):
+        return 0
+    scope = TikTokOrder.shop_id == shop_id if shop_id else TikTokOrder.shop_cipher == shop_cipher
+    key = "tiktok_order_reconcile_" + hashlib.sha256((shop_id or shop_cipher).encode()).hexdigest()
+    cursor = session.get(AppSetting, key)
+    stmt = select(TikTokOrder.id, TikTokOrder.tiktok_order_id).where(scope, TikTokOrder.created_at < since)
+    last_id = int(cursor.value) if cursor else 0
+    rows = session.exec(stmt.where(TikTokOrder.id > last_id).order_by(TikTokOrder.id).limit(20)).all()
+    if rows:
+        ids = [order_id for _, order_id in rows]
+        details = fetch_tiktok_order_details(client, base_url=base_url, app_key=app_key,
+            app_secret=app_secret, access_token=access_token, shop_id=shop_id,
+            shop_cipher=shop_cipher, order_ids=ids)
+        for detail in details:
+            if str(detail.get("id") or detail.get("order_id")) in ids:
+                upsert_tiktok_order(session, detail, shop_id=shop_id, shop_cipher=shop_cipher,
+                                    source="reconciliation")
+    session.merge(AppSetting(key=key, value=str(rows[-1][0] if rows else 0)))
+    session.commit()
+    return int(bool(rows))
+
+
 def backfill_tiktok_orders(
     session: Session,
     *,
@@ -2436,6 +2483,7 @@ def backfill_tiktok_orders(
     limit: Optional[int] = None,
     dry_run: bool = False,
     affiliate_attribution: bool = True,
+    reconcile_older: bool = False,
     runtime_name: str = "tiktok_backfill",
 ) -> TikTokPullSummary:
     summary = TikTokPullSummary()
@@ -2580,6 +2628,11 @@ def backfill_tiktok_orders(
             if not cursor:
                 break
             time.sleep(0.5)
+
+        if reconcile_older and not dry_run:
+            summary.detail_calls += _reconcile_older_orders(session, client, since=since, base_url=base_url,
+                app_key=app_key, app_secret=app_secret, access_token=access_token, shop_id=shop_id,
+                shop_cipher=shop_cipher)
 
     if affiliate_attribution:
         affiliate_summary = backfill_tiktok_order_affiliate_attributions(

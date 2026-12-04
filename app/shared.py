@@ -3544,6 +3544,7 @@ def run_tiktok_pull_cycle(
                 limit=safe_limit,
                 dry_run=False,
                 affiliate_attribution=affiliate_attribution_enabled,
+                reconcile_older=trigger == "automatic",
                 runtime_name=runtime_name,
             )
 
@@ -3999,7 +4000,16 @@ def _enrich_tiktok_order_from_api(order_id: str, *, raise_errors: bool = False) 
             if existing_order_shop_cipher:
                 record["shop_cipher"] = existing_order_shop_cipher
             from .tiktok.tiktok_ingest import upsert_tiktok_order
-            upsert_tiktok_order(session, TikTokOrder, record)
+            # Detail records normalize nested payment fields. Supply their actual
+            # presence so an omitted field cannot erase previous enrichment.
+            present = dict(details[0])
+            payment = present.get("payment") or present.get("payment_info") or {}
+            if isinstance(payment, dict):
+                for remote, local in (("total_amount", "total_price"), ("sub_total", "subtotal_price"),
+                                      ("tax", "total_tax"), ("taxes", "total_tax")):
+                    if payment.get(remote) is not None:
+                        present[local] = payment[remote]
+            upsert_tiktok_order(session, TikTokOrder, record, source_payload=present)
             _enrich_delay = 0.4
             for _enrich_attempt in range(4):
                 try:
