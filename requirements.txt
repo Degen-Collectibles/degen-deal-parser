@@ -1,3 +1,4 @@
+-c requirements/constraints.txt
 fastapi
 # Starlette 1.0.0 currently deadlocks FastAPI TestClient requests in CI/local
 # tests; keep the pre-1.0 line until the stack is verified together.
