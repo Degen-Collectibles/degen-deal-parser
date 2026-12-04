@@ -33,7 +33,7 @@ def sample_draft():
 
 
 @pytest.fixture
-def ui(browser):
+def ui(browser, request):
     context = browser.new_context(viewport={'width':390, 'height':844})
     page = context.new_page()
     errors = []
@@ -43,7 +43,8 @@ def ui(browser):
              'game_warning': '', 'searches': []}
     # Navigation itself is outside this feature; the listing template is unchanged.
     env = Environment(loader=ChoiceLoader([DictLoader({'_linear_sidebar.html': ''}), FileSystemLoader(ROOT / 'app/templates')]))
-    html = env.get_template('tiktok_listing_assistant.html').render(csrf_token='test-only')
+    html = env.get_template('tiktok_listing_assistant.html').render(csrf_token='test-only', employee_assistant=getattr(request, 'param', False),
+        current_user={'role': 'manager' if getattr(request, 'param', None) == 'manager' else 'employee'})
 
     def respond(route):
         from urllib.parse import urlparse
@@ -55,7 +56,11 @@ def ui(browser):
         if path == '/source.png':
             return route.fulfill(status=204)
         if path == BASE + '/drafts':
-            result = {'drafts':[{'id':'test', 'title':'Test draft', 'status':'draft'}]}
+            result = state['draft'] if route.request.method == 'POST' else {'drafts':[{'id':'test', 'title':'Test draft', 'status':'draft'}]}
+        elif path == BASE + '/refund-status':
+            state['refund_ids'] = route.request.post_data_json['ids']
+            result = {'sync': state.get('sync', {'state': 'failed', 'last_success': None}),
+                      'matches': {key: state.get('matches', {}).get(key, []) for key in state['refund_ids']}}
         elif path == BASE + '/packaging':
             result = {'presets':[]}
         elif path == BASE + '/games':
@@ -64,9 +69,12 @@ def ui(browser):
             request = route.request.post_data_json
             state['searches'].append(request)
             game = next((g for g in state['games'] if g['id'] == request['game']), {'id': request['game'], 'name': request['game']})
-            state['draft'].update(search_game=game, search_query=request['query'], candidates=[])
+            state['draft'].update(search_game=game, search_query=request['query'], candidates=state.get('candidates', []))
             result = state['draft']
         elif path == BASE + '/drafts/test':
+            result = state['draft']
+        elif path == BASE + '/drafts/test/submit':
+            state['submission'] = route.request.post_data_json
             result = state['draft']
         elif path == BASE + '/drafts/test/save':
             state['draft']['fields'].update(route.request.post_data_json['fields'])
@@ -311,3 +319,85 @@ def test_large_adjustment_cannot_exceed_price_limit(ui):
     expect(button(page, 10)).to_be_disabled()
     page.locator('#listing-price').fill('500.00')
     expect(page.locator('#listing-price')).to_have_value('500.00')
+
+@pytest.mark.parametrize("ui", [True], indirect=True)
+def test_employee_conversation(ui):
+    page, state = ui
+    state["candidates"] = [{"name": "Origins Booster Pack", "language": "English"},
+                           {"name": "Origins Booster Box", "language": "English"}]
+    page.goto("http://listing.test/")
+    question = page.locator("#assistant-message")
+    log = page.get_by_role("log")
+
+    def ask(text):
+        question.fill(text)
+        question.press("Enter")
+
+    ask("List pending refunds")
+    expect(log).to_contain_text("Paste the order IDs")
+    ask("123456789012345678\n987654321098765432")
+    expect(log).to_contain_text("No matching case")
+    assert state["refund_ids"] == ["123456789012345678", "987654321098765432"]
+    ask("Which are still pending?")
+    expect(log.get_by_text("123456789012345678 · No matching", exact=False)).to_have_count(2)
+    expect(log).to_contain_text("Results may be incomplete")
+    ask("Refund status for INVALID-ID?")
+    expect(log.get_by_text("Paste the order IDs", exact=False)).to_have_count(2)
+    expect(log.get_by_text("123456789012345678 · No matching", exact=False)).to_have_count(2)
+    ask("Make a listing for Origins")
+    expect(log).to_contain_text("Which game")
+    ask("Riftbound")
+    expect(log).to_contain_text("2. Origins Booster Box")
+    ask("Use the booster box")
+    expect(log).to_contain_text("Prepared Another Booster Box")
+    assert log.get_by_role("link").last.get_attribute("href").endswith("?draft=test")
+    expect(page.locator("#submit-listing")).to_be_hidden()
+
+
+@pytest.mark.parametrize("ui", ["manager"], indirect=True)
+def test_manager_reviews_matches_again_on_employee_handoff(ui):
+    page, state = ui
+    state["draft"]["duplicates"] = [
+        {"id": "200", "title": "Booster box", "status": "ACTIVE"},
+        {"id": "100", "title": "Booster pack", "status": "ACTIVE"},
+    ]
+    # Legacy drafts could have a previously checked flag of unknown provenance.
+    state["draft"]["fields"]["duplicates_confirmed"] = True
+    page.goto("http://listing.test/?draft=test")
+    page.locator('[data-step="3"]').click()
+    checkbox = page.locator('[data-field="duplicates_confirmed"]')
+    expect(checkbox).to_be_visible()
+    expect(checkbox).not_to_be_checked()
+    checkbox.check()
+    page.locator('[data-field="review_confirmed"]').check()
+    page.locator("#submit-listing").click()
+    expect(page.locator("#submit-listing")).to_be_enabled()
+    assert state["submission"]["reviewed_duplicate_ids"] == ["100", "200"]
+
+@pytest.mark.parametrize("ui", [True], indirect=True)
+def test_cancellation_and_pending_followup_do_not_select_from_open_draft(ui):
+    page, state = ui
+    state["draft"]["candidates"] = [{"name": "Other product", "language": "English"}]
+    page.goto("http://listing.test/?draft=test")
+    question = page.locator("#assistant-message")
+    log = page.get_by_role("log")
+
+    def ask(text):
+        question.fill(text)
+        question.press("Enter")
+
+    expect(page.locator("#save-draft")).to_be_enabled()
+    ask("1")
+    expect(log).to_contain_text("Ask me to make a listing")
+    assert state["draft"]["fields"]["product_name"] == "Destined Rivals Booster Box"
+    state["sync"] = {"state": "current", "last_success": "2026-12-01T10:00:00Z"}
+    state["matches"] = {"123456": [{"kind": "cancellation", "case_id": "C001", "order_id": "123456",
+        "status": "CANCELLATION_REQUEST_COMPLETE", "amount": 5.43, "currency": "USD",
+        "updated": None, "synced": state["sync"]["last_success"], "stale": False}]}
+    ask("Cancel status for 123456")
+    expect(log).to_contain_text("Cancellation C001")
+    expect(log).to_contain_text("USD 5.43")
+    ask("Which of those are still pending?")
+    expect(log).to_contain_text("No pending case")
+    ask("Refund issue on order 654321")
+    expect(log).to_contain_text("654321 · No matching case")

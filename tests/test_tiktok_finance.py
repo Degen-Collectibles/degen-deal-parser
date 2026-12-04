@@ -233,3 +233,35 @@ def test_sync_continues_past_a_statement_that_keeps_failing():
 
     assert rows["S2"].reconciled and not rows["S1"].reconciled
     assert len(summary["errors"]) == 1 and summary["errors"][0].startswith("S1:")
+
+
+def test_periodic_refund_health_advances_only_after_both_case_feeds_commit(monkeypatch):
+    from contextlib import contextmanager
+    from app import db
+
+    engine = make_engine()
+
+    @contextmanager
+    def local_session():
+        with Session(engine) as session:
+            yield session
+
+    monkeypatch.setattr(db, "managed_session", local_session)
+    monkeypatch.setattr(tf, "build_finance_api", lambda session: FakeApi())
+    with local_session() as session:
+        assert tf.refund_sync_health(session, tf.utcnow())["state"] == "unknown"
+    tf.run_tiktok_finance_sync_once()
+    with local_session() as session:
+        success = tf.refund_sync_health(session, tf.utcnow())
+        assert success["state"] == "current"
+        assert tf.refund_sync_health(session, tf.utcnow() + timedelta(days=2))["state"] == "overdue"
+
+    def fail_cancellations(*args):
+        raise tf.TikTokFinanceError("temporarily unavailable")
+
+    monkeypatch.setattr(tf, "fetch_cancellations", fail_cancellations)
+    with pytest.raises(tf.TikTokFinanceError):
+        tf.run_tiktok_finance_sync_once()
+    with local_session() as session:
+        assert tf.refund_sync_health(session, tf.utcnow()) == {
+            "state": "failed", "last_success": success["last_success"]}

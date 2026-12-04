@@ -137,8 +137,10 @@
     if (draft?.id !== d.id) {$('stock-counts').textContent = ''; $('image-change').value = '';}
     if (!sameProduct) priceDirty = false;
     draft = d;
+    if ($('handoff-link')) $('handoff-link').href = base + '?draft=' + encodeURIComponent(d.id);
     dirty = false;
     document.querySelectorAll('[data-field]').forEach(e => setField(e.dataset.field, d.fields[e.dataset.field]));
+    setField('duplicates_confirmed', false);
     if (pendingPrice) {setField('price', pendingPrice.price); setField('price_mode', pendingPrice.price_mode); setField('review_confirmed', false); dirty = true;}
     if (!d.fields.fulfillment_mode) setField('fulfillment_mode', 'sealed');
     $('draft-picker').hidden = true; $('workspace').hidden = false;
@@ -352,11 +354,13 @@
   $('category').onchange = () => task(async () => {await save(); await shopFields();});
   document.querySelectorAll('[data-step],[data-back]').forEach(b => b.onclick = () => task(async () => {if (draft.status === 'draft') await save(); step(Number(b.dataset.step || b.dataset.back));}));
   async function submit(mode) {
-    const reviewed = fields().review_confirmed;
+    const review = fields();
+    const reviewed = review.review_confirmed;
+    const reviewedIds = review.duplicates_confirmed ? (draft.duplicates || []).map(match => match.id).sort() : [];
     ['product_confirmed','image_confirmed','shipping_confirmed'].forEach(k => setField(k,reviewed));
     await save();
     if (!draft.fields.review_confirmed) throw new Error('Review the preview and check its confirmation before submitting.');
-    try {hydrate(await api(path('/submit'), {version: draft.version, mode}));}
+    try {hydrate(await api(path('/submit'), {version: draft.version, mode, reviewed_duplicate_ids: reviewedIds}));}
     catch(error) {hydrate(await api(path(''))); throw error;}
   }
   $('submit-listing').onclick = () => task(() => submit('LISTING'));
@@ -386,5 +390,153 @@
     renderAllocation(); renderPrice();
   }});
   window.addEventListener('beforeunload', e => {if (draft?.status === 'draft' && dirty) {e.preventDefault(); e.returnValue = '';}});
-  task(async () => {await list(); await loadPresets();});
+  const assistantForm = $('assistant-form');
+  let refundIds = [], refundContext = false, waitingForIds = false, pendingRequested = false, listingQuery = '';
+  let candidatePrompt = null;
+  function say(text, draftId) {
+    const line = document.createElement('p');
+    line.textContent = text;
+    if (draftId) {
+      const link = document.createElement('a');
+      link.href = base + '?draft=' + encodeURIComponent(draftId);
+      link.textContent = 'Open saved draft';
+      line.append(' · ', link);
+    }
+    const log = $('assistant-log');
+    log.append(line);
+    log.scrollTop = log.scrollHeight;
+  }
+  async function showRefunds(ids, pendingOnly) {
+    const {matches, sync} = await api('/refund-status', {ids});
+    const lastSuccess = sync.last_success ? new Date(sync.last_success).toLocaleString() : 'unverified';
+    say('Refund and cancellation sync: ' + sync.state + '. Last successful check: ' + lastSuccess +
+      (sync.state === 'current' ? '.' : '. Results may be incomplete. Verify in Seller Center.'));
+    refundIds = ids;
+    refundContext = true;
+    waitingForIds = false;
+    for (const id of ids) {
+      let shown = 0;
+      const cases = matches[id] || [];
+      if (!cases.length) say(id + ' · No matching case in the local sync. Check Seller Center.');
+      for (const item of cases) {
+        const pending = /PENDING|AWAIT|WAITING|IN_PROGRESS|PROCESSING/i.test(item.status);
+        const terminal = /(?:^|_)(COMPLETE|COMPLETED|CLOSED|CANCEL|CANCELLED|CANCELED|REJECTED)$/.test(item.status);
+        if (pendingOnly && terminal && !pending && !item.stale) continue;
+        shown++;
+        const amount = item.amount == null ? 'Amount unavailable' : item.currency + ' ' + item.amount.toFixed(2);
+        const updated = item.updated ? new Date(item.updated).toLocaleString() : 'unknown';
+        say('Order ' + (item.order_id || 'unknown') + (item.kind === 'cancellation' ? ' · Cancellation ' : ' · Return ') + item.case_id + ' · ' +
+          (item.status || 'Status unavailable').replaceAll('_', ' ') + ' · ' +
+          (item.request_type ? item.request_type.replaceAll('_', ' ') + ' · ' : '') + amount + ' · Updated ' + updated +
+          ' · Synced ' + new Date(item.synced).toLocaleString() +
+          (item.outside_lookback ? ' · Last update outside the sync lookback window.' : '') +
+          (pendingOnly && !pending && !terminal ? ' · Pending status unconfirmed.' : ''));
+      }
+      if (pendingOnly && cases.length && !shown) say(id + ' · No pending case among the recorded results.');
+    }
+  }
+  async function findListing(query, game) {
+    const names = Array.from($('search-game').options, option => option.value);
+    const normalize = value => value.toLowerCase().replaceAll('é', 'e');
+    let gameId = names.find(name => name !== 'other' && normalize(name) === normalize(game));
+    if (!gameId) {
+      const result = await api('/games?q=' + encodeURIComponent(game));
+      gameId = result.games.find(entry => normalize(entry.name) === normalize(game))?.id;
+      if (!gameId) {
+        say(result.warning || 'Choose an exact game name: ' +
+          (result.games.slice(0, 6).map(entry => entry.name).join(', ') || names.filter(name => name !== 'other').join(', ')));
+        return;
+      }
+    }
+    if (dirty && draft?.status === 'draft') await save();
+    hydrate(await api('/drafts', {}));
+    $('search-query').value = query;
+    step(1);
+    say('Searching for ' + query + ' in ' + game + '.', draft.id);
+    hydrate(await api(path('/search'), {version: draft.version, query, game: gameId}));
+    listingQuery = '';
+    const choices = draft.candidates || [];
+    if (!choices.length) { say(draft.search_warning || 'No match. Refine the catalog search in the draft.', draft.id); return; }
+    candidatePrompt = {id: draft.id, version: draft.version};
+    say('Choose the exact edition below or reply with its number or variant. ' +
+      choices.map((c, i) => (i + 1) + '. ' + c.name + (c.language ? ' (' + c.language + ')' : '')).join(' · '));
+  }
+  async function answer(message) {
+    const listing = message.match(/^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:(?:make|create|prepare|draft|build)\s+(?:me\s+)?(?:a\s+|an\s+)?(?:new\s+)?(?:tiktok\s+)?listing(?:\s+draft)?(?:\s+for)?|list)\s+(.+)$/i);
+    const followup = /^(?:which (?:of (?:those|these|them) )?(?:are|were)(?: still)? pending|(?:show|list) (?:the )?pending ones|what(?:'s| is) (?:their status|the status of (?:those|these)))\s*[?.!]?$/i.test(message);
+    const refundQuestion = /\b(?:refunds?|returns?|cancellations?|orders?)\b/i.test(message);
+    if (listing && !followup && !(/^(?:(?:can|could|would) you\s+)?(?:please\s+)?list\s/i.test(message) && refundQuestion)) {
+      if (listing[1].length > 180) { say('Use a product name of up to 180 characters.'); return; }
+      candidatePrompt = null;
+      listingQuery = listing[1].trim().replace(/[?]$/, '');
+      refundContext = false;
+      waitingForIds = false;
+      const games = Array.from($('search-game').options, option => option.value).filter(value => value !== 'other');
+      const game = games.find(value => listingQuery.toLowerCase().replaceAll('é','e').includes(value.toLowerCase()));
+      if (game) await findListing(listingQuery, game);
+      else say('Which game is ' + listingQuery + ' from? Reply with its catalog name, such as Pokémon or One Piece.');
+      return;
+    }
+    const action = message.replace(/^(?:(?:can|could|would) you\s+)?(?:please\s+)?/i, '');
+    if (/^(?:approve|reject|publish|send money)\b|^(?:issue|cancel)\s+(?!status\b)(?:a\s+|the\s+|this\s+)?(?:refund|order|return|cancellation|payment)\b/i.test(action)) {
+      say('I can look up refund status and prepare a local listing draft. Managers submit listings from the review screen.'); return;
+    }
+    const ids = [...new Set(message.match(/\b(?:[0-9]{6,32}|[A-Za-z]{1,4}-?[0-9]{2,32})\b/g) || [])];
+    if (refundQuestion || (ids.length && /status|^\s*#?\d{6}/i.test(message)) || waitingForIds || followup) {
+      candidatePrompt = null;
+      listingQuery = '';
+      const lookup = ids.length ? ids : followup && refundContext ? refundIds : [];
+      refundContext = false;
+      refundIds = [];
+      if (!lookup.length) {
+        pendingRequested = /\bpending\b/i.test(message);
+        waitingForIds = true;
+        say('Paste the order IDs, return IDs, or cancellation IDs to look up.');
+        return;
+      }
+      const pendingOnly = /\bpending\b/i.test(message) || (waitingForIds && pendingRequested && !refundQuestion);
+      await showRefunds(lookup, pendingOnly);
+      return;
+    }
+    if (listingQuery) {
+      await findListing(listingQuery, message.trim().replace(/[?.!]$/,'')); return;
+    }
+    if (candidatePrompt && draft?.id === candidatePrompt.id && draft.version === candidatePrompt.version && draft.status === 'draft') {
+      const variant = message.toLowerCase().replace(/^(?:use|choose|select)\s+(?:the\s+)?/,'').replace(/[.!?]$/,'');
+      const index = /^\d+$/.test(variant) ? Number(variant) - 1 : -1;
+      const choices = draft.candidates.map((c,i) => ({c,i})).filter(({c,i}) =>
+        index >= 0 ? i === index : c.name.toLowerCase().includes(variant));
+      if (choices.length === 1) {
+        if (dirty) await save();
+        hydrate(await api(path('/select'), {version: draft.version, index: choices[0].i}));
+        step(2); await loadDefaults();
+        say('Prepared ' + draft.fields.product_name + '. Review the image and fields below. Still needed: ' +
+          ((draft.missing_defaults || []).join(', ') || 'final review') + '.', draft.id); return;
+      }
+      say('Choose one of the numbered products or select its catalog card below.'); return;
+    }
+    say('Ask me to make a listing for a sealed product or check refunds by order or return ID.');
+  }
+  if (assistantForm) $('assistant-message').onkeydown = event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      assistantForm.requestSubmit();
+    }
+  };
+  if (assistantForm) assistantForm.onsubmit = event => {
+    event.preventDefault();
+    const input = $('assistant-message'), message = input.value.trim();
+    if (!message || busy) return;
+    input.value = '';
+    say('You: ' + message);
+    task(() => answer(message));
+  };
+  task(async () => {
+    await list(); await loadPresets();
+    const id = new URLSearchParams(location.search).get('draft');
+    if (id) {
+      hydrate(await api('/drafts/' + encodeURIComponent(id)));
+      step(draft.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1);
+    }
+  });
 })();

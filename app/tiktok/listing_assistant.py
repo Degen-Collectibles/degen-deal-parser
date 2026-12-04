@@ -161,6 +161,8 @@ def create_draft(session: Session, actor_id: int) -> dict:
     draft = {"id": str(uuid4()), "version": 1, "status": "draft", "created_by": actor_id,
              "updated_at": utcnow().isoformat(), "fields": {"fulfillment_mode": "rip"}, "candidates": [], "assets": {}}
     session.add(AppSetting(key=draft_key(draft["id"]), value=json.dumps(draft)))
+    session.add(AuditLog(actor_user_id=actor_id, action="tiktok.listing.created",
+                         resource_key=draft_key(draft["id"]), details_json='{"status":"draft"}'))
     session.commit()
     return draft
 
