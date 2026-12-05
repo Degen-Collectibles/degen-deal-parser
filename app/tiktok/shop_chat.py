@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from ..agent_sources import OperationsSources
-from ..ai_client import get_ai_client, get_fast_model
+from ..ai_client import get_ai_client, get_degen_agent_model
 from ..config import get_settings
 from ..models import AuditLog, AppSetting, TikTokOrder, TikTokProduct, TikTokReturn, utcnow
 from ..ops_chat import run_chat_turn
@@ -87,7 +87,7 @@ TOOLS = {
     "products": (Products, "Search the synced product catalog by title or exact product ID."),
     "refunds": (Refunds, "List recently updated returns and cancellations. Use open_only to look across cases, or supply order/case IDs."),
     "streams": (Arguments, "List recent livestreams, their IDs, timestamps and TikTok-reported GMV from the seven-day analytics cache."),
-    "sales": (Sales, "Compute paid GMV, order counts and top products in the exact requested time window, up to 31 days. For a stream, pass stream_id instead of times. Include timezone offsets."),
+    "sales": (Sales, "Compute TikTok Shop paid GMV, order counts and top products in the exact requested time window, up to 31 days. For a stream, pass stream_id instead of times. Include timezone offsets."),
     "policy": (Arguments, "Get sourced US Seller Academy guidance for listings, collectibles and refunds."),
     "prepare_draft": (Draft, "Prepare one local sealed listing draft, only when explicitly requested. Never publishes."),
 }
@@ -106,7 +106,7 @@ Discord and email are limited to shared operational records. Owner-only messages
 For follow-ups about communications, query the authorized sources again. Report missing coverage explicitly.
 Use tools for shop facts and never invent records, prices, policies, dates, or access.
 Resolve follow-ups from the conversation, including IDs, products and time windows.
-Use Pacific shop time. This week starts Monday at midnight and runs through now. For a livestream use streams first, then sales for the exact window.
+Use Pacific shop time. This week starts Monday at midnight and runs through now. For a livestream use streams first, then sales(stream_id). Follow-up questions about that stream use the same TikTok Shop stream ID and sales tool. Consult shopify_sales for a stream comparison only when the user explicitly asks about Shopify.
 Distinguish shop sales during a stream from sales officially attributed to it.
 State the time window and meaningful gaps, stale syncs and incomplete result sets.
 For policy or how-to questions use the dated official guidance where applicable and
@@ -251,7 +251,7 @@ class ShopTools(OperationsSources):
         data.pop("top_buyers")
         for row in data["top_sellers"]:
             row.pop("sku_image", None)
-        return {"start": start, "end_exclusive": end, "source": "Synced orders by creation time", **data}
+        return {"start": start, "end_exclusive": end, "source": "TikTok Shop orders by creation time", **data}
 
     def policy(self):
         docs = []
@@ -307,7 +307,7 @@ def respond(session: Session, user_id: int, turn: Turn):
                                  if "shared_refs" in old), {})
     try:
         answer, _ = run_chat_turn(client=get_ai_client().with_options(timeout=20, max_retries=0),
-            model=get_fast_model(), messages=messages, runner=runner, tool_schemas=SCHEMAS, temperature=None, finish_on_last_round=True)
+            model=get_degen_agent_model(), messages=messages, runner=runner, tool_schemas=SCHEMAS, temperature=None, finish_on_last_round=True)
         if not answer.strip():
             raise ValueError("Empty answer")
     except Exception as exc:

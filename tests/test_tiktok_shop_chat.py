@@ -41,3 +41,19 @@ def test_shop_tools_use_exact_stream_window_and_minimize_customer_data(monkeypat
         assert "error" in tools.call_tool("sales", {"stream_id":"absent"})
         assert "error" in tools.call_tool("publish", {})
         assert all(p["url"].startswith("https://seller-us.tiktok.com/") for p in tools.call_tool("policy", {})["sources"])
+
+
+def test_agent_model_override_is_scoped_to_agent(monkeypatch):
+    from types import SimpleNamespace
+    from app import ai_client
+
+    settings = SimpleNamespace(ai_provider="nvidia", nvidia_fast_model="existing-fast",
+                               degen_agent_model="")
+    monkeypatch.setattr(ai_client, "get_settings", lambda: settings)
+    assert ai_client.get_degen_agent_model() == "azure/anthropic/eccn-claude-sonnet-5-5"
+    settings.degen_agent_model = "custom-chat-model"
+    assert ai_client.get_degen_agent_model() == "custom-chat-model"
+    assert ai_client.get_fast_model() == "existing-fast"
+    settings.ai_provider = "openai"
+    settings.degen_agent_model = ""
+    assert ai_client.get_degen_agent_model() == ai_client.get_fast_model()
