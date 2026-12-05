@@ -3,6 +3,7 @@
 Run with a Playwright Chromium install; no app server or external requests needed.
 """
 import copy
+import re
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,16 @@ from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = '/tiktok/products/assistant'
+# The manager chat creates IDs with crypto.randomUUID, which needs a secure
+# context. http://localhost qualifies; every request is still fulfilled locally.
+AGENT = 'http://localhost/team/agent'
+RETRY_TEXT = 'The shop assistant could not complete this turn. You can retry your message.'
+
+
+def render_listing(**context):
+    # Navigation itself is outside this feature; the sidebar include is stubbed.
+    env = Environment(loader=ChoiceLoader([DictLoader({'_linear_sidebar.html': ''}), FileSystemLoader(ROOT / 'app/templates')]))
+    return env.get_template('tiktok_listing_assistant.html').render(csrf_token='test-only', **context)
 
 
 @pytest.fixture(scope='module')
@@ -40,16 +51,19 @@ def ui(browser, request):
     page.on('pageerror', lambda e: errors.append(str(e)))
     state = {'draft': sample_draft(), 'market': '100.00', 'late_edit': False,
              'games': [{'id': 'catalog:86', 'name': 'Gundam Card Game', 'category_ids': ['86']}],
-             'game_warning': '', 'searches': []}
-    # Navigation itself is outside this feature; the listing template is unchanged.
-    env = Environment(loader=ChoiceLoader([DictLoader({'_linear_sidebar.html': ''}), FileSystemLoader(ROOT / 'app/templates')]))
-    html = env.get_template('tiktok_listing_assistant.html').render(csrf_token='test-only', employee_assistant=getattr(request, 'param', False),
-        current_user={'role': 'manager' if getattr(request, 'param', None) == 'manager' else 'employee'})
+             'game_warning': '', 'searches': [],
+             'chats': {}, 'chat_requests': [], 'chat_error': '', 'chat_hold': False,
+             'chat_reply': {'answer': 'Done.', 'sources': {}}}
+    # Variants: False = listing only, True = staff assistant, 'manager' = manager
+    # reviewing a handoff, 'agent' = manager with the Degen Agent chat enabled.
+    variant = getattr(request, 'param', False)
+    html = render_listing(employee_assistant=variant, manager_chat=variant == 'agent',
+        current_user={'role': 'manager' if variant in ('manager', 'agent') else 'employee'})
 
     def respond(route):
         from urllib.parse import urlparse
         path = urlparse(route.request.url).path
-        if path == '/':
+        if path in ('/', '/team/agent'):
             return route.fulfill(body=html, content_type='text/html')
         if path.startswith('/static/'):
             return route.fulfill(path=ROOT / 'app' / path.lstrip('/'))
@@ -61,6 +75,21 @@ def ui(browser, request):
             state['refund_ids'] = route.request.post_data_json['ids']
             result = {'sync': state.get('sync', {'state': 'failed', 'last_success': None}),
                       'matches': {key: state.get('matches', {}).get(key, []) for key in state['refund_ids']}}
+        elif path == BASE + '/chat' or path.startswith(BASE + '/chat/'):
+            # Same response contract as shop_chat.visible(), one transcript per conversation ID.
+            posted = route.request.post_data_json if route.request.method == 'POST' else None
+            conversation = posted['conversation'] if posted else path.rsplit('/', 1)[1]
+            result = state['chats'].setdefault(conversation, {'version': 0, 'last_request': None, 'turns': []})
+            if posted:
+                state['chat_requests'].append(posted)
+                if state['chat_error']:
+                    return route.fulfill(status=503, json={'detail': state['chat_error']})
+                result['turns'].append({'question': posted['message'], **state['chat_reply']})
+                result.update(version=result['version'] + 1, last_request=posted['request_id'])
+                if state['chat_hold']:
+                    # Leave the request pending until the test releases it.
+                    state['chat_release'] = lambda body=copy.deepcopy(result): route.fulfill(json=body)
+                    return
         elif path == BASE + '/packaging':
             result = {'presets':[]}
         elif path == BASE + '/games':
@@ -401,3 +430,175 @@ def test_cancellation_and_pending_followup_do_not_select_from_open_draft(ui):
     expect(log).to_contain_text("No pending case")
     ask("Refund issue on order 654321")
     expect(log).to_contain_text("654321 · No matching case")
+
+
+def release_chat(page, state):
+    for _ in range(200):
+        if "chat_release" in state:
+            return state.pop("chat_release")()
+        page.wait_for_timeout(25)
+    raise AssertionError("The chat request was never sent.")
+
+
+def test_agent_workspace_markup_is_limited_to_the_manager_chat():
+    for context in ({}, {"employee_assistant": True}):
+        html = render_listing(current_user={"role": "employee"}, **context)
+        assert 'class="listing-header"' in html
+        assert "agent-app" not in html and 'id="chat-new"' not in html and 'id="listing-editor"' not in html
+    assert 'id="assistant-form"' not in render_listing(current_user={"role": "manager"})
+    agent = render_listing(current_user={"role": "manager"}, employee_assistant=True, manager_chat=True)
+    assert 'data-view="agent"' in agent and agent.count('id="assistant-form"') == 1
+    assert 'class="listing-header"' not in agent
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+@pytest.mark.parametrize("width", [390, 1280])
+def test_agent_chat_first_workspace_keeps_conversation_across_views(ui, width):
+    page, state = ui
+    page.set_viewport_size({"width": width, "height": 800})
+    state["chat_hold"] = True
+    state["chat_reply"] = {"answer": "Prepared a **local** draft.", "draft_id": "test", "sources": {
+        "Orders": "/tiktok/orders", "Returns in Seller Center": "https://seller-us.tiktok.com/order/return"}}
+    page.goto(AGENT)
+    agent_link = page.get_by_role("link", name="Agent", exact=True)
+    drafts_link = page.get_by_role("link", name="Listing drafts")
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    starters = page.locator("#chat-starters button")
+
+    expect(page.get_by_role("heading", name="Degen Agent", level=1)).to_have_count(1)
+    expect(agent_link).to_have_attribute("aria-current", "page")
+    expect(page.locator("#listing-editor")).to_be_hidden()
+    expect(page.locator("#chat-empty")).to_be_visible()
+    expect(starters).to_have_count(3)
+    rows = starters.evaluate_all("els => els.map(el => Math.round(el.getBoundingClientRect().top))")
+    assert len(set(rows)) == (3 if width < 768 else 1)
+
+    # One scroll area: the page fits the viewport and only the conversation scrolls.
+    assert page.locator("#agent-chat").evaluate("el => getComputedStyle(el).overflowY") == "auto"
+    assert page.locator("#assistant-log").evaluate("el => getComputedStyle(el).overflowY") == "visible"
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    assert page.evaluate("document.documentElement.scrollHeight <= window.innerHeight")
+    assert page.locator(".chat-column").bounding_box()["width"] <= 760
+    assert question.evaluate("el => getComputedStyle(el).fontSize") == "16px"
+    box = send.bounding_box()
+    assert box["x"] + box["width"] <= width and box["y"] + box["height"] <= 800
+    if width < 768:
+        assert box["height"] >= 44
+
+    # The empty state leaves as soon as a prompt is submitted, before any answer.
+    starters.first.click()
+    expect(page.locator("#chat-empty")).to_be_hidden()
+    expect(page.locator(".chat-turn.is-pending .chat-question")).to_have_text("You: How did our latest stream do?")
+    expect(page.locator("#notice")).to_have_text("Working…")
+    expect(send).to_be_disabled()
+    release_chat(page, state)
+
+    answer = page.get_by_role("log").locator(".chat-answer")
+    expect(answer.locator("strong")).to_have_text("local")
+    expect(page.locator(".chat-turn.is-pending")).to_have_count(0)
+    expect(page.locator("#chat-empty")).to_be_hidden()
+    expect(page.locator("#notice")).to_be_hidden()
+    expect(send).to_be_enabled()
+    sources = answer.locator(".chat-sources")
+    expect(sources.locator("span")).to_have_text("Sources")
+    expect(sources.get_by_role("link")).to_have_count(2)
+    orders = sources.get_by_role("link", name="Orders", exact=True)
+    assert orders.get_attribute("href") == "/tiktok/orders" and orders.get_attribute("target") is None
+    external = sources.get_by_role("link", name="Returns in Seller Center")
+    assert external.get_attribute("href") == "https://seller-us.tiktok.com/order/return"
+    assert external.get_attribute("target") == "_blank"
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+    # The saved-draft action opens the editor view in place and keeps its deep link.
+    question.fill("Unsent follow-up")
+    saved = answer.get_by_role("link", name="Open saved draft")
+    assert saved.get_attribute("href") == BASE + "?draft=test"
+    saved.click()
+    expect(page.locator("#workspace")).to_be_visible()
+    expect(page.locator("#agent-chat")).to_be_hidden()
+    expect(question).to_be_hidden()
+    expect(drafts_link).to_have_attribute("aria-current", "page")
+    expect(agent_link).not_to_have_attribute("aria-current", "page")
+    assert page.url == AGENT + "?draft=test"
+    page.locator("#save-draft").click()
+    expect(page.locator("#save-draft")).to_be_enabled()
+    assert state["draft"]["version"] == 2
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+    # Switching views keeps the conversation, the unsent text and the open draft.
+    agent_link.click()
+    expect(page.locator("#listing-editor")).to_be_hidden()
+    expect(answer).to_contain_text("Prepared a local draft.")
+    expect(question).to_have_value("Unsent follow-up")
+    assert page.url == AGENT
+    drafts_link.click()
+    expect(page.locator("#workspace")).to_be_visible()
+    assert page.url == AGENT + "?view=drafts"
+    assert len(state["chat_requests"]) == 1
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_failed_turn_restores_message_for_retry_and_new_chat_starts_clean(ui):
+    page, state = ui
+    state["chat_error"] = RETRY_TEXT
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    notice = page.locator("#notice")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+
+    question.fill("Line one")
+    question.press("Shift+Enter")
+    page.keyboard.type("line two")
+    assert not state["chat_requests"]
+    question.press("Enter")
+    expect(notice).to_have_text(RETRY_TEXT)
+    expect(notice).to_have_class(re.compile(r"\bis-error\b"))
+    expect(question).to_have_value("Line one\nline two")
+    expect(page.locator(".chat-turn")).to_have_count(0)
+    expect(page.locator("#chat-empty")).to_be_visible()
+
+    # Resending the restored text reuses the same request, so a completed turn is not repeated.
+    state["chat_error"] = ""
+    question.press("Enter")
+    expect(page.get_by_role("log").locator(".chat-answer")).to_have_text("Degen Agent: Done.")
+    expect(question).to_have_value("")
+    expect(notice).to_be_hidden()
+    first, retry = state["chat_requests"]
+    assert first["message"] == "Line one\nline two" and retry == first
+
+    page.get_by_role("button", name="New chat").click()
+    expect(page.locator("#chat-empty")).to_be_visible()
+    expect(page.locator(".chat-turn")).to_have_count(0)
+    question.fill("Fresh question")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    fresh = state["chat_requests"][2]
+    assert fresh["conversation"] != first["conversation"] and fresh["version"] == 0
+
+    # The conversation belongs to the browser session and returns after a reload.
+    page.reload()
+    expect(page.locator(".chat-question")).to_have_text("You: Fresh question")
+    expect(page.locator("#chat-empty")).to_be_hidden()
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_draft_deep_link_opens_the_editor_view_on_the_same_route(ui):
+    page, state = ui
+    page.goto(AGENT + "?draft=test")
+    expect(page.locator("#workspace")).to_be_visible()
+    expect(page.get_by_role("link", name="Listing drafts")).to_have_attribute("aria-current", "page")
+    expect(page.locator("#agent-chat")).to_be_hidden()
+    expect(page.locator("#assistant-form")).to_be_hidden()
+    expect(page.locator("#handoff-link")).to_have_attribute("href", BASE + "?draft=test")
+    assert page.url == AGENT + "?draft=test"
+
+    page.get_by_role("button", name="New chat").click()
+    expect(page.locator("#chat-empty")).to_be_visible()
+    expect(page.locator("#listing-editor")).to_be_hidden()
+    assert page.url == AGENT
+
+    page.goto(AGENT + "?view=drafts")
+    expect(page.locator("#draft-list button")).to_have_count(1)
+    expect(page.locator("#draft-picker")).to_be_visible()
+    expect(page.locator("#agent-chat")).to_be_hidden()

@@ -62,7 +62,7 @@
       : !f.price ? 'Enter a custom price' + (market ? ' or choose a market adjustment.' : '.')
       : 'Custom price · kept as entered.' + (market ? ' Choose a percentage to replace it with the current market reference.' : '');
   }
-  function notice(text) { $('notice').textContent = text; $('notice').hidden = !text; }
+  function notice(text, failed) { $('notice').textContent = text; $('notice').hidden = !text; $('notice').classList.toggle('is-error', Boolean(failed)); }
   async function api(path, body, method) {
     const upload = body instanceof FormData;
     const response = await fetch(base + path, {method: method || (body ? 'POST' : 'GET'),
@@ -85,7 +85,7 @@
     lockState();
     document.querySelectorAll('button').forEach(b => b.disabled = true);
     try { await fn(); notice(''); }
-    catch (error) { notice(error.message); }
+    catch (error) { notice(error.message, true); }
     finally { busy = false; document.querySelectorAll('button').forEach(b => b.disabled = false); lockState(); }
   }
   const path = suffix => '/drafts/' + draft.id + suffix;
@@ -522,56 +522,136 @@
     say('Ask me to make a listing for a sealed product or check refunds by order or return ID.');
   }
   const conversationKey = 'degen-shop-chat-' + config.userId;
+  const app = document.querySelector('.listing-app');
   let conversation, chatVersion = 0, retryTurn = null;
+  function fitComposer() {
+    const input = $('assistant-message');
+    input.style.height = 'auto';
+    input.style.height = input.scrollHeight + 'px';
+  }
+  function focusChat() {
+    // Keep typing on desktop. On touch, do not raise the keyboard uninvited.
+    (matchMedia('(pointer: fine)').matches ? $('assistant-message') : $('agent-chat')).focus();
+  }
+  function scrollToTurn(turn) {
+    const chat = $('agent-chat');
+    if (turn) chat.scrollTop += turn.getBoundingClientRect().top - chat.getBoundingClientRect().top - 16;
+  }
+  // The chat and the listing editor are two views of one page, so the
+  // conversation, composer text and open draft all survive switching.
+  function showView(view, draftId) {
+    app.dataset.view = view;
+    $('agent-chat').hidden = $('assistant-form').hidden = view !== 'agent';
+    $('listing-editor').hidden = view !== 'drafts';
+    for (const link of document.querySelectorAll('.agent-views a')) {
+      if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    const url = new URL(location.href);
+    url.searchParams.delete('view');
+    if (view === 'agent') url.searchParams.delete('draft');
+    else if (draftId) url.searchParams.set('draft', draftId);
+    else if (!url.searchParams.has('draft')) url.searchParams.set('view', 'drafts');
+    history.replaceState(null, '', url);
+    if (view === 'agent') { fitComposer(); scrollToTurn($('assistant-log').lastElementChild); }
+  }
+  function openSavedDraft(id) {
+    return task(async () => {
+      if (dirty && draft?.status === 'draft') await save();
+      hydrate(await api('/drafts/' + encodeURIComponent(id)));
+      step(draft.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1);
+      showView('drafts', id);
+      document.querySelector('.agent-views [data-view="drafts"]').focus();
+    });
+  }
+  function spoken(text) {
+    const label = document.createElement('span');
+    label.className = 'sr-only';
+    label.textContent = text;
+    return label;
+  }
+  function addTurn(question) {
+    const turn = document.createElement('div'), line = document.createElement('p');
+    turn.className = 'chat-turn';
+    line.className = 'chat-question';
+    line.append(spoken('You: '), question);
+    turn.append(line);
+    $('assistant-log').append(turn);
+    return turn;
+  }
   function newConversation() {
     conversation = crypto.randomUUID();
     sessionStorage.setItem(conversationKey, conversation);
     chatVersion = 0;
     retryTurn = null;
-    $('chat-starters').hidden = false;
+    $('chat-empty').hidden = false;
     $('assistant-message').value = '';
     $('assistant-log').replaceChildren();
+    fitComposer();
   }
   function renderChat(state) {
-    $('chat-starters').hidden = state.turns.length > 0;
+    $('chat-empty').hidden = state.turns.length > 0;
     $('assistant-log').replaceChildren();
     for (const turn of state.turns) {
-      say('You: ' + turn.question).classList.add('chat-question');
-      const line = say(turn.answer, turn.draft_id);
-      const textNode = line.firstChild;
-      if (textNode?.nodeType === Node.TEXT_NODE) {
-        const parts = turn.answer.split(/(\*\*[^*]+\*\*)/g);
-        textNode.replaceWith(...parts.map(part => {
-          if (!part.startsWith('**') || !part.endsWith('**')) return part;
-          const strong = document.createElement('strong');
-          strong.textContent = part.slice(2, -2);
-          return strong;
-        }));
-      }
-      for (const [label, url] of Object.entries(turn.sources || {})) {
+      const answer = document.createElement('div'), text = document.createElement('p');
+      answer.className = 'chat-answer';
+      text.append(spoken('Degen Agent: '), ...turn.answer.split(/(\*\*[^*]+\*\*)/g).map(part => {
+        if (!part.startsWith('**') || !part.endsWith('**')) return part;
+        const strong = document.createElement('strong');
+        strong.textContent = part.slice(2, -2);
+        return strong;
+      }));
+      answer.append(text);
+      if (turn.draft_id) {
+        // The href stays a real deep link; a plain click opens the draft in place.
         const link = document.createElement('a');
-        link.href = url;
-        link.textContent = label;
-        line.append(' · ', link);
+        link.className = 'chat-draft';
+        link.href = base + '?draft=' + encodeURIComponent(turn.draft_id);
+        link.dataset.draft = turn.draft_id;
+        link.textContent = 'Open saved draft';
+        answer.append(link);
       }
+      const sources = Object.entries(turn.sources || {});
+      if (sources.length) {
+        const row = document.createElement('div'), heading = document.createElement('span');
+        row.className = 'chat-sources';
+        heading.textContent = 'Sources';
+        row.append(heading);
+        for (const [name, url] of sources) {
+          const link = document.createElement('a');
+          link.href = url;
+          link.textContent = name;
+          if (/^https?:/i.test(url)) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+          row.append(link);
+        }
+        answer.append(row);
+      }
+      addTurn(turn.question).append(answer);
     }
     chatVersion = state.version;
+    scrollToTurn($('assistant-log').lastElementChild);
   }
   async function askManager(message) {
     const input = $('assistant-message');
     if (retryTurn?.message !== message) {
       retryTurn = {conversation, version: chatVersion, request_id: crypto.randomUUID(), message};
     }
-    say('You: ' + message).classList.add('chat-question');
+    $('chat-empty').hidden = true;
+    $('assistant-log').querySelector('.is-pending')?.remove();
+    const pending = addTurn(message);
+    pending.classList.add('is-pending');
+    scrollToTurn(pending);
     try {
       renderChat(await api('/chat', retryTurn));
       retryTurn = null;
     } catch (error) {
       input.value = message;
+      fitComposer();
       const state = await api('/chat/' + conversation);
       renderChat(state);
       if (state.last_request === retryTurn.request_id) {
         input.value = '';
+        fitComposer();
         retryTurn = null;
         return;
       }
@@ -580,12 +660,35 @@
     }
   }
   if (config.managerChat) {
-    $('chat-new').onclick = newConversation;
+    const plainClick = event => !(event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+    $('chat-new').onclick = () => { newConversation(); notice(''); showView('agent'); focusChat(); };
+    for (const link of document.querySelectorAll('.agent-views a')) {
+      link.onclick = event => { if (plainClick(event)) { event.preventDefault(); showView(link.dataset.view); } };
+    }
     for (const prompt of $('chat-starters').querySelectorAll('button')) {
-      prompt.onclick = () => { $('assistant-message').value = prompt.textContent; assistantForm.requestSubmit(); };
+      prompt.onclick = () => { $('assistant-message').value = prompt.textContent; assistantForm.requestSubmit(); focusChat(); };
+    }
+    $('assistant-log').addEventListener('click', event => {
+      const link = event.target.closest('a[data-draft]');
+      if (link && plainClick(event)) { event.preventDefault(); openSavedDraft(link.dataset.draft); }
+    });
+    $('assistant-message').addEventListener('input', fitComposer);
+    const viewport = window.visualViewport;
+    if (viewport) {
+      // Size the phone layout to the visible area so the on-screen keyboard
+      // does not cover the composer. Pinch zoom keeps the last layout size.
+      const fitViewport = () => {
+        if (Math.abs(viewport.scale - 1) > 0.01) return;
+        document.documentElement.style.setProperty('--agent-viewport', Math.floor(viewport.height) + 'px');
+        if (app.dataset.view === 'agent') window.scrollTo(0, 0);
+      };
+      viewport.addEventListener('resize', fitViewport);
+      fitViewport();
     }
     conversation = sessionStorage.getItem(conversationKey);
     if (!conversation) newConversation();
+    const query = new URLSearchParams(location.search);
+    showView(query.get('draft') || query.get('view') === 'drafts' ? 'drafts' : 'agent');
   }
   if (assistantForm) $('assistant-message').onkeydown = event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -598,7 +701,12 @@
     const input = $('assistant-message'), message = input.value.trim();
     if (!message || busy) return;
     input.value = '';
-    if (config.managerChat) task(() => askManager(message));
+    if (config.managerChat) {
+      fitComposer();
+      task(() => askManager(message));
+      // Clicking Send disables the button; return desktop focus to the composer.
+      if (event.submitter && matchMedia('(pointer: fine)').matches) input.focus();
+    }
     else { say('You: ' + message); task(() => answer(message)); }
   };
   task(async () => {
@@ -610,7 +718,6 @@
     await list(); await loadPresets();
     const id = new URLSearchParams(location.search).get('draft');
     if (id) {
-      if ($('listing-editor')) $('listing-editor').open = true;
       hydrate(await api('/drafts/' + encodeURIComponent(id)));
       step(draft.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1);
     }
