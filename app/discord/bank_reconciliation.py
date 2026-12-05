@@ -403,6 +403,8 @@ def _payment_rails_compatible(bank_rails: set[str], transaction_rails: set[str])
 
 
 def transaction_bank_match_block_reason(tx: Transaction) -> str:
+    if tx.payment_method == "store_credit":
+        return "Store credit has no corresponding bank movement."
     text = " ".join([tx.source_content or "", tx.payment_method or "", tx.notes or ""]).lower()
     if _contains_any(text, UNPAID_DISCORD_MARKERS):
         return "Discord text says the money is owed or unpaid, so it should not be matched to a bank movement."
@@ -812,6 +814,8 @@ def load_matchable_transactions(session: Session, rows: list[dict[str, Any]]) ->
 
 
 def _transaction_match_amount(row: Transaction) -> float:
+    if row.payment_method == "mixed" and re.search(r"\bstore\s+credit\b", row.source_content or "", re.I):
+        return abs(_transaction_signed_amount(row))
     if row.amount is not None:
         return abs(normalize_money_value(row.amount))
     return abs(normalize_money_value(row.money_in) or normalize_money_value(row.money_out))

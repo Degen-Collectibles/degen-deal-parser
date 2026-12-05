@@ -139,6 +139,7 @@ def sync_transaction_from_message(session: Session, row: DiscordMessage) -> Opti
         transaction = existing
 
     financials = compute_financials(
+        payment_method=row.payment_method,
         parsed_type=row.deal_type,
         parsed_category=row.category,
         amount=row.amount,
