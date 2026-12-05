@@ -79,9 +79,9 @@
         </a>
       {% endfor %}
       {% if can_photo_listing or tiktok_employee_allowed %}
-        <a class="pt-row" href="/tiktok/products/assistant">
+        <a class="pt-row" href="{{ '/team/agent' if degen_agent_enabled else '/tiktok/products/assistant' }}">
           <span class="pt-ico">{{ icon('camera') }}</span>
-          <span class="pt-row-body"><span class="pt-row-title">{{ 'TikTok assistant' if tiktok_employee_allowed else 'Photo to listing' }}</span></span>
+          <span class="pt-row-body"><span class="pt-row-title">{{ 'Degen Agent' if degen_agent_enabled else 'TikTok assistant' if tiktok_employee_allowed else 'Photo to listing' }}</span></span>
           <span class="pt-chev">{{ icon('chev') }}</span>
         </a>
       {% endif %}

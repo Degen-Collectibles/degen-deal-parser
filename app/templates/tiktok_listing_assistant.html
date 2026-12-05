@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <title>{{ 'TikTok assistant' if employee_assistant else 'Photo to listing' }} · Degen</title>
+  <title>{{ 'Degen Agent' if manager_chat else 'TikTok assistant' if employee_assistant else 'Photo to listing' }} · Degen</title>
   <link rel="stylesheet" href="/static/linear.css"><link rel="stylesheet" href="/static/safe-area.css">
   <link rel="stylesheet" href="/static/tiktok-listing-assistant.css">
 </head>
@@ -11,14 +11,14 @@
 {% set staff_drafting = employee_assistant and current_user.role not in ('admin','manager') %}
 <main class="listing-app">
   {% if preview_mode %}<p class="badge">Local demo · {% if listing_preview_live_ai|default(false) %}Live AI · TikTok submission simulated{% else %}AI and TikTok submissions are simulated{% endif %}</p>{% endif %}
-  <header class="listing-header"><div>{% if not manager_chat %}<p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p>{% endif %}<h1>{{ 'TikTok assistant' if employee_assistant else 'Photo to listing' }}</h1>{% if not employee_assistant %}<p class="muted">A clean product image. Your Degen style. Ready for review.</p>{% endif %}</div>{% if not employee_assistant %}<span class="badge">Admin & manager</span>{% endif %}</header>
+  <header class="listing-header"><div>{% if not manager_chat %}<p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p>{% endif %}<h1>{{ 'Degen Agent' if manager_chat else 'TikTok assistant' if employee_assistant else 'Photo to listing' }}</h1>{% if not employee_assistant %}<p class="muted">A clean product image. Your Degen style. Ready for review.</p>{% endif %}</div>{% if not employee_assistant %}<span class="badge">Admin & manager</span>{% endif %}</header>
 {% if employee_assistant %}
-  <section class="panel{% if manager_chat %} shop-chat{% endif %}" aria-label="TikTok shop chat">
+  <section class="panel{% if manager_chat %} shop-chat{% endif %}" aria-label="Degen assistant chat">
     {% if manager_chat %}<div class="chat-tools"><button type="button" id="chat-new" class="quiet">New chat</button></div>
-    <div id="chat-starters"><button type="button">How did our latest stream do?</button><button type="button">Which refunds need attention?</button><button type="button">What sold best this week?</button></div>{% endif %}
+    <div id="chat-starters"><button type="button">How did our latest stream do?</button><button type="button">Which refunds need attention?</button><button type="button">What sold best on Shopify this week?</button></div>{% endif %}
     <div id="assistant-log" role="log" aria-live="polite"></div>
     <form id="assistant-form">
-      <label for="assistant-message">{{ 'Message the shop assistant' if manager_chat else 'Ask about refunds or prepare a sealed listing' }}</label>
+      <label for="assistant-message">{{ 'Message Degen Agent' if manager_chat else 'Ask about refunds or prepare a sealed listing' }}</label>
       <div class="actions"><textarea id="assistant-message" rows="2" maxlength="3500" required placeholder="{{ 'How did last night’s stream do?' if manager_chat else 'Make a listing for … or paste order IDs to check refunds' }}"></textarea><button class="primary">Send</button></div>
     </form>
   </section>

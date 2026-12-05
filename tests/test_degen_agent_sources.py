@@ -1,0 +1,150 @@
+import hashlib
+import json
+from datetime import timedelta
+
+from sqlmodel import Session, SQLModel, create_engine
+
+from app import agent_sources
+from app.models import AppSetting, DiscordMessage, WatchedChannel, utcnow
+from app.tiktok.shop_chat import ShopTools
+
+
+def test_messages_must_be_individually_shared_current_and_synced(monkeypatch):
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[AppSetting.__table__, DiscordMessage.__table__, WatchedChannel.__table__])
+    now = utcnow()
+    approved = "100000000000000011"
+    secret = "100000000000000012"
+    channel = "100000000000000001"
+    with Session(engine) as db:
+        db.add(WatchedChannel(channel_id=channel))
+        rows = [DiscordMessage(discord_message_id=mid, guild_id=channel, channel_id=channel,
+                    channel_name="mixed", content=body, created_at=now)
+                for mid, body in [(approved, "Orchid restock is Thursday"), (secret, "Orchid owner-only")]]
+        db.add_all(rows)
+        db.commit()
+        tool = ShopTools(db)
+        assert tool.discord_search("Orchid")["messages"] == []
+        digest = hashlib.sha256(rows[0].content.encode()).hexdigest()
+        db.add(AppSetting(key=f"agent_shared:discord:{approved}", value=json.dumps({"digest": digest})))
+        db.commit()
+        assert [m["text"] for m in tool.discord_search("Orchid")["messages"]] == ["Orchid restock is Thursday"]
+        tool.previous_refs = {"discord": [approved, secret]}
+        assert len(tool.recheck_shared_records()["discord"]["messages"]) == 1
+        for field, value in [("is_deleted", True), ("deleted_at", now)]:
+            setattr(rows[0], field, value)
+            db.commit()
+            assert not tool.discord_search("Orchid")["messages"]
+            setattr(rows[0], field, False if field == "is_deleted" else None)
+        from sqlmodel import select
+        watch = db.exec(select(WatchedChannel)).one()
+        watch.is_enabled = False
+        db.commit()
+        assert not tool.discord_search("Orchid")["messages"]
+        watch.is_enabled = True
+        rows[0].content = "Orchid revised owner-only record"
+        rows[0].edited_at = now + timedelta(seconds=1)
+        db.commit()
+        assert tool.discord_search("Orchid")["messages"] == []
+
+
+def test_mail_rechecks_exact_shared_excerpt_and_revocation(monkeypatch):
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[AppSetting.__table__])
+    excerpt = {"subject": "dispatch", "date": "", "excerpt": "shared dispatch"}
+    encoded = json.dumps(excerpt)
+    monkeypatch.setattr(agent_sources, "shared_mail_token", lambda db: "test")
+    monkeypatch.setattr(agent_sources, "email_excerpt", lambda token, mid: dict(excerpt))
+    with Session(engine) as db:
+        tool = ShopTools(db)
+        assert tool.email_search("dispatch")["messages"] == []
+        grant = AppSetting(key="agent_shared:email:ab", value=json.dumps({
+            "digest": agent_sources.fingerprint(encoded), "search_text": encoded}))
+        db.add(grant)
+        db.commit()
+        assert tool.email_search("dispatch")["messages"] == [excerpt]
+        tool.previous_refs = {"email": ["ab"]}
+        excerpt["excerpt"] = "owner decision"
+        assert tool.recheck_shared_records()["email"]["messages"] == []
+        db.delete(grant)
+        db.commit()
+        assert tool.recheck_shared_records()["email"]["messages"] == []
+
+
+def test_sales_period_and_inventory_access():
+    from app.models import ShopifyOrder
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[ShopifyOrder.__table__])
+    now = utcnow()
+    with Session(engine) as db:
+        for status in ("paid", "pending", "refunded"):
+            db.add(ShopifyOrder(shopify_order_id=status, order_number=status, financial_status=status,
+                   created_at=now, updated_at=now, line_items_json='[{"title":"Box","price":25,"quantity":2}]'))
+        db.commit()
+        tool = ShopTools(db)
+        assert "error" in tool.inventory("Box")
+        assert "error" in tool.call_tool("shopify_sales", {"start":now-timedelta(days=45), "end":now})
+        sales = tool.shopify_sales(now-timedelta(hours=1), now+timedelta(hours=1))
+        assert sales["paid_orders"] == 1
+        assert sales["line_item_revenue"] == 50
+        assert sales["top_products_by_revenue"][0]["quantity"] == 2
+
+
+def test_shared_gmail_profile_refresh_and_exclusions(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from app import agent_sharing as sharing
+    from app.models import GmailConnection
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[GmailConnection.__table__])
+    config = SimpleNamespace(google_gmail_account="someone@example.org")
+    monkeypatch.setattr(sharing, "get_settings", lambda: config)
+    with Session(engine) as db:
+        with pytest.raises(ValueError, match="configuration"):
+            sharing.shared_mail_token(db)
+        config.google_gmail_account = sharing.SHARED_MAILBOX
+        db.add(GmailConnection(email_address=sharing.SHARED_MAILBOX))
+        db.commit()
+        def refresh(session, conn):
+            conn.history_id = "token-refresh-test"
+            session.add(conn)
+            return "test"
+        monkeypatch.setattr(sharing, "access_token_for_gmail_connection", refresh)
+        profile = {"emailAddress": "wrong@example.org"}
+        monkeypatch.setattr(sharing, "_gmail_get", lambda *a, **kw: profile)
+        with pytest.raises(ValueError, match="identity"):
+            sharing.shared_mail_token(db)
+        profile["emailAddress"] = sharing.SHARED_MAILBOX
+        assert sharing.shared_mail_token(db) == "test"
+        assert db.get(GmailConnection, 1).history_id == "token-refresh-test"
+    for label in ("SPAM", "DRAFT", "TRASH"):
+        monkeypatch.setattr(sharing, "_gmail_get", lambda *a, **kw: {"id": "ab", "labelIds": [label]})
+        assert sharing.email_excerpt("test", "ab") is None
+
+
+def test_grant_operator_preview_approve_revoke(monkeypatch, capsys):
+    import sys
+    import pytest
+    from sqlmodel import select
+    from app.models import AuditLog
+    from scripts import agent_share as cli
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[AppSetting.__table__, AuditLog.__table__])
+    monkeypatch.setattr(cli, "engine", engine)
+    monkeypatch.setattr(cli, "review_text", lambda *args: "synthetic store buy")
+    base = ["agent_share", "discord", "100000000000000011"]
+    monkeypatch.setattr(sys, "argv", base)
+    cli.main()
+    digest = capsys.readouterr().out.splitlines()[-1]
+    monkeypatch.setattr(sys, "argv", base + ["--approve", "wrong"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    monkeypatch.setattr(sys, "argv", base + ["--approve", digest])
+    cli.main()
+    monkeypatch.setattr(sys, "argv", base + ["--revoke"])
+    cli.main()
+    with Session(engine) as db:
+        assert not db.exec(select(AppSetting)).all()
+        audits = db.exec(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [a.action for a in audits] == ["agent.share.approve","agent.share.revoke"]
+        assert all("synthetic store buy" not in a.details_json for a in audits)
