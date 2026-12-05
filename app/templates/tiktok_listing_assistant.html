@@ -9,23 +9,46 @@
 <body>
 {% include '_linear_sidebar.html' %}
 {% set staff_drafting = employee_assistant and current_user.role not in ('admin','manager') %}
-<main class="listing-app">
+<main class="listing-app{% if manager_chat %} agent-app{% endif %}"{% if manager_chat %} data-view="agent"{% endif %}>
   {% if preview_mode %}<p class="badge">Local demo · {% if listing_preview_live_ai|default(false) %}Live AI · TikTok submission simulated{% else %}AI and TikTok submissions are simulated{% endif %}</p>{% endif %}
-  <header class="listing-header"><div>{% if not manager_chat %}<p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p>{% endif %}<h1>{{ 'Degen Agent' if manager_chat else 'TikTok assistant' if employee_assistant else 'Photo to listing' }}</h1>{% if not employee_assistant %}<p class="muted">A clean product image. Your Degen style. Ready for review.</p>{% endif %}</div>{% if not employee_assistant %}<span class="badge">Admin & manager</span>{% endif %}</header>
+{% if manager_chat %}
+  {# Degen Agent workspace: the chat and the listing editor are two views of this page. #}
+  <header class="agent-header">
+    <h1>Degen Agent</h1>
+    <nav class="agent-views" aria-label="Degen Agent views"><a href="?view=agent" data-view="agent" aria-current="page">Agent</a><a href="?view=drafts" data-view="drafts">Listing drafts</a></nav>
+    <button type="button" id="chat-new" class="quiet">New chat</button>
+  </header>
+  <section id="agent-chat" class="shop-chat" aria-label="Degen assistant chat" tabindex="0">
+    <div class="chat-column">
+      <div id="chat-empty" class="chat-empty" hidden>
+        <h2>Ask about the shop</h2>
+        <p class="muted">Shopify, TikTok Shop, inventory, and shared Discord and email records.</p>
+        <div id="chat-starters" role="group" aria-label="Starter questions"><button type="button">How did our latest stream do?</button><button type="button">Which refunds need attention?</button><button type="button">What sold best on Shopify this week?</button></div>
+      </div>
+      <div id="assistant-log" role="log" aria-live="polite"></div>
+    </div>
+  </section>
+{% else %}
+  <header class="listing-header"><div><p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p><h1>{{ 'TikTok assistant' if employee_assistant else 'Photo to listing' }}</h1>{% if not employee_assistant %}<p class="muted">A clean product image. Your Degen style. Ready for review.</p>{% endif %}</div>{% if not employee_assistant %}<span class="badge">Admin & manager</span>{% endif %}</header>
 {% if employee_assistant %}
-  <section class="panel{% if manager_chat %} shop-chat{% endif %}" aria-label="Degen assistant chat">
-    {% if manager_chat %}<div class="chat-tools"><button type="button" id="chat-new" class="quiet">New chat</button></div>
-    <div id="chat-starters"><button type="button">How did our latest stream do?</button><button type="button">Which refunds need attention?</button><button type="button">What sold best on Shopify this week?</button></div>{% endif %}
+  <section class="panel" aria-label="Degen assistant chat">
     <div id="assistant-log" role="log" aria-live="polite"></div>
     <form id="assistant-form">
-      <label for="assistant-message">{{ 'Message Degen Agent' if manager_chat else 'Ask about refunds or prepare a sealed listing' }}</label>
-      <div class="actions"><textarea id="assistant-message" rows="2" maxlength="3500" required placeholder="{{ 'How did last night’s stream do?' if manager_chat else 'Make a listing for … or paste order IDs to check refunds' }}"></textarea><button class="primary">Send</button></div>
+      <label for="assistant-message">Ask about refunds or prepare a sealed listing</label>
+      <div class="actions"><textarea id="assistant-message" rows="2" maxlength="3500" required placeholder="Make a listing for … or paste order IDs to check refunds"></textarea><button class="primary">Send</button></div>
     </form>
   </section>
   {% endif %}
+{% endif %}
 <div id="notice" role="status" aria-live="polite" hidden></div>
 <div id="image-recovery" hidden><button type="button" id="retry-image">Try again</button> <button type="button" id="change-image">Change image/details</button></div>
-  {% if manager_chat %}<details id="listing-editor"><summary>Listing drafts and editor</summary>{% endif %}
+  {% if manager_chat %}
+  <form id="assistant-form" class="chat-composer">
+    <label for="assistant-message" class="sr-only">Message Degen Agent</label>
+    <div class="composer-field"><textarea id="assistant-message" rows="1" maxlength="3500" required placeholder="Message Degen Agent"></textarea><button class="primary">Send</button></div>
+    <p class="composer-hint muted small">Enter to send · Shift+Enter for a new line</p>
+  </form>
+  <div id="listing-editor" class="agent-drafts" hidden>{% endif %}
   <section id="draft-picker" class="panel">
     <div class="section-head"><div><h2>Start with a product</h2><p class="muted">Take a photo or find a sealed product by name.</p></div><button id="new-draft" class="primary">New listing</button></div>
     <div id="draft-list" class="draft-list"></div>
@@ -97,7 +120,7 @@
       <div id="stock-transfer" hidden><h3>Move sealed stock to Live Rip</h3><p>Pause the listing in TikTok Seller Center first. Keep it paused until the transfer is verified, and avoid editing stock elsewhere during the transfer.</p><button id="refresh-stock">Refresh available stock</button><p id="stock-counts" role="status"></p><label>Units to move<input id="transfer-amount" type="number" min="1" step="1"></label><button id="preview-transfer">Preview transfer</button><p id="transfer-summary" role="status"></p><button id="confirm-transfer" hidden>Confirm stock transfer</button><button id="reconcile-transfer" hidden>Check transfer outcome</button></div>
     </section>
   </div>
-{% if manager_chat %}</details>{% endif %}
+{% if manager_chat %}</div>{% endif %}
 </main>
 <script id="listing-config" type="application/json">{{ {"csrf": csrf_token, "managerChat": manager_chat|default(false), "userId": current_user.id|default(0)}|tojson }}</script>
 <script src="/static/tiktok-listing-assistant.js" defer></script>
