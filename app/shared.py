@@ -759,7 +759,7 @@ PARSE_STATUS_OPTIONS = [
 ]
 DEAL_TYPE_OPTIONS = ["", "sell", "buy", "trade", "unknown"]
 ENTRY_KIND_OPTIONS = ["", "sale", "buy", "trade", "expense", "unknown"]
-PAYMENT_METHOD_OPTIONS = ["", "cash", "zelle", "venmo", "paypal", "card", "mixed", "trade", "unknown"]
+PAYMENT_METHOD_OPTIONS = ["", "cash", "zelle", "venmo", "paypal", "card", "store_credit", "mixed", "trade", "unknown"]
 CASH_DIRECTION_OPTIONS = ["", "to_store", "from_store", "none", "unknown"]
 CATEGORY_OPTIONS = ["", "slabs", "singles", "sealed", "packs", "mixed", "accessories", "unknown"]
 IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
@@ -5053,6 +5053,7 @@ def compute_manual_financials(
     expense_category_override: Optional[str],
 ):
     financials = compute_financials(
+        payment_method=row.payment_method,
         parsed_type=deal_type,
         parsed_category=category,
         amount=amount,
@@ -5062,6 +5063,10 @@ def compute_manual_financials(
 
     entry_kind = entry_kind_override or financials.entry_kind
     expense_category = expense_category_override or financials.expense_category
+    if row.payment_method == "store_credit":
+        return entry_kind, 0.0, 0.0, expense_category
+    if row.payment_method == "mixed" and entry_kind == financials.entry_kind:
+        return entry_kind, financials.money_in, financials.money_out, expense_category
     normalized_amount = round(float(amount or 0.0), 2)
     money_in = 0.0
     money_out = 0.0
@@ -6006,6 +6011,7 @@ def recompute_financial_fields(session: Session) -> int:
     updated = 0
     for row in rows:
         financials = compute_financials(
+            payment_method=row.payment_method,
             parsed_type=row.deal_type,
             parsed_category=row.category,
             amount=row.amount,

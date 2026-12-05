@@ -88,6 +88,7 @@ LEDGER_TRANSACTION_PAYMENT_METHOD_CHOICES = [
     {"value": "paypal", "label": "PayPal"},
     {"value": "card", "label": "Card"},
     {"value": "check", "label": "Check"},
+    {"value": "store_credit", "label": "Store credit"},
     {"value": "mixed", "label": "Mixed"},
 ]
 
@@ -450,7 +451,11 @@ def _cash_transaction_amount(tx: Transaction) -> float:
 def _cash_transaction_signed_amount(tx: Transaction) -> float:
     if tx.money_in or tx.money_out:
         return _money((tx.money_in or 0.0) - (tx.money_out or 0.0))
-    amount = abs(_money(tx.amount))
+    if tx.payment_method == "store_credit" or (
+        tx.payment_method == "mixed" and tx.money_in is not None and tx.money_out is not None
+    ):
+        return 0.0
+    amount = _cash_transaction_amount(tx)
     if (tx.entry_kind or "").lower() in {"buy", "expense", "trade"}:
         return -amount
     return amount
@@ -576,7 +581,7 @@ def _discord_financial_row_view(tx: Transaction) -> dict[str, Any]:
             "entry_kind": tx.entry_kind,
             "payment_method": tx.payment_method,
             "expense_category": category,
-            "amount": _cash_transaction_amount(tx),
+            "amount": tx.amount if tx.amount is not None else _cash_transaction_amount(tx),
             "source_content": tx.source_content,
         },
     }
@@ -635,7 +640,7 @@ def _discord_deal_row_view(tx: Transaction) -> dict[str, Any]:
             "entry_kind": tx.entry_kind,
             "payment_method": tx.payment_method,
             "expense_category": category,
-            "amount": _cash_transaction_amount(tx),
+            "amount": tx.amount if tx.amount is not None else _cash_transaction_amount(tx),
             "source_content": tx.source_content,
         },
     }
@@ -691,7 +696,7 @@ def _cash_row_view(tx: Transaction) -> dict[str, Any]:
             "entry_kind": tx.entry_kind,
             "payment_method": tx.payment_method,
             "expense_category": category,
-            "amount": _cash_transaction_amount(tx),
+            "amount": tx.amount if tx.amount is not None else _cash_transaction_amount(tx),
             "source_content": tx.source_content,
         },
     }

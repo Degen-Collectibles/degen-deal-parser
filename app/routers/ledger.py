@@ -410,13 +410,26 @@ def ledger_transaction_edit_form(
     normalized_expense_category = (
         (expense_category if expense_category is not None else row.expense_category) or "uncategorized"
     ).strip() or "uncategorized"
-    if normalized_entry_kind == "trade" and amount is None:
+    credit_review = False
+    if normalized_payment_method == "store_credit":
+        money_in, money_out = 0.0, 0.0
+    elif normalized_payment_method == "mixed" and "store credit" in (row.content or "").lower():
+        financials = compute_financials(
+            parsed_type=_deal_type_for_ledger_entry_kind(normalized_entry_kind),
+            parsed_category=normalized_expense_category, amount=normalized_amount,
+            payment_method=normalized_payment_method, cash_direction=row.cash_direction,
+            message_text=row.content or "",
+        )
+        money_in, money_out = financials.money_in, financials.money_out
+        credit_review = financials.requires_review
+    elif normalized_entry_kind == "trade" and amount is None:
         money_in = round(float(row.money_in or 0.0), 2)
         money_out = round(float(row.money_out or 0.0), 2)
     else:
         money_in, money_out = _money_for_ledger_entry(normalized_entry_kind, normalized_amount)
     incomplete = (
-        parsed_amount is None
+        credit_review
+        or parsed_amount is None
         or normalized_entry_kind == "unknown"
         or normalized_expense_category in {"", "uncategorized"}
     )

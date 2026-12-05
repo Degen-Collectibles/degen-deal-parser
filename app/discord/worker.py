@@ -1467,6 +1467,7 @@ async def process_row(row_id: int):
                     **learned_rule_event,
                 )
             financials = compute_financials(
+                payment_method=result.get("parsed_payment_method"),
                 parsed_type=result.get("parsed_type"),
                 parsed_category=result.get("parsed_category"),
                 amount=result.get("parsed_amount"),
@@ -1491,7 +1492,7 @@ async def process_row(row_id: int):
             primary_row.trade_summary = result.get("parsed_trade_summary")
             primary_row.notes = result.get("parsed_notes")
             primary_row.confidence = result.get("confidence")
-            primary_row.needs_review = bool(result.get("needs_review", False))
+            primary_row.needs_review = bool(result.get("needs_review", False) or financials.requires_review)
             primary_row.image_summary = result.get("image_summary")
             primary_row.entry_kind = financials.entry_kind
             primary_row.money_in = financials.money_in
