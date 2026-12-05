@@ -37,6 +37,8 @@ def dashboard_page(
         return denial
 
     user = getattr(request.state, "current_user", None)
+    from .tiktok_listing_assistant import manager_chat_enabled
+
     review_summary = get_summary(session, status="review_queue")
     overall_summary = get_summary(session)
     dashboard_snapshot = build_dashboard_snapshot(session)
@@ -257,6 +259,7 @@ def dashboard_page(
             "request": request,
             "title": "Dashboard",
             "current_user": user,
+            "manager_chat": manager_chat_enabled(user),
             "review_summary": review_summary,
             "overall_summary": overall_summary,
             "dashboard_snapshot": dashboard_snapshot,

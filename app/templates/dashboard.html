@@ -18,6 +18,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <title>{{ title }}</title>
     <style>
+        .db-agent-entry { display: inline-flex; align-items: center; gap: 1rem; min-height: 44px; padding: 0 1rem; margin-bottom: 1rem; border-radius: 8px; background: var(--cx-orange, #ff994a); color: #16100b; font-weight: 600; text-decoration: none; }
         @media (max-width:1000px){ .db-hero, .db-grid, .db-panels, .db-workstreams { grid-template-columns:1fr; } }
         @media (max-width:720px){ .db-hero, .db-grid, .db-panels, .db-workstreams { grid-template-columns:1fr; } }
     </style>
@@ -36,6 +37,10 @@
             <div>&#9888; System updates look delayed &mdash; new Discord messages may not be arriving yet</div>
             <a href="/status">Check Status &rarr;</a>
         </div>
+        {% endif %}
+
+        {% if manager_chat %}
+        <a class="db-agent-entry" href="/team/agent">Ask Degen Agent <span aria-hidden="true">&rarr;</span></a>
         {% endif %}
 
         <!-- ══ HERO: 4 primary stat cards ════════════════════════════════ -->
