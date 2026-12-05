@@ -23,6 +23,9 @@
 <div class="pt-home">
 <div class="pt-home-cols">
 <div class="pt-home-col">
+  {% if degen_agent_enabled %}
+  <a class="pt-btn primary" href="/team/agent">Ask Degen Agent <span aria-hidden="true">&rarr;</span></a>
+  {% endif %}
 
   <section class="pt-hero {{ hero.state }}" aria-label="Today">
     <div class="pt-hero-status">
