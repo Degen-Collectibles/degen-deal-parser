@@ -1422,3 +1422,35 @@ def test_manager_chat_context_authorization_and_draft_retry(client, monkeypatch)
         assert client.post(address, json=dict(body, request_id=str(uuid4()))).status_code == 409
         monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "false")
         assert client.post(address, json=body).status_code == 404
+
+
+def test_private_chat_rechecks_sources_without_saving_excerpts(client, monkeypatch):
+    from uuid import uuid4
+    from contextlib import contextmanager
+    from app.tiktok import shop_chat
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "true")
+    monkeypatch.setattr(shop_chat.rate_limit, "check", lambda *a, **kw: True)
+    def lookup(runner, query):
+        runner.shared_refs["discord"].add("100000000000000011")
+        return {"text": "private test restock"}
+    monkeypatch.setattr(shop_chat.ShopTools, "discord_search", lookup)
+    def model(**kwargs):
+        runner = kwargs["runner"]
+        assert runner.call_tool("discord_search", {"query":"restock"})["text"] == "private test restock"
+        assert "error" in runner.call_tool("prepare_draft", {"product_name":"Example box"})
+        return "private test restock", []
+    cid = str(uuid4())
+    body = {"conversation":cid, "message":"Look for the restock", "request_id":str(uuid4()), "version":0}
+    with patch.object(shop_chat, "get_ai_client"), patch.object(shop_chat,"run_chat_turn", side_effect=model):
+        response = client.post(BASE + "/chat", json=body)
+        assert response.status_code == 200
+        assert response.json()["turns"][-1]["answer"] == "private test restock"
+    assert "private test restock" not in client.get(BASE + "/chat/" + cid).text
+    with contextmanager(client.app.dependency_overrides[get_session])() as db:
+        saved = db.exec(select(AppSetting).where(AppSetting.key.endswith(cid))).one()
+        turn = json.loads(saved.value)["turns"][-1]
+        assert turn["shared_refs"] == {"discord":["100000000000000011"]}
+        assert turn["sources"] == {} and turn["evidence"] == []
+        assert "private test restock" not in saved.value
+        audit = db.exec(select(AuditLog).where(AuditLog.resource_key == cid)).one()
+        assert json.loads(audit.details_json)["calls"][0]["arguments"] == {}

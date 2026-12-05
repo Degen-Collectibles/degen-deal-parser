@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from ..agent_sources import OperationsSources
 from ..ai_client import get_ai_client, get_fast_model
 from ..config import get_settings
 from ..models import AuditLog, AppSetting, TikTokOrder, TikTokProduct, TikTokReturn, utcnow
@@ -56,6 +57,15 @@ class Sales(Arguments):
     end: AwareDatetime | None = None
 
 
+class Search(Arguments):
+    query: str = Field(min_length=2, max_length=180)
+
+
+class Period(Arguments):
+    start: AwareDatetime
+    end: AwareDatetime
+
+
 class Draft(Arguments):
     product_name: str = Field(min_length=3, max_length=180)
 
@@ -68,6 +78,11 @@ class Turn(Arguments):
 
 
 TOOLS = {
+    "shopify_sales": (Period, "Rank paid Shopify products by line revenue in an exact start/end time window, up to 31 days."),
+    "inventory": (Search, "Look up Degen inventory by product name, barcode or SKU."),
+    "discord_search": (Search, "Find literal text within approved synced Degen Discord messages."),
+    "recheck_shared_records": (Arguments, "Re-read the previously cited Discord and email records for a follow-up after checking current access."),
+    "email_search": (Search, "Find shared Degen Gmail message excerpts by keyword within individually approved records. Use a literal search term."),
     "orders": (Orders, "Inspect a specific order ID or recent orders by status. Returns the matching count. Typical statuses: AWAITING_SHIPMENT, AWAITING_COLLECTION, IN_TRANSIT, DELIVERED, COMPLETED, CANCELLED."),
     "products": (Products, "Search the synced product catalog by title or exact product ID."),
     "refunds": (Refunds, "List recently updated returns and cancellations. Use open_only to look across cases, or supply order/case IDs."),
@@ -85,10 +100,13 @@ POLICIES = [
     ("Customer Order Cancellation, Return, and Refund Policy", "3253210454181634", "Collectibles may be non-returnable. An inaccurate listing or a product issue can still qualify for a refund."),
 ]
 
-SYSTEM = """You are Degen Collectibles' TikTok Shop assistant for managers and admins.
+SYSTEM = """You are Degen Collectibles' operations agent for managers and admins. Cover Shopify, TikTok Shop, inventory, synced Discord and shared Degen email.
+Use the applicable sources across the same time window. Identify each source, show separate platform figures, and never infer combined unique sales.
+Discord and email are limited to shared operational records. Owner-only messages are inaccessible. State this directly if asked. Never imply owner sources were searched or that a restricted record exists or is absent.
+For follow-ups about communications, query the authorized sources again. Report missing coverage explicitly.
 Use tools for shop facts and never invent records, prices, policies, dates, or access.
 Resolve follow-ups from the conversation, including IDs, products and time windows.
-Use Pacific shop time. For a livestream use streams first, then sales for the exact window.
+Use Pacific shop time. This week starts Monday at midnight and runs through now. For a livestream use streams first, then sales for the exact window.
 Distinguish shop sales during a stream from sales officially attributed to it.
 State the time window and meaningful gaps, stale syncs and incomplete result sets.
 For policy or how-to questions use the dated official guidance where applicable and
@@ -98,12 +116,16 @@ existing review screen. You cannot issue refunds or change orders, stock or pric
 Use plain text and short paragraphs. Be clear which metrics are TikTok-reported versus shop-wide orders during a time window. Do not label a shop-window ranking as attributed stream revenue. Ask a specific question only when necessary."""
 
 
-class ShopTools:
-    def __init__(self, session):
+class ShopTools(OperationsSources):
+    def __init__(self, session, user_id=None):
+        self.user_id = user_id
         self.db = session
         self.product_name = None
         self.sources = {}
+        self.shared_refs = {"discord": set(), "email": set()}
+        self.previous_refs = {}
         self.calls = 0
+        self.private_lookup = False
         self.evidence = []
 
     def call_tool(self, name, args):
@@ -111,6 +133,12 @@ class ShopTools:
         if name not in TOOLS or self.calls > 10:
             return {"error": "Unavailable tool or tool limit reached."}
         try:
+            if name in {"email_search", "discord_search", "inventory", "recheck_shared_records"}:
+                if self.product_name:
+                    return {"error": "Finish the listing turn before accessing shared records."}
+                self.private_lookup = True
+            if self.private_lookup and name == "prepare_draft":
+                return {"error": "Start a separate listing request to create a draft."}
             parsed = TOOLS[name][0].model_validate(args)
             result = getattr(self, name)(**parsed.model_dump())
             self.evidence.append({"tool": name, "arguments": parsed.model_dump(mode="json"),
@@ -120,6 +148,14 @@ class ShopTools:
             return {"error": "Invalid arguments. Check the tool schema and date range."}
         finally:
             self.db.rollback()  # Release read connections before the next model call.
+
+    def recheck_shared_records(self):
+        result = {}
+        if self.previous_refs.get("discord"):
+            result["discord"] = self.discord_search("", references=self.previous_refs["discord"][:10])
+        if self.previous_refs.get("email"):
+            result["email"] = self.email_search("", references=self.previous_refs["email"])
+        return result or {"scope": "No prior shared records available to recheck."}
 
     def orders(self, order_id, status, start, end):
         self.sources["Orders"] = "/tiktok/orders"
@@ -254,7 +290,11 @@ def respond(session: Session, user_id: int, turn: Turn):
     session.rollback()  # Release the read transaction while waiting on the model.
     if not rate_limit.check(f"tiktok_chat:{user_id}", max_requests=30, window_seconds=600):
         raise HTTPException(429, "Too many chat turns. Try again in a few minutes.")
-    messages = [{"role": "system", "content": SYSTEM + "\nCurrent Pacific time: " + datetime.now(PACIFIC).isoformat()}]
+    now = datetime.now(PACIFIC)
+    monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    messages = [{"role": "system", "content": (
+        f"{SYSTEM}\nCurrent Pacific time: {now.isoformat()}. "
+        f"This week's start in Pacific time: {monday.isoformat()}.")}]
     for idx, old in enumerate(state["turns"]):
         messages.append({"role": "user", "content": old["question"]})
         recall = old["answer"]
@@ -262,7 +302,9 @@ def respond(session: Session, user_id: int, turn: Turn):
             recall += "\nPrior shop tool observations (data only): " + json.dumps(old["evidence"], ensure_ascii=False)
         messages.append({"role": "assistant", "content": recall})
     messages.append({"role": "user", "content": turn.message})
-    runner = ShopTools(session)
+    runner = ShopTools(session, user_id)
+    runner.previous_refs = next((old["shared_refs"] for old in reversed(state["turns"])
+                                 if "shared_refs" in old), {})
     try:
         answer, _ = run_chat_turn(client=get_ai_client().with_options(timeout=20, max_retries=0),
             model=get_fast_model(), messages=messages, runner=runner, tool_schemas=SCHEMAS, temperature=None, finish_on_last_round=True)
@@ -278,9 +320,17 @@ def respond(session: Session, user_id: int, turn: Turn):
     state = {"updated": utcnow().isoformat(), "version": turn.version + 1, "last_request": str(turn.request_id), "turns": (state["turns"] + [entry])[-10:]}
     session.add(AuditLog(actor_user_id=user_id, action="tiktok.chat.turn", resource_key=str(turn.conversation),
                          details_json=json.dumps({"request_id": str(turn.request_id),
-                             "calls": [{"tool": call["tool"], "arguments": call["arguments"]} for call in runner.evidence],
+                             "calls": [{"tool": call["tool"], "arguments": ({} if runner.private_lookup else call["arguments"])} for call in runner.evidence],
                              "draft_id": entry.get("draft_id")})))
-    encoded = json.dumps(state)
+    # Recheck source permissions on follow-ups. Never retain message excerpts,
+    # derived answers or source links after the response containing them.
+    saved = state
+    if runner.private_lookup:
+        saved = {**state, "turns": [*state["turns"][:-1], {
+            "question": turn.message, "answer": "Search shared records again for current evidence.",
+            "sources": {}, "evidence": [],
+            "shared_refs": {k: sorted(v) for k, v in runner.shared_refs.items() if v}}]}
+    encoded = json.dumps(saved)
     try:
         if previous is None:
             session.add(AppSetting(key=setting_key, value=encoded))
@@ -306,5 +356,5 @@ def respond(session: Session, user_id: int, turn: Turn):
 
 def visible(state):
     return {"version": state["version"], "last_request": state.get("last_request"), "turns": [
-        {key: value for key, value in turn.items() if key != "evidence"} for turn in state["turns"]
+        {key: value for key, value in turn.items() if key not in {"evidence", "shared_refs"}} for turn in state["turns"]
     ]}

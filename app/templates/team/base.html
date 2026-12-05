@@ -118,8 +118,8 @@
             </a>
           {% endfor %}
           {% if can_photo_listing or tiktok_employee_allowed %}
-          <a class="pt-link" href="/tiktok/products/assistant">
-            <span class="pt-link-ico">{{ icon('camera') }}</span><span>{{ 'TikTok assistant' if tiktok_employee_allowed else 'Photo to listing' }}</span>
+          <a class="pt-link" href="{{ '/team/agent' if degen_agent_enabled else '/tiktok/products/assistant' }}">
+            <span class="pt-link-ico">{{ icon('camera') }}</span><span>{{ 'Degen Agent' if degen_agent_enabled else 'TikTok assistant' if tiktok_employee_allowed else 'Photo to listing' }}</span>
           </a>
           {% endif %}
         {% endif %}
