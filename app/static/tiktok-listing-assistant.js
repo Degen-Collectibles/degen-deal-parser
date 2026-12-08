@@ -221,7 +221,10 @@
   }
   async function list() {
     const result = await api('/drafts'); $('draft-list').replaceChildren();
-    result.drafts.forEach(d => {const b = document.createElement('button'); const title = document.createElement('strong'); title.textContent = d.title; const status = document.createElement('span'); status.textContent = d.status; b.append(title, status); b.onclick = () => task(async () => {hydrate(await api('/drafts/' + d.id)); step(d.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1); if (draft.image_job?.status === 'running') {await waitForDesign(); step(3);}}); $('draft-list').append(b);});
+    result.drafts.forEach(d => {
+      const b = document.createElement('button');
+      b.disabled = busy;
+      const title = document.createElement('strong'); title.textContent = d.title; const status = document.createElement('span'); status.textContent = d.status; b.append(title, status); b.onclick = () => task(async () => {hydrate(await api('/drafts/' + d.id)); step(d.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1); if (draft.image_job?.status === 'running') {await waitForDesign(); step(3);}}); $('draft-list').append(b);});
   }
   function renderCandidates() {
     $('candidates').replaceChildren();

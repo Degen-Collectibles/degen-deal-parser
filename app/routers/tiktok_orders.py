@@ -618,6 +618,7 @@ def tiktok_orders_page(
     filter_opts = _get_tiktok_filter_options(session)
     sync_since_default = (utcnow() - timedelta(days=30)).strftime("%Y-%m-%d")
     unfiltered_total = int(session.exec(select(func.count()).select_from(TikTokOrder)).one())
+    latest_receipt = session.exec(select(func.max(TikTokOrder.received_at))).one()
     latest_updated_at = session.exec(select(func.max(TikTokOrder.updated_at))).one()
     latest_updated_at_text = None
     if latest_updated_at is not None:
@@ -671,7 +672,7 @@ def tiktok_orders_page(
         "page_url": build_tiktok_orders_url,
         "sort_url": build_tiktok_sort_url,
         "unfiltered_total": unfiltered_total,
-        "latest_updated_at": latest_updated_at_text,
+        "latest_received_at": latest_receipt.isoformat() if latest_receipt else None, "latest_updated_at": latest_updated_at_text,
         "vip_buyer_threshold": vip_threshold,
     }
     return templates.TemplateResponse(request, "tiktok_orders.html", context)
@@ -681,10 +682,11 @@ def tiktok_orders_poll(request: Request, session: Session = Depends(get_session)
     if denial := require_role_response(request, "viewer"):
         return denial
     total = int(session.exec(select(func.count()).select_from(TikTokOrder)).one())
+    latest_receipt = session.exec(select(func.max(TikTokOrder.received_at))).one()
     latest_updated_at = session.exec(select(func.max(TikTokOrder.updated_at))).one()
     latest_updated_at_text = None
     if latest_updated_at is not None:
         if latest_updated_at.tzinfo is None:
             latest_updated_at = latest_updated_at.replace(tzinfo=timezone.utc)
         latest_updated_at_text = latest_updated_at.isoformat()
-    return {"total": total, "latest_updated_at": latest_updated_at_text}
+    return {"total": total, "latest_received_at": latest_receipt.isoformat() if latest_receipt else None, "latest_updated_at": latest_updated_at_text}

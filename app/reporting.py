@@ -388,21 +388,19 @@ _TIKTOK_PENDING_STATUSES = {
     "payment_pending",
 }
 
+TIKTOK_REVERSE_PENDING = {
+    "cancel_request", "cancel_requested", "in_cancel", "refund_request", "refund_requested",
+    "return_requested", "return_or_refund_request_pending",
+}
+
 _TIKTOK_REFUNDED_STATUSES = {
     "cancel",
     "refunded",
     "refund",
     "cancelled",
     "canceled",
-    "in_cancel",
     "reverse",
     "partially_refunded",
-    "refund_request",
-    "return_requested",
-    "refund_requested",
-    "cancel_requested",
-    "cancel_request",
-    "return_or_refund_request_pending",
     "refund_complete",
 }
 
@@ -412,6 +410,8 @@ def classify_tiktok_reporting_status(row: TikTokOrder) -> str:
     # Refund/cancel signal on EITHER status field dominates paid/completed.
     if any(value in _TIKTOK_REFUNDED_STATUSES for value in values):
         return "refunded"
+    if any(value in TIKTOK_REVERSE_PENDING for value in values):
+        return "pending"
     if any(value in TIKTOK_PAID_STATUSES for value in values):
         return "paid"
     if any(value in _TIKTOK_PENDING_STATUSES for value in values):

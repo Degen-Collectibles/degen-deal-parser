@@ -144,6 +144,25 @@ def ui(browser, request):
     context.close()
 
 
+def test_draft_buttons_wait_for_initial_setup(ui):
+    page, _ = ui
+    draft_button = page.locator('#draft-list button')
+    disabled_during_setup = []
+
+    def finish_packaging(route):
+        disabled_during_setup.append(draft_button.is_disabled())
+        route.fulfill(json={'presets': []})
+
+    packaging_url = f'**{BASE}/packaging'
+    page.route(packaging_url, finish_packaging, times=1)
+    with page.expect_response(packaging_url):
+        page.goto('http://listing.test/')
+
+    assert disabled_during_setup == [True]
+    draft_button.click()
+    expect(page.locator('#listing-price')).to_be_visible()
+
+
 def button(page, percent):
     return page.locator(f'[data-price-adjustment="{percent}"]')
 

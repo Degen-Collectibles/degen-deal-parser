@@ -1013,11 +1013,11 @@ class TikTokRegressionTests(unittest.TestCase):
             self.assertEqual(stored.order_status, "DELIVERED")
             self.assertEqual(stored.updated_at.replace(tzinfo=timezone.utc).timestamp(), 1_790_000_600)
 
-            # Without an update_time there is nothing to order by: apply as before.
+            # An unversioned update cannot replace an already known lifecycle state.
             upsert_tiktok_order_from_payload(session, TikTokOrder, webhook("COMPLETED", None))
             session.commit()
             session.refresh(stored)
-            self.assertEqual(stored.order_status, "COMPLETED")
+            self.assertEqual(stored.order_status, "DELIVERED")
 
     def test_tiktok_order_sync_with_older_snapshot_only_fills_blanks(self) -> None:
         with Session(self.engine) as session:
@@ -1653,7 +1653,8 @@ class TikTokRegressionTests(unittest.TestCase):
                 request = httpx.Request("GET", "https://open-api.tiktokglobalshop.com/order/202309/orders")
                 response = httpx.Response(401, request=request)
                 raise httpx.HTTPStatusError("expired", request=request, response=response)
-            return [{"order_id": "shared-shop-webhook-order"}]
+            return [{"order_id": "shared-shop-webhook-order", "payment": {"sub_total": "11", "total_amount": "12"},
+                     "line_items": [{"product_name": "Main Pack", "quantity": 1}]}]
 
         def fake_order_record(payload, *, shop_id, shop_cipher, source):
             return {
@@ -1877,7 +1878,8 @@ class TikTokRegressionTests(unittest.TestCase):
                 financial_status="paid",
                 order_status=alias,
             )
-            self.assertEqual(classify_tiktok_reporting_status(row), "refunded", alias)
+            expected = "pending" if alias in {"in_cancel", "refund_request"} else "refunded"
+            self.assertEqual(classify_tiktok_reporting_status(row), expected, alias)
 
     def test_tiktok_reporting_summary_counts_orders_and_line_items(self) -> None:
         with Session(self.engine) as session:
@@ -1942,9 +1944,9 @@ class TikTokRegressionTests(unittest.TestCase):
         self.assertEqual(len(rows), 4)
         self.assertEqual(summary["orders"], 4)
         self.assertEqual(summary["status_counts"]["paid"], 1)
-        self.assertEqual(summary["status_counts"]["pending"], 1)
-        self.assertEqual(summary["status_counts"]["refunded"], 2)
-        self.assertEqual(classify_tiktok_reporting_status(cancel_requested), "refunded")
+        self.assertEqual(summary["status_counts"]["pending"], 2)
+        self.assertEqual(summary["status_counts"]["refunded"], 1)
+        self.assertEqual(classify_tiktok_reporting_status(cancel_requested), "pending")
         self.assertEqual(summary["paid_orders"], 1)
         self.assertEqual(summary["paid_orders_with_known_tax"], 1)
         self.assertEqual(summary["gross_revenue"], 12.5)

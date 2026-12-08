@@ -55,6 +55,7 @@ from ..models import (
 )
 from ..reporting import (
     TIKTOK_PAID_STATUSES,
+    TIKTOK_REVERSE_PENDING,
     classify_tiktok_reporting_status,
     tiktok_order_is_paid,
 )
@@ -497,7 +498,7 @@ def _has_affiliate_creator_orders(
         query = query.where(TikTokOrder.created_at >= start)
     if end is not None:
         query = query.where(TikTokOrder.created_at <= end)
-    rows = session.exec(query.order_by(TikTokOrder.created_at.desc()).limit(25)).all()
+    rows = session.exec(query.order_by(TikTokOrder.created_at.desc(), TikTokOrder.id.desc()).limit(25)).all()
     return any(_is_enriched_order(order) and tiktok_order_is_paid(order) for order in rows)
 
 
@@ -700,7 +701,7 @@ def _has_fresh_creator_order_activity(
         return False
     query = _order_rows_select().where(TikTokOrder.created_at >= activity_start)
     query = _apply_tiktok_account_scope(query, account_scope)
-    rows = session.exec(query.order_by(TikTokOrder.created_at.desc()).limit(50)).all()
+    rows = session.exec(query.order_by(TikTokOrder.created_at.desc(), TikTokOrder.id.desc()).limit(50)).all()
     return any(_is_enriched_order(order) and tiktok_order_is_paid(order) for order in rows)
 
 
@@ -2000,7 +2001,7 @@ def _orders_for_session_window(db_session: Session, session_data: Optional[dict]
         },
     )
     query = _apply_tiktok_account_scope(query, account_scope)
-    rows = db_session.exec(query.order_by(TikTokOrder.created_at.desc())).all()
+    rows = db_session.exec(query.order_by(TikTokOrder.created_at.desc(), TikTokOrder.id.desc())).all()
     return [order for order in rows if _is_enriched_order(order)]
 
 
@@ -2298,7 +2299,7 @@ def _load_scoped_stream_orders(
     if order_by_updated:
         query = query.order_by(TikTokOrder.updated_at.desc())
     else:
-        query = query.order_by(TikTokOrder.created_at.desc())
+        query = query.order_by(TikTokOrder.created_at.desc(), TikTokOrder.id.desc())
     orders = session.exec(query).all()
     orders = [
         order
@@ -2376,7 +2377,8 @@ def _apply_tiktok_session_metrics(gmv_data: dict[str, Any], stream_context: Opti
 
 def _is_refund_update_order(order: TikTokOrder) -> bool:
     """Return True when a row is a refund/cancel update worth polling to browsers."""
-    return classify_tiktok_reporting_status(order) == "refunded"
+    return (classify_tiktok_reporting_status(order) == "refunded" or
+            any((v or "").strip().lower() in TIKTOK_REVERSE_PENDING for v in (order.order_status, order.financial_status)))
 
 
 def _is_live_feed_push_order(order: TikTokOrder, now: datetime) -> bool:
@@ -2385,11 +2387,11 @@ def _is_live_feed_push_order(order: TikTokOrder, now: datetime) -> bool:
     The browser shows any order id it has not seen as a new sale, so status
     updates on older orders (shipped, delivered, completed) must not be pushed.
     """
+    if _is_refund_update_order(order):
+        return True
     created_at = _coerce_utc_datetime(order.created_at)
     if created_at is None or now - created_at > timedelta(hours=LIVE_FEED_NEW_ORDER_MAX_AGE_HOURS):
         return False
-    if _is_refund_update_order(order):
-        return True
     statuses = {(value or "").strip().lower() for value in (order.financial_status, order.order_status)}
     return not (statuses & LIVE_FEED_FULFILLED_STATUSES)
 
@@ -2951,8 +2953,9 @@ def tiktok_streamer_page(
         session,
         stream_context,
         page_load_floor,
+        include_refund_updates=True,
     )
-    orders = scoped_orders[:50]
+    orders = scoped_orders[:500]
 
     cards = [_build_streamer_order_card(o) for o in orders]
     buyer_totals = _compute_buyer_lifetime_totals(session)
@@ -3049,6 +3052,7 @@ def tiktok_streamer_poll(
     creator: Optional[str] = Query(default=None),
     stream: Optional[str] = Query(default=None),
     session: Session = Depends(get_session),
+    snapshot: bool = False,
 ):
     if denial := _require_live_stream(request, session):
         return denial
@@ -3074,7 +3078,7 @@ def tiktok_streamer_poll(
         stream_context,
         created_at_floor,
         order_by_updated=True,
-        include_refund_updates=since_dt is not None,
+        include_refund_updates=snapshot or since_dt is not None,
     )
     scoped_orders = [order for order in window_orders if tiktok_order_is_paid(order)]
     new_orders = [
@@ -3082,8 +3086,13 @@ def tiktok_streamer_poll(
         for order in window_orders
         if since_dt is None or (_coerce_utc_datetime(order.updated_at) or since_dt) > since_dt
     ]
-    orders =[order for order in new_orders if _is_live_feed_push_order(order, now_utc)][:20]
+    if snapshot:
+        orders = sorted(window_orders, key=lambda row: (row.created_at, row.id), reverse=True)[:500]
+    else:
+        orders = [order for order in new_orders if _is_live_feed_push_order(order, now_utc)]
     cards = [_build_streamer_order_card(o) for o in orders]
+    for order, card in zip(orders, cards):
+        card["push_as_sale"] = _is_live_feed_push_order(order, now_utc) and not _is_refund_update_order(order)
     if cards:
         buyer_totals = _compute_buyer_lifetime_totals(session)
         _enrich_cards_with_buyer_totals(cards, buyer_totals)
@@ -3113,7 +3122,7 @@ def tiktok_streamer_poll(
     live_room_id = _live_room_id_for_stream(chat_info, stream_context)
     # The browser keys rows by tiktok_order_id and shows the newest-created
     # orders, so reconcile against the same id and ordering.
-    newest_created_orders = sorted(
+    newest_created_orders = orders if snapshot else sorted(
         scoped_orders,
         key=lambda o: _coerce_utc_datetime(o.created_at) or datetime.min.replace(tzinfo=timezone.utc),
         reverse=True,
@@ -3121,6 +3130,7 @@ def tiktok_streamer_poll(
 
     return {
         "orders": cards,
+        "snapshot": snapshot,
         "current_order_ids": [str(o.tiktok_order_id) for o in newest_created_orders[:500]],
         "latest_updated_at": latest_updated_at_text,
         "total_count": total_count,
