@@ -21,6 +21,7 @@ from .corrections import auto_promote_eligible_patterns
 from ..db import dispose_engine, is_sqlite_lock_error, managed_session
 from .discord_ingest import get_discord_client, recover_attachment_assets_for_message, sync_attachment_assets
 from ..display_media import (
+    stable_attachment_url_key,
     encode_bytes_as_vision_data_url,
     extract_image_urls,
     parse_attachment_urls_json,
@@ -43,7 +44,8 @@ from ..models import (
     normalize_parse_status,
 )
 from ..ai_client import get_model, get_provider
-from .parser import parse_message, TimedOutRowError
+from . import photo_trade_comparison
+from .parser import choose_image_urls, parse_message, TimedOutRowError
 from .reparse_runs import safe_record_reparse_run_outcome
 from ..runtime_logging import structured_log_line
 from .transactions import sync_transaction_from_message
@@ -773,78 +775,36 @@ def _attachment_asset_data_url(asset: AttachmentAsset) -> str | None:
     return encode_bytes_as_vision_data_url(asset.data, content_type)
 
 
-def _cached_parser_image_inputs(session: Session, group_rows: list[DiscordMessage]) -> list[str]:
-    row_ids = [row.id for row in group_rows if row.id is not None]
-    if not row_ids:
-        return []
-
-    image_assets = session.exec(
-        select(AttachmentAsset)
-        .where(AttachmentAsset.message_id.in_(row_ids))
-        .where(AttachmentAsset.is_image == True)  # noqa: E712
-        .order_by(AttachmentAsset.message_id.asc(), AttachmentAsset.id.asc())
-    ).all()
-    if not image_assets:
-        return []
-
-    assets_by_message_id: dict[int, list[AttachmentAsset]] = {}
-    for asset in image_assets:
-        assets_by_message_id.setdefault(asset.message_id, []).append(asset)
-
-    parser_inputs: list[str] = []
-    for row in group_rows:
-        if row.id is None:
-            continue
-        for asset in assets_by_message_id.get(row.id, []):
-            data_url = _attachment_asset_data_url(asset)
-            if data_url:
-                parser_inputs.append(data_url)
-    return parser_inputs
-
-
 async def build_parser_attachment_inputs(
-    session: Session,
-    group_rows: list[DiscordMessage],
-    fallback_attachment_urls: list[str],
+    session: Session, group_rows: list[DiscordMessage], fallback_attachment_urls: list[str],
 ) -> list[str]:
-    parser_inputs = _cached_parser_image_inputs(session, group_rows)
-    if parser_inputs:
-        return parser_inputs
-
-    recovered_any = False
-    for grouped_row in group_rows:
-        if grouped_row.id is None:
+    inputs = []
+    for row in group_rows:
+        images = extract_image_urls(parse_attachment_urls_json(row.attachment_urls_json))
+        if not images or row.id is None:
             continue
-        if not extract_image_urls(parse_attachment_urls_json(grouped_row.attachment_urls_json)):
-            continue
-        if not grouped_row.channel_id or not grouped_row.discord_message_id:
-            continue
-        try:
-            recovered = await recover_attachment_assets_for_message(
-                channel_id=grouped_row.channel_id,
-                discord_message_id=grouped_row.discord_message_id,
-                message_row_id=grouped_row.id,
-            )
-            recovered_any = recovered_any or recovered
-        except OperationalError as exc:
-            if is_sqlite_lock_error(exc):
-                worker_log(
-                    action="attachment_recovery_sqlite_busy",
-                    level="warning",
-                    success=False,
-                    error="SQLite busy during attachment recovery; falling back to URLs",
-                    message_id=grouped_row.id,
-                )
-            else:
-                raise
 
-    if recovered_any:
-        session.expire_all()
-        parser_inputs = _cached_parser_image_inputs(session, group_rows)
-        if parser_inputs:
-            return parser_inputs
+        def cached_images():
+            assets = session.exec(select(AttachmentAsset).where(
+                AttachmentAsset.message_id == row.id, AttachmentAsset.is_image == True
+            )).all()
+            return {stable_attachment_url_key(a.source_url): a for a in assets if a.data}
 
-    return fallback_attachment_urls
+        cached = cached_images()
+        if any(stable_attachment_url_key(url) not in cached for url in images):
+            try:
+                recovered = await recover_attachment_assets_for_message(
+                    channel_id=row.channel_id, discord_message_id=row.discord_message_id, message_row_id=row.id)
+                if recovered:
+                    cached = cached_images()
+            except OperationalError as exc:
+                if not is_sqlite_lock_error(exc):
+                    raise
+                logger.warning("Attachment cache busy for Discord row %s", row.id)
+        for url in images:
+            asset = cached.get(stable_attachment_url_key(url))
+            inputs.append((_attachment_asset_data_url(asset) if asset else None) or url)
+    return inputs or fallback_attachment_urls
 
 
 def auto_promote_once() -> None:
@@ -1020,6 +980,8 @@ def queue_auto_reprocess_candidates(
             )
         )
         .where(DiscordMessage.reviewed_at == None)  # noqa: E711
+        .where(DiscordMessage.photo_trade_comparison_json.is_(None) |
+               DiscordMessage.photo_trade_comparison_json.startswith('{"status":"agree",'))
         .where(DiscordMessage.created_at >= lookback_cutoff)
         .where(DiscordMessage.created_at <= min_age_cutoff)
         .order_by(DiscordMessage.needs_review.desc(), DiscordMessage.created_at.asc())
@@ -1425,6 +1387,17 @@ async def process_row(row_id: int):
                 author_name=row.author_name or "",
                 channel_name=row.channel_name or "",
             )
+            images = choose_image_urls(parser_attachment_inputs)
+            if photo_trade_comparison.eligible(session, primary_row.created_at, combined_text, images, result, row.channel_name or ""):
+                comparison = await photo_trade_comparison.compare(
+                    result, combined_text, images, row.author_name or "", row.channel_name or "")
+                primary_row.photo_trade_comparison_json = json.dumps(comparison, separators=(",", ":"))
+                if comparison["status"] != "agree":
+                    result["needs_review"] = True
+                    result.pop("ignore_message", None)
+                worker_log(action="photo_trade_comparison", row=primary_row, session=session,
+                           success=comparison["status"] != "incomplete", outcome=comparison["status"],
+                           differing_fields=comparison["fields"])
             normalized_cash_direction = result.get("parsed_cash_direction") if result.get("parsed_type") == "trade" else None
             learned_rule_event = result.pop("_learned_rule_event", None)
             usage = result.pop("_openai_usage", None) or {}

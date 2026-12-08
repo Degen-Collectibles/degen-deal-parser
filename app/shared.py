@@ -4432,6 +4432,7 @@ def message_list_item(row: DiscordMessage) -> dict:
         "stitched_message_ids": stitched_ids,
         "stitched_count": len(stitched_ids),
         "parse_disagreement": _safe_json_load(row.parse_disagreement_json),
+        "photo_comparison": _safe_json_load(row.photo_trade_comparison_json),
         "ai_resolver_reasoning": _safe_json_load(row.ai_resolver_reasoning_json),
         "is_gmail_source": is_gmail_source,
         "source_message_label": "Original Source Message" if is_gmail_source else "Original Discord Message",
@@ -4721,6 +4722,7 @@ def message_detail_item(row: DiscordMessage) -> dict:
         "money_out": row.money_out,
         "expense_category": row.expense_category,
         "parse_disagreement": _safe_json_load(row.parse_disagreement_json),
+        "photo_comparison": _safe_json_load(row.photo_trade_comparison_json),
         "ai_resolver_reasoning": _safe_json_load(row.ai_resolver_reasoning_json),
     }
 

@@ -104,6 +104,7 @@ SQLITE_ADDITIVE_MIGRATIONS = {
         "last_parse_input_fingerprint": "TEXT",
         "last_successful_parse_status": "TEXT",
         "parse_disagreement_json": "TEXT",
+        "photo_trade_comparison_json": "TEXT",
         "ai_resolver_reasoning_json": "TEXT",
     },
     "watchedchannel": {
@@ -603,6 +604,7 @@ POSTGRES_ADDITIVE_MIGRATIONS = {
         "last_parse_input_fingerprint": "TEXT",
         "last_successful_parse_status": "TEXT",
         "parse_disagreement_json": "TEXT",
+        "photo_trade_comparison_json": "TEXT",
         "ai_resolver_reasoning_json": "TEXT",
     },
     "watchedchannel": {

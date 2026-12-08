@@ -497,6 +497,8 @@ def resolve_one(session: Session, row_id: int) -> dict[str, Any] | None:
     if current_status != PARSE_REVIEW_REQUIRED or row.reviewed_at is not None:
         return None
 
+    if row.photo_trade_comparison_json and json.loads(row.photo_trade_comparison_json)["status"] != "agree":
+        return None
     context = _build_context(session, row)
     prompt = _build_prompt(context)
 
@@ -551,6 +553,8 @@ def resolve_review_queue_once() -> dict[str, int]:
             .where(DiscordMessage.needs_review == True)  # noqa: E712
             .where(DiscordMessage.is_deleted == False)  # noqa: E712
             .where(DiscordMessage.reviewed_at == None)  # noqa: E711
+            .where(DiscordMessage.photo_trade_comparison_json.is_(None) |
+                   DiscordMessage.photo_trade_comparison_json.startswith('{"status":"agree",'))
             .where(DiscordMessage.ai_resolver_reasoning_json == None)  # noqa: E711
             .where(DiscordMessage.created_at <= min_age_cutoff)
             .order_by(DiscordMessage.created_at.desc())

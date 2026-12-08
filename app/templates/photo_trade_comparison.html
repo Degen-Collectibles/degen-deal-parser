@@ -1,0 +1,17 @@
+{% set comparison = message.get("photo_comparison") %}
+{% if comparison %}
+<section class="lx-card">
+    <h3>Photo trade comparison</h3>
+    {% if comparison.status == "incomplete" %}<p>One model could not read this trade. Check the original photo before approving.</p>
+    {% elif comparison.status == "disagree" %}<p>Check the highlighted differences against the photo. Save the correct values in the review form.</p>
+    {% else %}<p>Both models agreed.</p>{% endif %}
+    <table><thead><tr><th>Field</th><th>GPT-5.5</th><th>GPT-6.2 Sol</th></tr></thead><tbody>
+    {% for field, label in [("parsed_type","Deal type"),("parsed_amount","Amount"),("parsed_cash_direction","Cash direction"),("parsed_payment_method","Tender"),("parsed_items_in","Items in"),("parsed_items_out","Items out"),("needs_review","Requested review")] %}
+        <tr><th>{% if field in comparison.fields %}<mark>{{ label }}</mark>{% else %}{{ label }}{% endif %}</th>
+        {% for answer in [comparison.primary, comparison.shadow] %}
+        <td>{% if not answer %}Unavailable{% elif answer[field] is none %}Unspecified{% elif field in ["parsed_items_in","parsed_items_out"] %}{{ answer[field]|join(", ") or "None listed" }}{% elif field == "needs_review" %}{{ "Yes" if answer[field] else "No" }}{% else %}{{ answer[field] }}{% endif %}</td>
+        {% endfor %}</tr>
+    {% endfor %}
+    </tbody></table>
+</section>
+{% endif %}

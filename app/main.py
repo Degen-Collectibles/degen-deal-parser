@@ -164,6 +164,8 @@ from .shopify_tax_sentinel import (
     shopify_pos_tax_sentinel_configured,
 )
 from .display_media import (
+    stable_attachment_url_key,
+    expired_discord_attachment,
     extract_image_urls,
     get_cached_attachment_map,
     merge_display_attachment_urls,
@@ -843,31 +845,23 @@ async def message_attachment_fallback(
     if attachment_index < 0 or attachment_index >= len(attachment_urls):
         raise HTTPException(status_code=404, detail="Attachment not found")
 
-    cached_assets = session.exec(
-        select(AttachmentAsset.id)
-        .where(AttachmentAsset.message_id == message_id)
-        .order_by(AttachmentAsset.id.asc())
-    ).all()
-    if attachment_index < len(cached_assets):
-        asset_id = cached_assets[attachment_index][0]
+    original_url = attachment_urls[attachment_index]
+    def cached_id():
+        assets = session.execute(select(AttachmentAsset.id, AttachmentAsset.source_url).where(
+            AttachmentAsset.message_id == message_id)).all()
+        return next((asset_id for asset_id, url in assets if stable_attachment_url_key(url) ==
+                     stable_attachment_url_key(original_url)), None)
+
+    asset_id = cached_id()
+    if asset_id is None and await recover_attachment_assets_for_message(
+        channel_id=row.channel_id, discord_message_id=row.discord_message_id, message_row_id=message_id
+    ):
+        asset_id = cached_id()
+    if asset_id is not None:
         return RedirectResponse(url=f"/attachments/{asset_id}", status_code=307)
-
-    recovered = await recover_attachment_assets_for_message(
-        channel_id=row.channel_id,
-        discord_message_id=row.discord_message_id,
-        message_row_id=message_id,
-    )
-    if recovered:
-        refreshed_assets = session.exec(
-            select(AttachmentAsset.id)
-            .where(AttachmentAsset.message_id == message_id)
-            .order_by(AttachmentAsset.id.asc())
-        ).all()
-        if attachment_index < len(refreshed_assets):
-            asset_id = refreshed_assets[attachment_index][0]
-            return RedirectResponse(url=f"/attachments/{asset_id}", status_code=307)
-
-    return RedirectResponse(url=attachment_urls[attachment_index], status_code=307)
+    if expired_discord_attachment(original_url):
+        raise HTTPException(status_code=503, detail="Discord photo could not be recovered from the original message.")
+    return RedirectResponse(url=original_url, status_code=307)
 
 
 @app.middleware("http")

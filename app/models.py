@@ -209,6 +209,7 @@ class DiscordMessage(SQLModel, table=True):
     # key field (deal_type, amount, payment_method, cash_direction). Stores
     # JSON of the form {"rule": {...}, "ai": {...}, "fields": [...]}.
     parse_disagreement_json: Optional[str] = Field(default=None)
+    photo_trade_comparison_json: Optional[str] = Field(default=None)
 
     # Populated by the AI review resolver agent. Stores JSON of the form
     # {"resolution": "auto_resolved" | "needs_human",
