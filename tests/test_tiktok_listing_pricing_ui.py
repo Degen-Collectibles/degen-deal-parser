@@ -132,6 +132,9 @@ def ui(browser, request):
     page.route('**/*', respond)
     def open_draft():
         page.goto('http://listing.test/')
+        # Drafts render before the initialization task finishes loading presets.
+        expect(page.locator('#draft-list button')).to_be_visible()
+        expect(page.locator('#new-draft')).to_be_enabled()
         page.locator('#draft-list button').click()
         expect(page.locator('#listing-price')).to_be_visible()
         expect(page.locator('#listing-price')).to_be_enabled()
