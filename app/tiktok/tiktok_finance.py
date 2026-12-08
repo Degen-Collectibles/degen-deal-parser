@@ -1,7 +1,7 @@
 """TikTok Shop finance sync: statements, fee breakdowns, payouts, returns.
 
 Read-only toward TikTok. Writes only the tiktok_statements,
-tiktok_statement_transactions, tiktok_payments and tiktok_returns tables.
+tiktok_statement_transactions, tiktok_payments and tiktok_returns tables, plus refund sync audit events.
 Finance/ledger totals do not read these tables yet.
 
 A statement is "reconciled" once its stored transactions add up to TikTok's
@@ -20,7 +20,7 @@ import httpx
 from sqlmodel import Session, select
 
 from ..config import get_settings
-from ..models import TikTokPayment, TikTokReturn, TikTokStatement, TikTokStatementTransaction, utcnow
+from ..models import AuditLog, TikTokPayment, TikTokReturn, TikTokStatement, TikTokStatementTransaction, utcnow
 
 DEFAULT_SHOP_API_BASE_URL = "https://open-api.tiktokglobalshop.com"
 STATEMENTS_PATH = "/finance/202309/statements"
@@ -422,23 +422,57 @@ def build_finance_api(session: Session) -> Optional[TikTokFinanceApi]:
     )
 
 
+REFUNDS_SYNC_OK = "tiktok.refunds.sync_ok"
+REFUNDS_SYNC_FAILED = "tiktok.refunds.sync_failed"
+
+
+def refund_sync_health(session: Session, now: datetime):
+    def latest(action):
+        timestamp = session.exec(select(AuditLog.created_at).where(
+            AuditLog.action == action
+        ).order_by(AuditLog.created_at.desc()).limit(1)).first()
+        return timestamp.replace(tzinfo=timezone.utc) if timestamp else None
+
+    success, failure = latest(REFUNDS_SYNC_OK), latest(REFUNDS_SYNC_FAILED)
+    interval = max(5, get_settings().tiktok_finance_sync_interval_minutes)
+    if failure and (not success or failure >= success):
+        state = "failed"
+    elif not success:
+        state = "unknown"
+    elif now - success > timedelta(minutes=2 * interval):
+        state = "overdue"
+    else:
+        state = "current"
+    return {"state": state, "last_success": success}
+
+
 def run_tiktok_finance_sync_once() -> dict[str, Any]:
     from ..db import managed_session
 
     settings = get_settings()
     now = datetime.now(timezone.utc)
     with managed_session() as session:
-        api = build_finance_api(session)
-        if api is None:
-            return {"status": "skipped", "reason": "TikTok credentials incomplete"}
-        summary = sync_tiktok_finance(
-            session,
-            api,
-            start=now - timedelta(days=max(int(settings.tiktok_finance_sync_lookback_days), 1)),
-            end=now + timedelta(days=1),
-            now=now,
-        )
-        session.commit()
+        try:
+            api = build_finance_api(session)
+            if api is None:
+                session.add(AuditLog(action=REFUNDS_SYNC_FAILED, created_at=now))
+                session.commit()
+                return {"status": "skipped", "reason": "TikTok credentials incomplete"}
+            summary = sync_tiktok_finance(
+                session,
+                api,
+                start=now - timedelta(days=max(int(settings.tiktok_finance_sync_lookback_days), 1)),
+                end=now + timedelta(days=1),
+                now=now,
+            )
+            # Publish the watermark in the same transaction as both case feeds.
+            session.add(AuditLog(action=REFUNDS_SYNC_OK, created_at=now))
+            session.commit()
+        except Exception:
+            session.rollback()
+            session.add(AuditLog(action=REFUNDS_SYNC_FAILED, created_at=now))
+            session.commit()
+            raise
     return {"status": "ok", **summary}
 
 

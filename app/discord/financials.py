@@ -139,6 +139,7 @@ def compute_financials(
     amount: Optional[float],
     cash_direction: Optional[str],
     message_text: str,
+    payment_method: Optional[str] = None,
 ) -> FinancialSummary:
     entry_kind, expense_category = derive_entry_kind(
         parsed_type=parsed_type,
@@ -148,6 +149,17 @@ def compute_financials(
     )
 
     normalized_amount = normalize_payment_amount(amount)
+    if payment_method == "store_credit":
+        normalized_amount = 0.0
+    elif payment_method == "mixed" and re.search(r"\bstore\s+credit\b", message_text, re.I):
+        from .parser import extract_payment_segments
+
+        segments = extract_payment_segments(message_text)
+        has_credit = any(method == "store_credit" for _, method in segments)
+        segment_total = round(sum(value for value, _ in segments), 2)
+        if not has_credit or segment_total != normalized_amount:
+            return FinancialSummary(entry_kind, 0.0, 0.0, expense_category, requires_review=True)
+        normalized_amount = round(sum(value for value, method in segments if method != "store_credit"), 2)
     money_in = 0.0
     money_out = 0.0
     requires_review = False

@@ -58,6 +58,13 @@ def normalize_correction_text(text: str) -> str:
     return normalized
 
 
+def _direction_only_caption(text: str) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", normalize_correction_text(text))
+    return bool(tokens) and set(tokens) <= {
+        "top", "bottom", "left", "right", "side", "in", "out", "and", "is", "the",
+    }
+
+
 def tokenize_normalized_text(text: str) -> set[str]:
     return {
         token
@@ -544,7 +551,7 @@ def build_learned_rule_parse(
 
 def get_exact_correction_match(message_text: str) -> dict | None:
     normalized_text = normalize_correction_text(message_text)
-    if not normalized_text:
+    if not normalized_text or _direction_only_caption(message_text):
         return None
 
     with managed_session() as session:
@@ -568,6 +575,8 @@ def get_exact_correction_match(message_text: str) -> dict | None:
 
 
 def get_learned_rule_match(message_text: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if _direction_only_caption(message_text):
+        return None, None
     incoming_features = extract_learning_features(message_text)
     with managed_session() as session:
         corrections = session.exec(
@@ -644,6 +653,8 @@ def get_learned_rule_match(message_text: str) -> tuple[dict[str, Any] | None, di
 
 
 def get_relevant_correction_hints(message_text: str, limit: int = 3) -> list[dict]:
+    if _direction_only_caption(message_text):
+        return []
     message_tokens = tokenize_normalized_text(message_text)
     if not message_tokens:
         return []
@@ -655,6 +666,8 @@ def get_relevant_correction_hints(message_text: str, limit: int = 3) -> list[dic
 
     ranked: list[tuple[int, ReviewCorrection]] = []
     for correction in corrections:
+        if _direction_only_caption(correction.normalized_text):
+            continue
         correction_tokens = tokenize_normalized_text(correction.normalized_text)
         overlap = len(message_tokens & correction_tokens)
         if overlap < 2:

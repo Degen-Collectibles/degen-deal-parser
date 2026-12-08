@@ -523,6 +523,8 @@ def _normalize_payment_tokens(text: str) -> str:
     normalized = _APPLE_PAY_RE.sub('apple_pay', text)
     normalized = _PAYPAL_RE.sub('paypal', normalized)
     normalized = _ZELLED_RE.sub('zelle', normalized)
+    normalized = re.sub(r"\bselle\b", "zelle", normalized)
+    normalized = re.sub(r"\bstore\s+credit\b", "store_credit", normalized)
     normalized = _REGISTER_RE.sub('card', normalized)
     return normalized
 
@@ -589,9 +591,11 @@ def extract_payment_segments(text: str) -> list[tuple[float, str]]:
     if not lower:
         return []
 
+    # The numeric component is pre-tax when the message says "+ tax on card".
+    lower = re.sub(r"(?<=\d)\s*\+\s*tax\s+on\s+(?=card\b)", " ", lower)
     patterns = [
-        r"(?<![#\w])(?:plus|\+)?\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*(cash|zelle|venmo|paypal|card|tap|cc|dc|apple_pay)\b",
-        r"\b(cash|zelle|venmo|paypal|card|tap|cc|dc|apple_pay)\s*\$?\s*(\d+(?:\.\d{1,2})?)\b",
+        r"(?<![#\w])(?:plus|\+)?\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*(cash|zelle|venmo|paypal|card|tap|cc|dc|apple_pay|store_credit)\b",
+        r"\b(cash|zelle|venmo|paypal|card|tap|cc|dc|apple_pay|store_credit)\s*\$?\s*(\d+(?:\.\d{1,2})?)\b",
     ]
 
     candidate_segments: list[tuple[int, int, float, str]] = []
@@ -655,8 +659,11 @@ def extract_unlabeled_amount(text: str) -> float | None:
     if not lower:
         return None
 
+    lower = re.sub(r"\b(?:a|one)\s+dollar(?=\s*[.!)]*\s*$)", "$1", lower)
     candidates: list[tuple[bool, float]] = []
     for match in re.finditer(r"\$?\d+(?:\.\d{1,2})?", lower):
+        if re.match(r"(?:st|nd|rd|th)\b", lower[match.end():]):
+            continue
         raw_token = match.group(0)
         token = raw_token.replace("$", "")
         try:
@@ -1712,7 +1719,8 @@ def parse_by_rules(message_text: str, channel_name: str | None = None) -> Dict[s
                 )
                 amount = None
             if amount is not None and (
-                has_quantity_unit_after(text, m.end(2))
+                re.match(r"(?:st|nd|rd|th)\b", text[m.end(2):], re.I)
+                or has_quantity_unit_after(text, m.end(2))
                 or has_quantity_multiplier_after(text, m.end(2))
             ):
                 amount = None
@@ -2087,6 +2095,8 @@ def enforce_store_conventions(
             or (rule_type == "sell" and any(has_explicit_sell_signal(part) for part in explicit_parts or [message_text]))
         )
         if explicit_signal_matches:
+            if _parses_disagree_on_amount(rule_hint.get("parsed_amount"), parsed.get("parsed_amount")):
+                return parsed
             return {
                 **parsed,
                 "parsed_type": rule_type,
@@ -2140,7 +2150,7 @@ def build_schema() -> Dict[str, Any]:
             },
             "parsed_payment_method": {
                 "type": ["string", "null"],
-                "enum": ["cash", "zelle", "venmo", "paypal", "card", "apple_pay", "mixed", "trade", "unknown", None]
+                "enum": ["cash", "zelle", "venmo", "paypal", "card", "apple_pay", "store_credit", "mixed", "trade", "unknown", None]
             },
             "parsed_cash_direction": {
                 "type": ["string", "null"],
@@ -2288,7 +2298,7 @@ Rules:
   - "none" if no cash is involved
   - "unknown" if unclear
 - Payment method must be one of:
-  cash / zelle / venmo / paypal / card / mixed / trade / unknown
+  cash / zelle / venmo / paypal / card / store_credit / mixed / trade / unknown
 - If the deal clearly uses multiple payment methods, sum them into parsed_amount and use payment method "mixed".
 - parsed_category must be one of:
   slabs / singles / sealed / packs / mixed / accessories / unknown
@@ -2326,7 +2336,7 @@ def parse_deal_with_ai(
     channel_name: str = "",
 ) -> Dict[str, Any]:
     image_urls = image_urls or []
-    correction_hints = get_relevant_correction_hints(message_text)
+    correction_hints = [] if image_urls else get_relevant_correction_hints(message_text)
     rule_hint = parse_by_rules(message_text, channel_name=channel_name)
     schema = build_schema()
     prompt = build_prompt(
@@ -2717,11 +2727,11 @@ async def parse_message(content: str, attachment_urls: list[str], author_name: s
     if non_transaction:
         return non_transaction
 
-    exact_correction = get_exact_correction_match(content or "")
+    exact_correction = None if attachment_urls else get_exact_correction_match(content or "")
     if exact_correction:
         return exact_correction
 
-    learned_rule_match, learned_rule_event = get_learned_rule_match(content or "")
+    learned_rule_match, learned_rule_event = (None, None) if attachment_urls else get_learned_rule_match(content or "")
     if learned_rule_match:
         return learned_rule_match
 
@@ -2730,6 +2740,11 @@ async def parse_message(content: str, attachment_urls: list[str], author_name: s
     # already have the rule answer in hand, so the extra wall-clock cost is
     # bounded to the AI call itself — no worse than the old AI-only path.
     rule_parsed = parse_by_rules(content or "", channel_name=channel_name)
+
+    if image_urls and rule_parsed and rule_parsed["parsed_type"] == "trade":
+        # A directional caption can describe card flow while omitting cash visible in the photo.
+        if rule_parsed.get("parsed_amount") is None:
+            rule_parsed["needs_review"] = True
 
     try:
         ai_parsed = await parse_deal_with_ai_async(

@@ -739,18 +739,21 @@ def run_chat_turn(
     model: str,
     messages: list[dict[str, Any]],
     runner: DegenOpsChatToolRunner,
-    temperature: float = 0.2,
+    temperature: float | None = 0.2,
     max_tool_rounds: int = 4,
+    tool_schemas: list[dict[str, Any]] | None = None,
+    finish_on_last_round: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
-    tool_schemas = tool_schemas_for_scope(runner.scope)
+    if tool_schemas is None:
+        tool_schemas = tool_schemas_for_scope(runner.scope)
     working_messages = list(messages)
-    for _ in range(max_tool_rounds):
+    for round_index in range(max_tool_rounds):
         response = client.chat.completions.create(
             model=model,
             messages=working_messages,
             tools=tool_schemas,
-            tool_choice="auto",
-            temperature=temperature,
+            tool_choice="none" if finish_on_last_round and round_index == max_tool_rounds - 1 else "auto",
+            **({"temperature": temperature} if temperature is not None else {}),
         )
         message = _first_choice_message(response)
         tool_calls = _message_tool_calls(message)

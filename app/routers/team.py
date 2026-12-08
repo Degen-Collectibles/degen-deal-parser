@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from .. import permissions as perms
+from ..tiktok.employee_access import allowed as tiktok_employee_allowed
 from ..auth import (
     BadCurrentPasswordError,
     LoginRateLimitedError,
@@ -754,6 +755,7 @@ async def team_password_reset_post(
 # ---------------------------------------------------------------------------
 
 def _nav_context(session: Session, user: User) -> dict:
+    from .tiktok_listing_assistant import manager_chat_enabled
     cache: dict = {}
     # Keep the regular portal Schedule link employee-facing for every role.
     # Managers/admins get a separate Team Admin schedule link so they can
@@ -844,6 +846,8 @@ def _nav_context(session: Session, user: User) -> dict:
         "nav_items": nav,
         "admin_nav_items": admin_nav,
         "tools_nav_items": ops_nav,
+        "tiktok_employee_allowed": tiktok_employee_allowed(user),
+        "degen_agent_enabled": manager_chat_enabled(user),
         "schedule_href": schedule_href,
         "can_edit_schedule": can_edit_schedule,
         "inbox_kinds": inbox_kinds,
@@ -2792,3 +2796,12 @@ async def team_supply_post(
     return RedirectResponse(
         "/team/requests?flash=Supply+request+submitted.", status_code=303
     )
+
+
+@router.get("/team/agent")
+def degen_agent_page(request: Request, session: Session = Depends(get_session)):
+    denial, _ = _require_employee(request, session)
+    if denial:
+        return denial
+    from .tiktok_listing_assistant import authorized, chat_manager, page
+    return page(request, chat_manager(authorized(request)))
