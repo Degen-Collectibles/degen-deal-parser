@@ -2334,7 +2334,9 @@ def parse_deal_with_ai(
     message_text: str,
     image_urls: List[str] | None = None,
     channel_name: str = "",
+    model: str | None = None,
 ) -> Dict[str, Any]:
+    model = model or MODEL
     image_urls = image_urls or []
     correction_hints = [] if image_urls else get_relevant_correction_hints(message_text)
     rule_hint = parse_by_rules(message_text, channel_name=channel_name)
@@ -2356,10 +2358,12 @@ def parse_deal_with_ai(
         })
 
     client = get_ai_client().with_options(timeout=60.0)
+    if model != MODEL:
+        client = client.with_options(max_retries=0)
 
     if is_nvidia():
         response = client.chat.completions.create(
-            model=MODEL,
+            model=model,
             messages=[{"role": "user", "content": content}],
             response_format={"type": "json_object"},
             max_tokens=2048,
@@ -2367,7 +2371,7 @@ def parse_deal_with_ai(
         raw_text = response.choices[0].message.content or "{}"
     else:
         response = client.responses.create(
-            model=MODEL,
+            model=model,
             input=[{
                 "role": "user",
                 "content": [
@@ -2389,13 +2393,13 @@ def parse_deal_with_ai(
         raw_text = response.output_text
 
     parsed = json.loads(raw_text)
-    usage_metrics = extract_usage_metrics(response, model=MODEL)
+    usage_metrics = extract_usage_metrics(response, model=model)
     return enforce_store_conventions(
         message_text=message_text,
         parsed=parsed,
         rule_hint=rule_hint,
         channel_name=channel_name,
-    ) | {"_openai_usage": usage_metrics, "_openai_model": MODEL, "_ai_provider": get_provider()}
+    ) | {"_photo_opinion": parsed if image_urls else None, "_openai_usage": usage_metrics, "_openai_model": model, "_ai_provider": get_provider()}
 
 
 def _normalize_financial_image_parse(parsed: Dict[str, Any]) -> Dict[str, Any]:
