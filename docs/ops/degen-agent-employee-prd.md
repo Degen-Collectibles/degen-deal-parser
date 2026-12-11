@@ -1,8 +1,8 @@
 # PRD: Degen Agent for every employee
 
-Status: **draft for Jeffrey's sign-off. Nothing below is built yet.**
-Date: 2026-12-10. Written against `origin/main` @ `e28e84a`.
-Inputs: two independent design reviews (GPT 6.2 Astra and Gemini 4 Neon, xhigh), a code read of the Degen Agent, and Jeffrey's decisions of 2026-12-10.
+Status: **open questions answered by Jeffrey on 2026-12-11 (section 11). Nothing below is built yet.**
+Date: 2026-12-10, updated 2026-12-11. Written against `origin/main` @ `e28e84a`.
+Inputs: two independent design reviews (GPT 6.2 Astra and Gemini 4 Neon, xhigh), a code read of the Degen Agent, and Jeffrey's decisions of 2026-12-10 and 2026-12-11.
 
 ## 1. Problem
 
@@ -58,8 +58,8 @@ Goal: any employee can get a correct answer to a routine counter question in a f
 | Answers with a number no tool produced | 0 (blocked by the grounding check) |
 | Access tests (employee can't reach manager data) | 100% pass, in CI |
 | Golden question set | 90% or more correct, with every miss ending in "ask a manager" rather than a guess |
-| Pilot adoption | 80% or more of pilot staff use it weekly by pilot week 2 |
-| Questions answered without manager help in the pilot | 70% or more |
+| Adoption | 80% or more of staff use it weekly within two weeks of employee launch |
+| Questions answered without manager help after launch | 70% or more |
 
 ## 4. Scope
 
@@ -67,8 +67,8 @@ Goal: any employee can get a correct answer to a routine counter question in a f
 
 The same `/team/agent` URL, nav entry and chat. The page opens with **big quick-tap buttons** above the chat box:
 
-1. **Find an item:** scan or type a barcode or name. Shows the stock count, sticker price, location and condition.
-2. **What can we pay?** Shows the buylist cash and trade offer for a card, using the same calculation as the Buylist page (`calculate_buylist_offer`, `team_buylist.py:522`), with a link to the Buylist page to make the offer.
+1. **Find an item:** scan or type a barcode or name. Shows the stock count, sticker price, location and condition. If it's sold out, it says "Sold out, last one sold <date>" (from `sold_at`), with no price.
+2. **What can we pay?** Shows the buylist cash and trade offer for a card, using the same calculation as the Buylist page (`calculate_buylist_offer`, `team_buylist.py:522`) so the numbers always match, with a link to the Buylist page to make the offer.
 3. **My next shift:** your upcoming shifts and the status of your time-off requests.
 4. **Check a refund:** today's refund-status lookup, unchanged.
 5. **Store policy:** answers from published store policies only, with the policy title quoted.
@@ -81,7 +81,7 @@ All tools are read-only and scoped to the signed-in user:
 
 | Tool | Returns | Never returns |
 |---|---|---|
-| `stock_lookup` | name, set, condition, qty, sticker price and its source (list price or automatic price), location, barcode. Sellable stock only. | cost basis, market comps, sales history, sold items |
+| `stock_lookup` | name, set, condition, qty, sticker price and its source (list price or automatic price), location, barcode. Sold-out matches are listed after sellable stock as "sold out" with the date the last one sold. | cost basis, market comps, sales history, any price for a sold-out item |
 | `buylist_offer` | cash and trade offer, "Not buying", "Manager review required" | the rate table, other customers' submissions |
 | `my_schedule` | own upcoming shifts | other staff's schedules or hours |
 | `my_requests` | own time-off and supply request status | others' requests |
@@ -109,6 +109,8 @@ The server decides the tool list from the signed-in user's role and permissions,
 - again when a tool call is dispatched
 
 Loading saved history re-checks access. Employees can't reopen manager threads.
+
+Managers and admins get a **"See what employees see"** switch. It narrows their tools to the employee set for that chat, so they can pilot employee mode themselves. It can only narrow access, never widen it.
 
 ### 4.5 Evaluation harness
 
@@ -150,8 +152,8 @@ There are 40 golden questions, stored as fixtures:
 |---|---|---|
 | 1 | Safety fixes to the Discord bot (separate PR, already open) | Jeffrey reviews and merges |
 | 2 | Section 4.3 fixes for managers, the permission enforcement in section 4.4, and the eval harness in CI | Golden set passes; managers use it for a week |
-| 3 | Employee mode behind `DEGEN_AGENT_EMPLOYEE_ENABLED` (off by default) and a pilot list of 1–2 staff. Load the confirmed store policies. | Pilot staff use it on real shifts; daily review of the audit log |
-| 4 | Open to all staff and retire the Discord bot's employee and manager scopes | Success criteria in section 3 are met |
+| 3 | Quick taps and employee tools ship to **managers and admins first**, who pilot employee mode with the "See what employees see" switch. Employee access stays off (`DEGEN_AGENT_EMPLOYEE_ENABLED=false`). Load the first batch of store policies (section 11). | Managers use it on real shifts; daily review of the audit log |
+| 4 | Turn on `DEGEN_AGENT_EMPLOYEE_ENABLED` for all staff, load the remaining policies, and retire the Discord bot's employee and manager scopes | Success criteria in section 3 are met |
 
 ## 8. Risks
 
@@ -178,11 +180,13 @@ There are 40 golden questions, stored as fixtures:
 - `TIKTOK_MANAGER_CHAT_ENABLED=false` still disables manager chat.
 - Code: revert the PR. No data migration is involved.
 
-## 11. Open questions for Jeffrey
+## 11. Decisions (Jeffrey, 2026-12-11)
 
-1. **Buylist offers:** should the agent show the offer number, or only link to the Buylist page? Recommendation: show the same number, plus a link to make the offer.
-2. **Pilot staff:** which 1–2 employees, and on which shifts?
-3. **Quick taps:** are these five the right ones, and in this order?
-4. **Sold-out items:** should employees see "we're out, last one sold 2 days ago"? The current plan shows sellable stock only.
-5. **Policies first:** which policy sections should be finalized and loaded before the pilot? Returns and buylist matter most.
-6. **Model:** keep Sonnet 5.5 for employee free text, or use a faster, cheaper model there?
+| # | Question | Decision |
+|---|---|---|
+| 1 | Show the buylist offer in the agent? | **Yes.** Show the same number as the Buylist page, plus a link to make the offer. |
+| 2 | Who pilots it? | **Managers and admins**, using the "See what employees see" switch. Employees get it after the pilot. |
+| 3 | Quick taps | **The five in section 4.1, in that order.** |
+| 4 | Show sold-out items to employees? | **Yes.** Shown as "sold out" with the date the last one sold. No price. |
+| 5 | Which policies load first? | Delegated to Claude. **First batch, before the pilot:** When to Get a Manager, Buylist & Trade-Ins, Pricing & Checkout, Returns & Refunds, Card Condition Grading. These are the counter questions the agent will get most. **Second batch, before employee launch:** the rest. |
+| 6 | Which model for typed questions? | Asked for a recommendation. **Keep Sonnet 5.5.** Quick taps don't call a model, so typed questions are low volume and accuracy matters more than cost. After the pilot, run the golden set against a faster, cheaper model and switch only if it scores the same. |
