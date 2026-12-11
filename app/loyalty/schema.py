@@ -38,13 +38,17 @@ def install_schema(engine):
                 connection.execute(text(f'ALTER TABLE loyalty_redemption ADD COLUMN {name} {definition}'))
         align_redemption_money_rule(connection)
         if engine.dialect.name == 'sqlite':
-            for action in ('UPDATE','DELETE'):
-                connection.execute(text(f"CREATE TRIGGER IF NOT EXISTS loyalty_ledger_no_{action.lower()} BEFORE {action} ON loyalty_ledger BEGIN SELECT RAISE(ABORT, 'loyalty_ledger_append_only'); END"))
+            for tbl, msg in (('loyalty_ledger', 'loyalty_ledger_append_only'),
+                             ('loyalty_level_discount_audit', 'loyalty_level_discount_audit_append_only')):
+                for action in ('UPDATE','DELETE'):
+                    connection.execute(text(f"CREATE TRIGGER IF NOT EXISTS {tbl}_no_{action.lower()} BEFORE {action} ON {tbl} BEGIN SELECT RAISE(ABORT, '{msg}'); END"))
         elif engine.dialect.name == 'postgresql':
             connection.execute(text("""CREATE OR REPLACE FUNCTION loyalty_ledger_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'loyalty_ledger_append_only'; END $$"""))
+            connection.execute(text("""CREATE OR REPLACE FUNCTION loyalty_level_discount_audit_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'loyalty_level_discount_audit_append_only'; END $$"""))
             # Serialize repeated installers without replacing an existing trigger.
             connection.execute(text('SELECT pg_advisory_xact_lock(7301202604)'))
             connection.execute(text("""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='loyalty_ledger'::regclass AND tgname='loyalty_ledger_immutable') THEN CREATE TRIGGER loyalty_ledger_immutable BEFORE UPDATE OR DELETE ON loyalty_ledger FOR EACH ROW EXECUTE FUNCTION loyalty_ledger_immutable(); END IF; END $$"""))
+            connection.execute(text("""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='loyalty_level_discount_audit'::regclass AND tgname='loyalty_level_discount_audit_immutable') THEN CREATE TRIGGER loyalty_level_discount_audit_immutable BEFORE UPDATE OR DELETE ON loyalty_level_discount_audit FOR EACH ROW EXECUTE FUNCTION loyalty_level_discount_audit_immutable(); END IF; END $$"""))
         else:
             raise RuntimeError('loyalty_unsupported_database')
     if not schema_ready(engine, include_customer=True):
@@ -137,18 +141,26 @@ def schema_ready(engine, *, include_customer=False):
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loyalty_redemption_old'"
                 )).first():
                     return False
-                triggers=dict(connection.execute(text("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='loyalty_ledger'")).all())
-                for action in ('UPDATE','DELETE'):
-                    expected=f"CREATE TRIGGER loyalty_ledger_no_{action.lower()} BEFORE {action} ON loyalty_ledger BEGIN SELECT RAISE(ABORT, 'loyalty_ledger_append_only'); END"
-                    actual=triggers.get('loyalty_ledger_no_'+action.lower(),'').replace('IF NOT EXISTS ','')
-                    if normalized_check(actual)!=normalized_check(expected):return False
+                for tbl, msg in (('loyalty_ledger', 'loyalty_ledger_append_only'),
+                                 ('loyalty_level_discount_audit', 'loyalty_level_discount_audit_append_only')):
+                    triggers=dict(connection.execute(text("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name=:tbl"),{'tbl':tbl}).all())
+                    for action in ('UPDATE','DELETE'):
+                        expected=f"CREATE TRIGGER {tbl}_no_{action.lower()} BEFORE {action} ON {tbl} BEGIN SELECT RAISE(ABORT, '{msg}'); END"
+                        actual=triggers.get(f'{tbl}_no_{action.lower()}','').replace('IF NOT EXISTS ','')
+                        if normalized_check(actual)!=normalized_check(expected):return False
                 return True
             if engine.dialect.name == 'postgresql':
                 for table in target_tables:
                     if connection.execute(text("SELECT 1 FROM pg_index WHERE indrelid=to_regclass(:name) AND (NOT indisvalid OR NOT indisready)"),{'name':table.name}).first():return False
                     if connection.execute(text("SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass(:name) AND NOT convalidated"),{'name':table.name}).first():return False
-                body=connection.execute(text("SELECT p.prosrc FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid='loyalty_ledger'::regclass AND t.tgname='loyalty_ledger_immutable' AND t.tgenabled='O' AND t.tgtype=27 AND t.tgqual IS NULL")).scalar()
-                return body is not None and normalized_check(body)==normalized_check("BEGIN RAISE EXCEPTION 'loyalty_ledger_append_only'; END")
+                for tbl, trig, msg in (
+                    ('loyalty_ledger', 'loyalty_ledger_immutable', 'loyalty_ledger_append_only'),
+                    ('loyalty_level_discount_audit', 'loyalty_level_discount_audit_immutable', 'loyalty_level_discount_audit_append_only'),
+                ):
+                    body=connection.execute(text("SELECT p.prosrc FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid=to_regclass(:tbl) AND t.tgname=:trig AND t.tgenabled='O' AND t.tgtype=27 AND t.tgqual IS NULL"),{'tbl':tbl,'trig':trig}).scalar()
+                    if body is None or normalized_check(body)!=normalized_check(f"BEGIN RAISE EXCEPTION '{msg}'; END"):
+                        return False
+                return True
         return False
     except Exception:
         return False

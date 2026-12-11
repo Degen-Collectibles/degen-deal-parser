@@ -23,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty import customer_account, member_codes
 from ..loyalty.config import policy_from_settings
-from ..loyalty.levels import LEVELS, customer_level
+from ..loyalty.levels import LEVELS, LevelEvidenceError, customer_level, levels_gates, levels_start_at
 from ..loyalty.queries import ledger_snapshot
 from ..loyalty.redemption import Redemptions
 from ..loyalty.reward_policy import Reward, redemption_gates
@@ -123,7 +123,7 @@ def build_router(engine, settings):
             'earning_paused': not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled),
             'wallet_available': not wallet_gates(settings) and bool(platforms(settings)),
             'scan_available': not member_codes.gates(settings),
-            'levels_enabled': bool(getattr(settings, 'loyalty_levels_enabled', False)),
+            'levels_enabled': not bool(levels_gates(settings)),
             'levels': LEVELS,
         }
 
@@ -201,8 +201,11 @@ def build_router(engine, settings):
             'choices': reward_choices(overview['available_points']),
             'redemption_ready': redemption_ready,
         }
-        if getattr(settings, 'loyalty_levels_enabled', False):
-            result['level'] = customer_level(engine, shop, customer)
+        if not levels_gates(settings) and not snapshot['needs_review'] and not snapshot['updates_pending']:
+            try:
+                result['level'] = customer_level(engine, shop, customer, start_at=levels_start_at(settings))
+            except LevelEvidenceError:
+                pass
         return result
 
     @router.get('/')

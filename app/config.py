@@ -303,8 +303,10 @@ class Settings(BaseSettings):
     loyalty_customer_announcements: list[str] = Field(default_factory=list, alias="LOYALTY_CUSTOMER_ANNOUNCEMENTS")
     loyalty_allocation_signup_url: str = Field(default="", alias="LOYALTY_ALLOCATION_SIGNUP_URL")
     # Spend-based membership levels (Bronze -> Diamond) and cashier-discretion
-    # POS level discounts. Disabled by default; starts fresh at Bronze on launch.
+    # POS level discounts. Disabled by default; LOYALTY_LEVELS_START_AT enforces
+    # starting fresh at Bronze on launch day even if shadow orders settle later.
     loyalty_levels_enabled: bool = Field(default=False, alias="LOYALTY_LEVELS_ENABLED")
+    loyalty_levels_start_at: str = Field(default="", alias="LOYALTY_LEVELS_START_AT")
     # Apple Wallet card. Paths point at PEM files kept outside the repo: the
     # Pass Type ID certificate, its private key, and Apple's WWDR intermediate.
     loyalty_apple_team_id: str = Field(default="", alias="LOYALTY_APPLE_TEAM_ID")

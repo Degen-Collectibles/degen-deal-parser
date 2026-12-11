@@ -127,9 +127,12 @@ def build_router(engine, settings):
             def query():
                 if not schema_ready(engine):return None
                 snap, nxt = ledger_snapshot(engine, access.shop, customer_id, limit=int(params.get('limit','25')), cursor=cursor)
-                if settings.loyalty_levels_enabled and not snap['needs_review'] and not snap['updates_pending']:
-                    from ..loyalty.levels import customer_level
-                    snap['level'] = customer_level(engine, access.shop, customer_id)
+                from ..loyalty.levels import LevelEvidenceError, customer_level, levels_gates, levels_start_at
+                if not levels_gates(settings) and not snap['needs_review'] and not snap['updates_pending']:
+                    try:
+                        snap['level'] = customer_level(engine, access.shop, customer_id, start_at=levels_start_at(settings))
+                    except LevelEvidenceError:
+                        log.warning('loyalty level evidence invalid; omitting level')
                 return snap, nxt
             snapshot = await run_in_threadpool(query)
             if snapshot is None:return error('pos_read_unavailable',503)
@@ -151,11 +154,14 @@ def build_router(engine, settings):
 
     @router.options('/api/loyalty/pos/customers/{customer_id}/level-discount', include_in_schema=False)
     async def level_discount_preflight(request: Request, customer_id: str):
-        if not getattr(settings, 'loyalty_levels_enabled', False):
+        from ..loyalty.levels import levels_gates
+        if levels_gates(settings):
             return error('level_discount_unavailable', 503)
         try:POSAccess.from_settings(settings)
         except ValueError:return error('level_discount_unavailable', 503)
         if not budget.allow(settings.loyalty_pos_total_requests):return error('rate_limited', 429)
+        if sum(len(k) + len(v) for k, v in request.scope['headers']) > 8192 or len(request.url.path) > 200:
+            return error('request_too_large', 431)
         requested = {h.strip().lower() for h in request.headers.get('access-control-request-headers', '').split(',') if h.strip()}
         if (request.headers.get('origin') not in SHOPIFY_ORIGINS
                 or request.headers.get('access-control-request-method') != 'POST'
@@ -165,8 +171,9 @@ def build_router(engine, settings):
                         'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Cache-Control': 'no-store'})
 
     @router.post('/api/loyalty/pos/customers/{customer_id}/level-discount', include_in_schema=False)
-    async def authorize_level_discount(request: Request, customer_id: str):
-        if not getattr(settings, 'loyalty_levels_enabled', False):
+    async def authorize_level_discount_route(request: Request, customer_id: str):
+        from ..loyalty.levels import LevelDiscountBlocked, LevelEvidenceError, authorize_level_discount, levels_gates
+        if levels_gates(settings):
             return error('level_discount_unavailable', 503)
         try:
             access = POSAccess.from_settings(settings)
@@ -176,6 +183,8 @@ def build_router(engine, settings):
             return error('rate_limited', 429)
         if sum(len(k) + len(v) for k, v in request.scope['headers']) > 8192 or len(request.headers.get('authorization', '')) > 4096:
             return error('request_too_large', 431)
+        if len(request.url.path) > 200 or len(request.scope.get('query_string', b'')) > 0:
+            return error('invalid_request', 400)
         if len(request.headers.getlist('authorization')) != 1:
             return error('authentication_required', 401)
         try:
@@ -187,7 +196,10 @@ def build_router(engine, settings):
         origin = request.headers.get('origin')
         if origin and origin not in SHOPIFY_ORIGINS:
             return error('invalid_origin', 403)
-        if request.url.query or not re.fullmatch(r'[1-9][0-9]{0,15}', customer_id) or int(customer_id) > 9007199254740991:
+        if not re.fullmatch(r'[1-9][0-9]{0,15}', customer_id) or int(customer_id) > 9007199254740991:
+            return error('invalid_request', 400)
+        ctype = (request.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
+        if ctype != 'application/json':
             return error('invalid_request', 400)
         chunks = []
         size = 0
@@ -199,38 +211,38 @@ def build_router(engine, settings):
         try:
             import json as _json
             body = _json.loads(b''.join(chunks).decode('utf-8'))
-            if not isinstance(body, dict) or set(body) != {'line_count'}:
+            if not isinstance(body, dict) or set(body) != {'line_count', 'level_name', 'discount_bps'}:
                 raise ValueError()
             line_count = body['line_count']
-            if isinstance(line_count, bool) or not isinstance(line_count, int) or not 1 <= line_count <= 100:
+            level_name = body['level_name']
+            discount_bps = body['discount_bps']
+            if (isinstance(line_count, bool) or not isinstance(line_count, int) or not 1 <= line_count <= 100
+                    or not isinstance(level_name, str) or not 1 <= len(level_name) <= 20
+                    or isinstance(discount_bps, bool) or not isinstance(discount_bps, int) or not 1 <= discount_bps <= 1000):
                 raise ValueError()
         except (UnicodeDecodeError, ValueError):
             return error('invalid_request', 400)
         try:
             from starlette.concurrency import run_in_threadpool
-            from ..loyalty.levels import customer_level, record_level_discount
 
             def work():
                 if not schema_ready(engine):
                     return ('unavailable', None)
-                snap, _ = ledger_snapshot(engine, access.shop, customer_id, limit=1)
-                if snap['needs_review'] or snap['updates_pending']:
-                    return ('blocked', None)
-                level = customer_level(engine, access.shop, customer_id)
-                if level['percent'] <= 0:
-                    return ('blocked', None)
-                audit_id = record_level_discount(engine, access.shop, customer_id, session_hash, level, line_count)
+                audit_id, level = authorize_level_discount(
+                    engine, settings, access.shop, customer_id, session_hash,
+                    expected_level_name=level_name, expected_discount_bps=discount_bps, line_count=line_count,
+                )
                 return ('ok', {'customer_id': customer_id, 'level': level,
                                'level_discount_available': True, 'audit_id': audit_id})
 
             status_kind, data = await run_in_threadpool(work)
-        except SQLAlchemyError:
-            log.warning('loyalty level discount audit unavailable')
+        except LevelDiscountBlocked:
+            return error('level_discount_unavailable', 409)
+        except (SQLAlchemyError, LevelEvidenceError, ValueError):
+            log.warning('loyalty level discount authorization unavailable')
             return error('level_discount_unavailable', 503)
         if status_kind == 'unavailable':
             return error('level_discount_unavailable', 503)
-        if status_kind == 'blocked':
-            return error('level_discount_unavailable', 409)
         return JSONResponse(data, headers={'Cache-Control': 'no-store'})
 
     return router

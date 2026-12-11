@@ -26,7 +26,10 @@ function validate(value:unknown, customer:string):Snapshot {
       !Array.isArray(s.history) || s.history.length>25 || !s.history.every(e=>
         typeof e.delta_points==='string' && integer.test(e.delta_points) &&
         ['Purchase points','Refund adjustment','Administrator adjustment','Reward redeemed','Reward points restored'].includes(e.label) &&
-        typeof e.created_at==='string' && Number.isFinite(Date.parse(e.created_at)))) throw Error(unavailable);
+        typeof e.created_at==='string' && Number.isFinite(Date.parse(e.created_at))) ||
+      (s.level_discount_available!==undefined && typeof s.level_discount_available!=='boolean') ||
+      (s.level!==undefined && (!s.level || typeof s.level.name!=='string' || !s.level.name || s.level.name.length>20 ||
+        typeof s.level.percent!=='number' || !Number.isFinite(s.level.percent) || s.level.percent<0 || s.level.percent>10))) throw Error(unavailable);
   return s;
 }
 function date(value:string) {return new Date(value).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
@@ -98,7 +101,7 @@ export function LoyaltyView({api,mode}:{api:ContextApi;mode:'block'|'history'}) 
       <s-stack direction="block" gap="small">
         <s-text type="strong">{points(data.balance_points)} {unit(data.balance_points)}</s-text>
         {data.level && <s-text>{data.level.name} member</s-text>}
-        {mode==='block' && data.level_discount_available && data.level && data.level.percent > 0 && <s-text>{data.level.percent}% off eligible merchandise. Open activity to select items.</s-text>}
+        {mode==='block' && data.level_discount_available && data.level && data.level.percent > 0 && <s-text>{data.level.percent}% off eligible merchandise. Open View history to select items.</s-text>}
         {!data.has_history && <s-text color="subdued">No posted points yet.</s-text>}
         {status && <s-text type="small" tone={data.needs_review?'caution':'auto'}>{status}</s-text>}
         {mode==='history' && data.needs_review && <s-text type="small" color="subdued">Ask an Ops administrator to review this customer’s order.</s-text>}

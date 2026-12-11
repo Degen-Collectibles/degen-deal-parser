@@ -233,10 +233,11 @@ class LoyaltyWalletCard(SQLModel, table=True):
 
 
 class LoyaltyLevelDiscountAudit(SQLModel, table=True):
-    """Append-only server audit log of cashier-applied POS level discounts.
+    """Append-only server authorization log of cashier-initiated POS level discounts.
 
     No customer contact details; records which verified POS session authorized
-    a spend-level line-item discount for a customer and how many lines were selected.
+    a spend-level line-item discount (matched to orders via 'Degen <Level> #<id>').
+    Protected by database immutability triggers on both SQLite and PostgreSQL.
     """
     __tablename__ = 'loyalty_level_discount_audit'
     __table_args__ = (

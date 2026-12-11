@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'preact/hooks';
+import {acquireCartDiscountLock, cartLockKey, releaseCartDiscountLock} from './discountLock';
 import type {ContextApi} from './LoyaltyView';
 
 type Terms = {points:number;discount_cents:number;minimum_cents:number};
@@ -160,6 +161,11 @@ export function RewardView({api}:{api:ContextApi}) {
     if(busy || applicationAttempted.current || !status || status.issuance_enabled===false || !current() || !canRedeem(api,reward.minimum_cents))return;
     // A checkout that already holds a reward can only continue with that same reward.
     if(reservation && (!chosen || chosen.points!==reward.points))return;
+    const lockKey=cartLockKey(api);
+    if(!acquireCartDiscountLock(lockKey)){
+      setMessage('Another discount is already being applied. Wait for it to finish.');
+      return;
+    }
     setBusy(true);
     const fresh=!reservation;
     try {
@@ -216,7 +222,7 @@ export function RewardView({api}:{api:ContextApi}) {
       if(current())setMessage('Reward applied. Complete this sale in POS. Points remain reserved until the completed order is verified.');
     } catch(error) {
       if(current())setMessage(error instanceof Error?error.message:'Reward could not be confirmed. Retry here.');
-    } finally {if(mounted.current)setBusy(false);}
+    } finally {releaseCartDiscountLock(lockKey);if(mounted.current)setBusy(false);}
   }
   async function check() {
     if(!reservation || busy)return;
