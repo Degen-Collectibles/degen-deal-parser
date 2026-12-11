@@ -67,27 +67,40 @@ def is_closed(engine, shop, customer):
         ).first() is not None
 
 
+def issue_member_code_if_open(engine, settings, shop, customer):
+    """Atomically verify web account is open and return/issue its member code."""
+    member_codes._customer(customer)
+
+    def work(session):
+        if engine.dialect.name == 'postgresql':
+            session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, customer)})
+        closed_row = session.exec(
+            select(RewardsAppMember.id).where(
+                RewardsAppMember.shop == shop,
+                RewardsAppMember.customer == customer,
+                RewardsAppMember.deletion_requested_at.is_not(None),
+            )
+        ).first()
+        if closed_row is not None:
+            return None
+        return member_codes.issue_in_session(session, settings, shop, customer)
+
+    return _write_transaction(engine, work)
+
+
 def close_account(engine, shop, customer):
-    """Close customer web access and revoke active member codes, cards, and links."""
+    """Close customer web access and revoke active member codes, cards, and links.
+
+    Lock order matches wallet issuance (LoyaltyWalletEnrollment rows first,
+    then member-code advisory lock) so concurrent close vs. pass issuance
+    cannot deadlock on PostgreSQL.
+    """
     gid = member_codes._customer(customer)
     now = now_utc()
 
     def work(session):
         if engine.dialect.name == 'postgresql':
             session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, customer)})
-        member = _member_row(session, shop, customer)
-        member.deletion_requested_at = member.deletion_requested_at or now
-        session.add(member)
-        member_codes.revoke_in_session(session, shop, customer)
-        session.exec(
-            update(LoyaltyWalletCard)
-            .where(
-                LoyaltyWalletCard.shop == shop,
-                LoyaltyWalletCard.customer_id == gid,
-                LoyaltyWalletCard.revoked_at.is_(None),
-            )
-            .values(revoked_at=now)
-        )
         session.exec(
             update(LoyaltyWalletEnrollment)
             .where(
@@ -97,6 +110,19 @@ def close_account(engine, shop, customer):
             )
             .values(used_at=now, platform='revoked')
         )
+        session.exec(
+            update(LoyaltyWalletCard)
+            .where(
+                LoyaltyWalletCard.shop == shop,
+                LoyaltyWalletCard.customer_id == gid,
+                LoyaltyWalletCard.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+        member = _member_row(session, shop, customer)
+        member.deletion_requested_at = member.deletion_requested_at or now
+        session.add(member)
+        member_codes.revoke_in_session(session, shop, customer)
 
     _write_transaction(engine, work)
 

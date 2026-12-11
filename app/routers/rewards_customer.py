@@ -1,7 +1,7 @@
 """Read-only customer rewards web app (/rewards/app).
 
 Identity comes exclusively from Shopify's Customer Account API (PKCE OAuth).
-Separate per-IP anonymous throttling prevents unauthenticated callers from
+Separate trusted-IP anonymous throttling prevents unauthenticated callers from
 starving authenticated customers.
 """
 import base64
@@ -22,12 +22,14 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty import customer_account, member_codes
+from ..loyalty.config import policy_from_settings
 from ..loyalty.queries import ledger_snapshot
 from ..loyalty.redemption import Redemptions
 from ..loyalty.reward_policy import Reward, redemption_gates
 from ..loyalty.schema import schema_ready
 from ..loyalty.service import Store
 from ..loyalty.wallet import gates as wallet_gates, platforms, qr_png
+from ..rate_limit import _client_ip
 from .loyalty_pos import ReadBudget
 
 ROOT = '/rewards/app'
@@ -37,7 +39,9 @@ QUERY = 'query RewardsIdentity { customer { id } }'
 DISCOVERY_TTL_SECONDS = 300
 HEADERS = {
     'Cache-Control': 'private, no-store',
-    'Referrer-Policy': 'no-referrer',
+    # same-origin is required so browsers send a real Origin header on same-origin
+    # form POSTs (no-referrer causes browsers to emit Origin: null).
+    'Referrer-Policy': 'same-origin',
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': (
@@ -75,15 +79,11 @@ def build_router(engine, settings):
             return None
         return Fernet(settings.loyalty_customer_session_key.get_secret_value().encode())
 
-    def client_ip(request: Request):
-        forwarded = request.headers.get('x-forwarded-for', '').split(',')[0].strip()
-        if forwarded:
-            return forwarded[:64]
-        return request.client.host if request.client else 'unknown'
-
     def allow_anon(request: Request):
+        if not anon_budget.allow(settings.loyalty_pos_total_requests):
+            return False
         per_ip = min(30, settings.loyalty_pos_session_requests)
-        return anon_budget.allow(per_ip, 'ip:' + client_ip(request))
+        return anon_budget.allow(per_ip, 'ip:' + _client_ip(request))
 
     def allow_member(customer: str):
         return member_budget.allow(settings.loyalty_pos_session_requests, 'member:' + customer)
@@ -113,16 +113,20 @@ def build_router(engine, settings):
     def valid_origin(request: Request):
         return request.headers.get('origin') == settings.loyalty_card_base_url
 
-    def capabilities():
+    def capabilities(*, redemption_ready=None):
+        can_redeem = not bool(redemption_gates(settings))
+        if redemption_ready is not None:
+            can_redeem = can_redeem and bool(redemption_ready)
         return {
-            'redemption_available': not bool(redemption_gates(settings)),
+            'redemption_available': can_redeem,
             'earning_paused': not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled),
             'wallet_available': not wallet_gates(settings) and bool(platforms(settings)),
             'scan_available': not member_codes.gates(settings),
         }
 
     def page(status=200, **context):
-        caps = capabilities()
+        redemption_ready = context.pop('redemption_ready', None)
+        caps = capabilities(redemption_ready=redemption_ready)
         caps.update(context)
         return HTMLResponse(
             views.get_template('rewards_customer.html').render(**caps),
@@ -178,10 +182,12 @@ def build_router(engine, settings):
         shop = settings.loyalty_shop_domain
         snapshot, _ = ledger_snapshot(engine, shop, customer)
         snapshot.pop('customer_id')
-        overview = Redemptions(Store(engine)).overview(shop, customer)
+        redemptions = Redemptions(Store(engine), policy_getter=lambda: policy_from_settings(settings))
+        overview = redemptions.overview(shop, customer)
         snapshot['available_points'] = overview['available_points']
         snapshot['reserved_points'] = overview['reserved_points']
         snapshot['needs_review'] |= overview['needs_review']
+        redemption_ready = not bool(redemption_gates(settings)) and redemptions.issuance_ready(shop)
         signup = urlsplit(settings.loyalty_allocation_signup_url)
         signup_url = signup.geturl() if signup.scheme == 'https' and signup.netloc in (
             'degencollectibles.com', 'www.degencollectibles.com', shop) else None
@@ -190,6 +196,7 @@ def build_router(engine, settings):
             'announcements': settings.loyalty_customer_announcements,
             'signup_url': signup_url,
             'choices': reward_choices(overview['available_points']),
+            'redemption_ready': redemption_ready,
         }
 
     @router.get('/')
@@ -234,7 +241,7 @@ def build_router(engine, settings):
             'client_id': settings.loyalty_customer_client_id,
             'response_type': 'code',
             'redirect_uri': callback_url(),
-            'scope': 'openid email customer-account-api:full',
+            'scope': 'openid customer-account-api:full',
             'state': state,
             'code_challenge': challenge,
             'code_challenge_method': 'S256',
@@ -288,10 +295,15 @@ def build_router(engine, settings):
             return Response(status_code=429, headers=HEADERS)
         if not schema_ready(engine, include_customer=True):
             return Response(status_code=503, headers=HEADERS)
-        if customer_account.is_closed(engine, settings.loyalty_shop_domain, customer):
-            return Response(status_code=403, headers=HEADERS)
-        code = member_codes.issue(engine, settings, settings.loyalty_shop_domain, customer)
-        return Response(qr_png(code), media_type='image/png', headers=HEADERS)
+        try:
+            code = customer_account.issue_member_code_if_open(
+                engine, settings, settings.loyalty_shop_domain, customer
+            )
+            if code is None:
+                return Response(status_code=403, headers=HEADERS)
+            return Response(qr_png(code), media_type='image/png', headers=HEADERS)
+        except (OSError, SQLAlchemyError, ValueError):
+            return Response(status_code=503, headers=HEADERS)
 
     @router.post('/logout')
     def logout(request: Request):
@@ -319,7 +331,10 @@ def build_router(engine, settings):
             return too_many()
         if not schema_ready(engine, include_customer=True):
             return unavailable()
-        customer_account.close_account(engine, settings.loyalty_shop_domain, customer)
+        try:
+            customer_account.close_account(engine, settings.loyalty_shop_domain, customer)
+        except (SQLAlchemyError, ValueError):
+            return unavailable()
         response = page(
             error='Your rewards web account is closed and your member QR code and wallet cards have been revoked.',
         )
@@ -340,7 +355,10 @@ def build_router(engine, settings):
             return too_many()
         if not schema_ready(engine, include_customer=True):
             return unavailable()
-        customer_account.reopen_account(engine, settings.loyalty_shop_domain, customer)
+        try:
+            customer_account.reopen_account(engine, settings.loyalty_shop_domain, customer)
+        except (SQLAlchemyError, ValueError):
+            return unavailable()
         return redirect(ROOT + '/')
 
     return router

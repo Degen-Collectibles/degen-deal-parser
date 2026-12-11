@@ -40,6 +40,16 @@ def credentials(tmp_path_factory):
     bad_type.write_text(json.dumps({'type': 'authorized_user', 'client_email': 'x', 'private_key': pem}), encoding='utf-8')
     bad_key = folder / 'bad-key.json'
     bad_key.write_text(json.dumps({'type': 'service_account', 'client_email': 'wallet@degen.example.test', 'private_key': 'not-a-key'}), encoding='utf-8')
+    pub_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+    public_as_private = folder / 'public-key.json'
+    public_as_private.write_text(json.dumps({
+        'type': 'service_account',
+        'client_email': 'wallet@degen.example.test',
+        'private_key': pub_pem,
+    }), encoding='utf-8')
     junk = folder / 'junk.json'
     junk.write_text('{broken', encoding='utf-8')
     return {
@@ -47,6 +57,7 @@ def credentials(tmp_path_factory):
         'valid': str(valid),
         'bad_type': str(bad_type),
         'bad_key': str(bad_key),
+        'public_as_private': str(public_as_private),
         'junk': str(junk),
     }
 
@@ -74,7 +85,7 @@ def test_bad_card_details_are_refused(credentials, serial, code):
         save_link(google_settings(credentials), serial, code)
 
 
-@pytest.mark.parametrize('key_name', ['bad_type', 'bad_key', 'junk'])
+@pytest.mark.parametrize('key_name', ['bad_type', 'bad_key', 'public_as_private', 'junk'])
 def test_invalid_credentials_are_refused(credentials, key_name):
     with pytest.raises(GooglePassError):
         save_link(google_settings(credentials, loyalty_google_credentials_path=credentials[key_name]), SERIAL, CODE)

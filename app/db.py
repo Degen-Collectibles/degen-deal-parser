@@ -1938,9 +1938,12 @@ def seed_staff_schedule_defaults(session: Session) -> None:
 def init_db() -> None:
     attempts = 1 if database_url.startswith("sqlite") else 6
     delay_seconds = 1.0
+    from .loyalty.models import CUSTOMER_TABLES, TABLES as LOYALTY_TABLES
+    loyalty_tables = set(LOYALTY_TABLES + CUSTOMER_TABLES)
+    non_loyalty_tables = [t for t in SQLModel.metadata.sorted_tables if t not in loyalty_tables]
     for attempt in range(1, attempts + 1):
         try:
-            SQLModel.metadata.create_all(engine)
+            SQLModel.metadata.create_all(engine, tables=non_loyalty_tables)
             break
         except OperationalError:
             if attempt >= attempts:

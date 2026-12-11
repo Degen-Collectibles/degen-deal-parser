@@ -142,3 +142,45 @@ def test_existing_table_is_upgraded_from_the_ten_percent_rule_and_keeps_its_rows
     assert schema_ready(engine)
     with engine.connect() as c:
         assert c.execute(text('SELECT count(*) FROM loyalty_redemption')).scalar() == 2
+
+
+def test_interrupted_sqlite_upgrade_rolls_back_atomically_and_leftover_table_fails_readiness(store, monkeypatch):
+    if store.engine.dialect.name != 'sqlite':
+        pytest.skip('SQLite-only table rebuild')
+    funded(store)
+    engine = store.engine
+    downgrade_to_ten_percent_rule(engine)
+    insert(engine, 'old_row_0001', 1000, 10000)
+
+    # Interrupt mid-migration right after table.create() and before INSERT ... SELECT.
+    from sqlalchemy.engine import Connection
+    original_execute = Connection.execute
+
+    def interrupted_execute(self, statement, *args, **kwargs):
+        if 'INSERT INTO loyalty_redemption' in str(statement):
+            raise RuntimeError('simulated crash mid-migration')
+        return original_execute(self, statement, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Connection, 'execute', interrupted_execute)
+        with pytest.raises(RuntimeError, match='simulated crash mid-migration'):
+            install_schema(engine)
+
+    # Because BEGIN IMMEDIATE wrapped the DDL, the rename + create rolled back intact.
+    with engine.connect() as c:
+        assert 'loyalty_redemption_old' not in inspect(c).get_table_names()
+        assert c.execute(text('SELECT count(*) FROM loyalty_redemption')).scalar() == 1
+
+    # Re-running normally completes the upgrade with zero data loss.
+    install_schema(engine)
+    assert schema_ready(engine)
+    with engine.connect() as c:
+        assert c.execute(text('SELECT count(*) FROM loyalty_redemption')).scalar() == 1
+
+    # A stray leftover loyalty_redemption_old table must fail readiness and block re-migration.
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE loyalty_redemption_old (id INTEGER PRIMARY KEY)'))
+    assert not schema_ready(engine)
+    downgrade_to_ten_percent_rule(engine)
+    with pytest.raises(RuntimeError, match='loyalty_redemption_migration_incomplete'):
+        install_schema(engine)

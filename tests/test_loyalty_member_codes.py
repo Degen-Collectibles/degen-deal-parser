@@ -149,3 +149,18 @@ def test_tampered_row_cannot_redirect_a_code_to_another_customer(store):
         connection.execute(text("UPDATE loyalty_member_code SET customer_id='gid://shopify/Customer/999'"))
     assert resolve(store.engine, settings, SHOP, code) is None
     assert member_codes.PREFIX == 'DGR1'
+
+
+def test_secret_rotation_advances_generation_and_issues_resolvable_code(store):
+    old_settings = enabled()
+    old_code = issue(store.engine, old_settings, SHOP, '101')
+    assert resolve(store.engine, old_settings, SHOP, old_code) == '101'
+
+    rotated = enabled(loyalty_member_code_secret='rotated-member-code-key-' + 'r' * 40)
+    assert resolve(store.engine, rotated, SHOP, old_code) is None
+    new_code = issue(store.engine, rotated, SHOP, '101')
+    assert new_code != old_code
+    assert resolve(store.engine, rotated, SHOP, new_code) == '101'
+    assert resolve(store.engine, rotated, SHOP, old_code) is None
+    # Issuing again under the rotated secret is stable and reuses generation 2.
+    assert issue(store.engine, rotated, SHOP, '101') == new_code

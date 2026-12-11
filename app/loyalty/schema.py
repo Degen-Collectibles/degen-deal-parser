@@ -9,6 +9,10 @@ def install_schema(engine):
     with engine.begin() as connection:
         if engine.dialect.name == 'postgresql':
             connection.execute(text('SELECT pg_advisory_xact_lock(7301202604)'))
+        elif engine.dialect.name == 'sqlite':
+            dbapi = connection.connection.dbapi_connection
+            if not getattr(dbapi, 'in_transaction', False):
+                connection.exec_driver_sql('BEGIN IMMEDIATE')
         SQLModel.metadata.create_all(connection, tables=TABLES + CUSTOMER_TABLES)
         # Existing DEV reservations survive the additive reconciliation upgrade.
         columns = {c['name'] for c in inspect(connection).get_columns('loyalty_redemption')}
@@ -60,6 +64,10 @@ def align_redemption_money_rule(connection):
         connection.execute(text(f'ALTER TABLE loyalty_redemption DROP CONSTRAINT IF EXISTS {MONEY_RULE}, '
                                 f'ADD CONSTRAINT {MONEY_RULE} CHECK ({expected.sqltext})'))
     elif connection.dialect.name == 'sqlite':
+        if connection.execute(text(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loyalty_redemption_old'"
+        )).first():
+            raise RuntimeError('loyalty_redemption_migration_incomplete')
         # SQLite cannot change a check in place: rebuild the table and copy every row.
         names = ', '.join(c.name for c in table.columns)
         connection.execute(text('ALTER TABLE loyalty_redemption RENAME TO loyalty_redemption_old'))
@@ -121,6 +129,10 @@ def schema_ready(engine, *, include_customer=False):
                     return False
         with engine.connect() as connection:
             if engine.dialect.name == 'sqlite':
+                if connection.execute(text(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loyalty_redemption_old'"
+                )).first():
+                    return False
                 triggers=dict(connection.execute(text("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='loyalty_ledger'")).all())
                 for action in ('UPDATE','DELETE'):
                     expected=f"CREATE TRIGGER loyalty_ledger_no_{action.lower()} BEFORE {action} ON loyalty_ledger BEGIN SELECT RAISE(ABORT, 'loyalty_ledger_append_only'); END"

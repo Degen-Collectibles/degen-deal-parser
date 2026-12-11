@@ -94,14 +94,17 @@ def test_pkce_signin_cross_customer_isolation_and_discovery_cache(store, monkeyp
     mock_shopify_oauth(monkeypatch, customer_id='101', counters=counters)
     client = make_client(store, settings)
 
-    # Signed-out behavior.
+    # Signed-out behavior and browser Referrer-Policy (must allow same-origin Origin on POST).
     assert client.get(rewards.ROOT + '/card.png').status_code == 403
     signed_out = client.get(rewards.ROOT + '/')
     assert signed_out.status_code == 200 and 'Sign in to see my points' in signed_out.text
+    assert signed_out.headers['referrer-policy'] == 'same-origin'
 
-    # OAuth state mismatch & missing code are refused.
+    # OAuth state mismatch & missing code are refused; scope minimizes data (no email).
     start = client.get(rewards.ROOT + '/login', follow_redirects=False)
-    state = parse_qs(urlsplit(start.headers['location']).query)['state'][0]
+    params = parse_qs(urlsplit(start.headers['location']).query)
+    assert params['scope'] == ['openid customer-account-api:full']
+    state = params['state'][0]
     assert client.get(rewards.ROOT + '/callback', params={'state': 'wrong', 'code': 'abc'}).status_code == 401
     assert client.get(rewards.ROOT + '/callback', params={'state': state, 'code': ''}).status_code == 401
 
@@ -136,7 +139,7 @@ def test_pkce_signin_cross_customer_isolation_and_discovery_cache(store, monkeyp
     assert counters['/.well-known/customer-account-api'] == 1
 
 
-def test_unauth_flood_does_not_starve_authenticated_customers(store, monkeypatch):
+def test_unauth_flood_and_spoofed_xff_do_not_bypass_limit_or_starve_members(store, monkeypatch):
     settings = customer_settings(loyalty_pos_session_requests=3)
     add_entry(store.engine, 500, customer='101')
     mock_shopify_oauth(monkeypatch, customer_id='101')
@@ -146,10 +149,15 @@ def test_unauth_flood_does_not_starve_authenticated_customers(store, monkeypatch
     member = TestClient(app, base_url=BASE)
     sign_in(member)
 
+    # Rotating fake X-Forwarded-For values from an untrusted peer must NOT bypass the per-IP limit.
     attacker = TestClient(app, base_url=BASE)
     statuses = [
-        attacker.get(rewards.ROOT + '/login', headers={'X-Forwarded-For': '203.0.113.9'}, follow_redirects=False).status_code
-        for _ in range(5)
+        attacker.get(
+            rewards.ROOT + '/login',
+            headers={'X-Forwarded-For': f'203.0.113.{i}'},
+            follow_redirects=False,
+        ).status_code
+        for i in range(1, 6)
     ]
     assert 429 in statuses
 
@@ -217,11 +225,13 @@ def test_account_closure_enforces_origin_revokes_pos_qr_and_wallet_cards_and_sup
             "VALUES (:shop, :cid, 'apple', :serial, CURRENT_TIMESTAMP)"
         ), {'shop': SHOP, 'cid': 'gid://shopify/Customer/101', 'serial': 'c' * 32})
 
-    # Unauthenticated and missing/wrong-Origin POSTs are rejected.
+    # Unauthenticated and missing/null/wrong-Origin POSTs are rejected.
     assert client.post(rewards.ROOT + '/delete').status_code == 403
+    assert client.post(rewards.ROOT + '/delete', headers={'Origin': 'null'}).status_code == 403
     assert client.post(rewards.ROOT + '/delete', headers={'Origin': 'https://evil.example'}).status_code == 403
     assert client.post(rewards.ROOT + '/delete', headers={'Origin': BASE}).status_code == 401
     assert client.post(rewards.ROOT + '/logout').status_code == 403
+    assert client.post(rewards.ROOT + '/logout', headers={'Origin': 'null'}).status_code == 403
 
     # Sign in and close web account with valid Origin.
     sign_in(client)
@@ -276,3 +286,33 @@ def test_schema_and_readiness_validate_customer_web_table_and_settings(store):
     assert not schema_ready(store.engine, include_customer=True)
     assert not readiness.ready(store.engine, valid_cfg, SimpleNamespace())
     assert schema_ready(store.engine, include_customer=False)
+
+
+def test_atomic_card_issuance_cannot_issue_code_for_closed_account_and_races_cleanly_with_closure(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    settings = customer_settings()
+    # Serialized race: close_account vs issue_member_code_if_open must never leave a closed account with an active QR.
+    with ThreadPoolExecutor(4) as pool:
+        futures = [pool.submit(customer_account.close_account, store.engine, SHOP, '101')] + [
+            pool.submit(customer_account.issue_member_code_if_open, store.engine, settings, SHOP, '101')
+            for _ in range(5)
+        ]
+        results = [f.result() for f in futures]
+    assert customer_account.is_closed(store.engine, SHOP, '101')
+    # After closure completes, issuing returns None and no previously returned code resolves.
+    assert customer_account.issue_member_code_if_open(store.engine, settings, SHOP, '101') is None
+    for code in results[1:]:
+        if code is not None:
+            assert member_codes.resolve(store.engine, settings, SHOP, code) is None
+
+    # Reopen and race close_account against wallet enrollment claim on a live link.
+    customer_account.reopen_account(store.engine, SHOP, '101')
+    token, _ = wallet.create(store.engine, settings, SHOP, '101', 's' * 64)
+    with ThreadPoolExecutor(2) as pool:
+        f_close = pool.submit(customer_account.close_account, store.engine, SHOP, '101')
+        f_consume = pool.submit(wallet.consume, store.engine, settings, token, 'apple')
+        f_close.result()
+        f_consume.result()
+    assert customer_account.is_closed(store.engine, SHOP, '101')
+    assert not wallet.valid(store.engine, settings, token)
