@@ -2,6 +2,7 @@
 from .schema import schema_ready
 from .config import shop_domain, receiving_gates, processing_gates, posting_gates, policy_from_settings
 from .customer_account import gates as customer_app_gates
+from .levels import levels_gates
 from .pos_auth import POSAccess
 from .redemption import Redemptions
 from .reward_policy import redemption_gates
@@ -11,13 +12,14 @@ from .service import Store
 def ready(engine, settings, state):
     flags = ('loyalty_pos_read_enabled', 'loyalty_receiving_enabled',
              'loyalty_processing_enabled', 'loyalty_posting_enabled', 'loyalty_redemption_enabled',
-             'loyalty_customer_app_enabled')
+             'loyalty_customer_app_enabled', 'loyalty_levels_enabled')
     if not any(getattr(settings, flag, False) for flag in flags):
         return True
     try:
         include_customer = bool(getattr(settings, 'loyalty_customer_app_enabled', False))
         if not schema_ready(engine, include_customer=include_customer): return False
         if include_customer and customer_app_gates(settings): return False
+        if getattr(settings, 'loyalty_levels_enabled', False) and levels_gates(settings): return False
         if settings.loyalty_pos_read_enabled:
             POSAccess.from_settings(settings); shop_domain(settings)
         if settings.loyalty_receiving_enabled and receiving_gates(settings): return False

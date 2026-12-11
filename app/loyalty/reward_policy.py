@@ -1,11 +1,14 @@
 """Versioned, integer-only checkout reward terms. No environment writes."""
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from .domain import gid, whole
 
 
 # Approved terms as (points, discount cents, minimum merchandise cents). A discount
 # is never more than 20% of the minimum. Changing these needs owner sign-off.
-APPROVED_TERMS = ((250, 500, 2500), (500, 1000, 5000), (1000, 2500, 12500))
+PROGRAM = json.loads(Path(__file__).with_name('program.json').read_text(encoding='utf-8'))
+APPROVED_TERMS = tuple(tuple(terms) for terms in PROGRAM['rewards'])
 
 
 @dataclass(frozen=True)

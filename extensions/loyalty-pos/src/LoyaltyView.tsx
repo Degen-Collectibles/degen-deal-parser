@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'preact/hooks';
+import {LevelDiscount} from './LevelDiscount';
 import {RewardView} from './RewardView';
 import {WalletEnroll} from './WalletEnroll';
 import type {Api as BlockApi} from '@shopify/ui-extensions/pos.customer-details.block.render';
@@ -6,7 +7,7 @@ import type {} from '@shopify/ui-extensions/pos.customer-details.action.render';
 
 export type ContextApi = Pick<BlockApi, 'customer' | 'session' | 'connectivity'> & {cart?: BlockApi['cart'];action?: Pick<BlockApi['action'], 'presentModal'>};
 type Entry = {delta_points:string;label:string;created_at:string};
-type Snapshot = {customer_id:string;balance_points:string;has_history:boolean;as_of:string;checked_at:string|null;needs_review:boolean;updates_pending:boolean;posting_paused:boolean;rewards_available?:boolean;wallet_card_available?:boolean;next_cursor:string|null;history:Entry[]};
+type Snapshot = {customer_id:string;balance_points:string;has_history:boolean;as_of:string;checked_at:string|null;needs_review:boolean;updates_pending:boolean;posting_paused:boolean;rewards_available?:boolean;wallet_card_available?:boolean;level_discount_available?:boolean;level?:{name:string;percent:number};next_cursor:string|null;history:Entry[]};
 const unavailable = 'Loyalty is unavailable. Try again when connected.';
 const integer = /^-?(0|[1-9][0-9]{0,29})$/;
 function unit(value:string) {return value==='1'||value==='-1'?'point':'points';}
@@ -25,7 +26,10 @@ function validate(value:unknown, customer:string):Snapshot {
       !Array.isArray(s.history) || s.history.length>25 || !s.history.every(e=>
         typeof e.delta_points==='string' && integer.test(e.delta_points) &&
         ['Purchase points','Refund adjustment','Administrator adjustment','Reward redeemed','Reward points restored'].includes(e.label) &&
-        typeof e.created_at==='string' && Number.isFinite(Date.parse(e.created_at)))) throw Error(unavailable);
+        typeof e.created_at==='string' && Number.isFinite(Date.parse(e.created_at))) ||
+      (s.level_discount_available!==undefined && typeof s.level_discount_available!=='boolean') ||
+      (s.level!==undefined && (!s.level || typeof s.level.name!=='string' || !s.level.name || s.level.name.length>20 ||
+        typeof s.level.percent!=='number' || !Number.isFinite(s.level.percent) || s.level.percent<0 || s.level.percent>10))) throw Error(unavailable);
   return s;
 }
 function date(value:string) {return new Date(value).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
@@ -96,6 +100,8 @@ export function LoyaltyView({api,mode}:{api:ContextApi;mode:'block'|'history'}) 
     {visible.error?<s-text>{visible.error}</s-text>:!data?<s-text>Loading points…</s-text>:<>
       <s-stack direction="block" gap="small">
         <s-text type="strong">{points(data.balance_points)} {unit(data.balance_points)}</s-text>
+        {data.level && <s-text>{data.level.name} member</s-text>}
+        {mode==='block' && data.level_discount_available && data.level && data.level.percent > 0 && <s-text>{data.level.percent}% off eligible merchandise. Open View history to select items.</s-text>}
         {!data.has_history && <s-text color="subdued">No posted points yet.</s-text>}
         {status && <s-text type="small" tone={data.needs_review?'caution':'auto'}>{status}</s-text>}
         {mode==='history' && data.needs_review && <s-text type="small" color="subdued">Ask an Ops administrator to review this customer’s order.</s-text>}
@@ -131,7 +137,8 @@ export function LoyaltyView({api,mode}:{api:ContextApi;mode:'block'|'history'}) 
       // The sign-up code belongs to the customer on screen; it is dropped the
       // moment the customer, staff member or connection changes.
       <WalletEnroll key={key} api={api} onBack={()=>setCard(false)}/>:<>
-      {api.cart && state.data?.rewards_available === true && <RewardView key={key} api={api}/>} {content}
+      {api.cart && data?.rewards_available === true && <RewardView key={key} api={api}/>}
+      {api.cart && data?.level_discount_available === true && data.level && data.level.percent > 0 && <LevelDiscount key={key} api={api} level={data.level}/>} {content}
       {data?.wallet_card_available===true && <s-box paddingBlockStart="base">
         <s-button variant="secondary" onClick={()=>setCard(true)}>Add rewards card to phone</s-button>
       </s-box>}</>}</s-box></s-scroll-box>

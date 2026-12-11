@@ -232,6 +232,28 @@ class LoyaltyWalletCard(SQLModel, table=True):
     revoked_at: Optional[datetime] = None
 
 
+class LoyaltyLevelDiscountAudit(SQLModel, table=True):
+    """Append-only server authorization log of cashier-initiated POS level discounts.
+
+    No customer contact details; records which verified POS session authorized
+    a spend-level line-item discount (matched to orders via 'Degen <Level> #<id>').
+    Protected by database immutability triggers on both SQLite and PostgreSQL.
+    """
+    __tablename__ = 'loyalty_level_discount_audit'
+    __table_args__ = (
+        CheckConstraint('discount_bps > 0 AND discount_bps <= 1000', name='ck_loyalty_level_discount_bps'),
+        CheckConstraint('line_count > 0 AND line_count <= 100', name='ck_loyalty_level_discount_lines'),
+    )
+    id: Optional[int] = Field(default=None, primary_key=True)
+    shop: str = Field(max_length=255, index=True)
+    customer_id: str = Field(max_length=100, index=True)
+    session_hash: str = Field(max_length=64)
+    level_name: str = Field(max_length=20)
+    discount_bps: int
+    line_count: int
+    created_at: datetime = Field(default_factory=now_utc, index=True)
+
+
 class RewardsAppMember(SQLModel, table=True):
     """Customer web app closure state, isolated from the store points ledger.
 
@@ -246,5 +268,5 @@ class RewardsAppMember(SQLModel, table=True):
     deletion_requested_at: Optional[datetime] = None
 
 
-TABLES = [m.__table__ for m in (LoyaltyAccount,LoyaltyEntitlement,LoyaltyLedger,LoyaltyInbox,LoyaltyReconciliation,LoyaltyRedemption,LoyaltyMemberCode,LoyaltyWalletEnrollment,LoyaltyWalletCard)]
+TABLES = [m.__table__ for m in (LoyaltyAccount,LoyaltyEntitlement,LoyaltyLedger,LoyaltyInbox,LoyaltyReconciliation,LoyaltyRedemption,LoyaltyMemberCode,LoyaltyWalletEnrollment,LoyaltyWalletCard,LoyaltyLevelDiscountAudit)]
 CUSTOMER_TABLES = [RewardsAppMember.__table__]
