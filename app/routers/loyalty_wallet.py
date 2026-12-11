@@ -10,13 +10,13 @@ import logging
 import re
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty.pos_auth import AuthenticationRequired, POSAccess
 from ..loyalty.apple_pass import MIME as APPLE_PASS_MIME
 from ..loyalty.schema import schema_ready
-from ..loyalty.wallet import WalletError, create, gates, issue_apple_pass, link, platforms, qr_png, valid
+from ..loyalty.wallet import WalletError, create, gates, issue_apple_pass, issue_google_pass, link, platforms, qr_png, valid
 from .loyalty_pos import POSRoute, ReadBudget, SHOPIFY_ORIGINS
 
 log = logging.getLogger(__name__)
@@ -26,7 +26,7 @@ PAGE_PATH = '/rewards/card/{token}'
 STATUS = {'wallet_enrollment_unavailable': 503, 'rate_limited': 429, 'invalid_origin': 403, 'request_too_large': 431}
 PUBLIC_HEADERS = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow',
                   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
-                  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}
+                  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://pay.google.com; base-uri 'none'; frame-ancestors 'none'"}
 
 PAGE = '''<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -163,6 +163,28 @@ def build_router(engine, settings):
             return page(EXPIRED, 404)
         return Response(data, media_type=APPLE_PASS_MIME, headers={
             **PUBLIC_HEADERS, 'Content-Disposition': 'attachment; filename="degen-rewards.pkpass"'})
+
+    @router.post(PAGE_PATH + '/google', include_in_schema=False)
+    async def google(request: Request, token: str):
+        if gates(settings) or not public.allow(settings.loyalty_pos_total_requests):
+            return page(EXPIRED, 404)
+        size = 0
+        async for part in request.stream():
+            size += len(part)
+            if size > 1024: return page(EXPIRED, 404)
+
+        def work():
+            if not schema_ready(engine) or 'google' not in platforms(settings):
+                return None
+            return issue_google_pass(engine, settings, token)
+        try:
+            target = await asyncio.to_thread(work)
+        except (OSError, SQLAlchemyError, ValueError):
+            log.warning('loyalty google card unavailable')
+            return page(FAILED, 503)
+        if not target:
+            return page(EXPIRED, 404)
+        return RedirectResponse(target, status_code=303, headers=PUBLIC_HEADERS)
 
     @router.get(PAGE_PATH + '/qr.png', include_in_schema=False)
     async def qr(token: str):

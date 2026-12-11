@@ -18,7 +18,7 @@ from sqlalchemy import delete, text, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel import Session, select
 
-from . import apple_pass, member_codes
+from . import apple_pass, google_pass, member_codes
 from .models import LoyaltyWalletCard as Card, LoyaltyWalletEnrollment as Enrollment, now_utc
 
 LIFETIME = timedelta(minutes=10)
@@ -44,7 +44,10 @@ def gates(settings):
 
 def platforms(settings):
     """Wallet platforms that can issue a card with the current settings."""
-    return [] if apple_pass.gates(settings) else ['apple']
+    available = [] if apple_pass.gates(settings) else ['apple']
+    if google_pass.configured(settings):
+        available.append('google')
+    return available
 
 
 def _hash(token):
@@ -157,6 +160,24 @@ def issue_apple_pass(engine, settings, token):
         data = apple_pass.build(settings, serial, code)
         session.add(Card(shop=shop, customer_id=gid, platform='apple', serial=serial))
         return data
+
+    return _write_transaction(engine, work)
+
+
+def issue_google_pass(engine, settings, token):
+    """Commit the single-use claim, member code and card only after JWT signing succeeds."""
+    _require(settings)
+    shop = settings.loyalty_shop_domain
+
+    def work(session):
+        gid = _claim(session, settings, token, 'google', now_utc())
+        if gid is None:
+            return None
+        code = member_codes.issue_in_session(session, settings, shop, gid.rsplit('/', 1)[1])
+        serial = secrets.token_hex(16)
+        target = google_pass.save_link(settings, serial, code)
+        session.add(Card(shop=shop, customer_id=gid, platform='google', serial=serial))
+        return target
 
     return _write_transaction(engine, work)
 
