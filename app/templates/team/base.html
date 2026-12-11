@@ -109,7 +109,7 @@
           {% endif %}
         {% endfor %}
         {% set can_photo_listing = current_user and current_user.role in ('admin', 'manager') %}
-        {% if tools_nav_items or can_photo_listing %}
+        {% if tools_nav_items or can_photo_listing or tiktok_employee_allowed %}
           <div class="pt-side-group">Ops</div>
           {% for item in tools_nav_items|default([]) %}
             <a class="pt-link {% if active == item.name %}active{% endif %}" href="{{ item.href }}">
@@ -117,9 +117,9 @@
               <span>{{ item.label|default(item.name|replace('-', ' ')|capitalize) }}</span>
             </a>
           {% endfor %}
-          {% if can_photo_listing %}
-          <a class="pt-link" href="/tiktok/products/assistant">
-            <span class="pt-link-ico">{{ icon('camera') }}</span><span>Photo to listing</span>
+          {% if can_photo_listing or tiktok_employee_allowed %}
+          <a class="pt-link" href="{{ '/team/agent' if degen_agent_enabled else '/tiktok/products/assistant' }}">
+            <span class="pt-link-ico">{{ icon('camera') }}</span><span>{{ 'Degen Agent' if degen_agent_enabled else 'TikTok assistant' if tiktok_employee_allowed else 'Photo to listing' }}</span>
           </a>
           {% endif %}
         {% endif %}

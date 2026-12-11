@@ -360,6 +360,7 @@ def edit_message_form(
         row.reviewed_at = utcnow()
 
     computed_financials = compute_financials(
+        payment_method=row.payment_method,
         parsed_type=row.deal_type,
         parsed_category=row.category,
         amount=row.amount,

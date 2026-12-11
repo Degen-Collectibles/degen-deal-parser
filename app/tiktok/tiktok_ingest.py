@@ -505,6 +505,7 @@ def normalize_tiktok_order_payload(
             "update_time",
             "updated_time",
             "updated_at",
+            "order_update_time",
             "modify_time",
             "modified_time",
         )
@@ -831,6 +832,7 @@ def upsert_tiktok_auth(
 
 
 _TIKTOK_ORDER_ENRICHABLE_FIELDS = (
+    "seller_id",
     "shop_id",
     "shop_cipher",
     "order_number",
@@ -855,6 +857,7 @@ _TIKTOK_ORDER_ENRICHABLE_FIELDS = (
 _TIKTOK_ORDER_EMPTY_LINE_ITEMS = {"[]", "", None}
 
 _TIKTOK_ORDER_PAYLOAD_FIELD_ALIASES = {
+    "seller_id": ("seller_id", "sellerId"),
     "shop_id": ("shop_id", "shopId"),
     "shop_cipher": ("shop_cipher", "shopCipher"),
     "order_number": ("order_number", "order_no", "order_sn", "id"),
@@ -896,6 +899,8 @@ def _tiktok_order_payload_has_field(payload: dict[str, Any], field_name: str) ->
 
 
 def _tiktok_order_value_is_blank(field_name: str, value: Any, *, missing_in_payload: bool = False) -> bool:
+    if field_name == "affiliate_attribution_json" and value == "{}":
+        return True
     if value is None:
         return True
     if field_name in ("line_items_json", "line_items_summary_json"):
@@ -907,7 +912,7 @@ def _tiktok_order_value_is_blank(field_name: str, value: Any, *, missing_in_payl
     return False
 
 
-_TIKTOK_ORDER_UPDATED_AT_ALIASES = ("update_time", "updated_time", "updated_at", "modify_time", "modified_time")
+_TIKTOK_ORDER_UPDATED_AT_ALIASES = ("update_time", "updated_time", "updated_at", "modify_time", "modified_time", "order_update_time")
 
 
 def tiktok_order_update_is_older(existing_updated_at: Any, incoming_updated_at: Any) -> bool:
@@ -946,19 +951,28 @@ def upsert_tiktok_order(
     existing = session.exec(select(order_model_type).where(lookup_column == lookup_value)).first()
     model_kwargs = _build_model_kwargs(order_model_type, order_record)
 
+    has_update_time = source_payload is None or _pick_first(source_payload, *_TIKTOK_ORDER_UPDATED_AT_ALIASES) is not None
     if existing is None:
+        if not has_update_time:
+            model_kwargs["updated_at"] = datetime.fromtimestamp(0, timezone.utc)
         if not dry_run:
             session.add(order_model_type(**model_kwargs))
         return "inserted"
 
     # Only trust the record's updated_at for ordering when TikTok supplied it;
     # thin payloads fall back to created_at / received time.
-    has_update_time = source_payload is None or _pick_first(source_payload, *_TIKTOK_ORDER_UPDATED_AT_ALIASES) is not None
     older_snapshot = has_update_time and tiktok_order_update_is_older(
         getattr(existing, "updated_at", None), model_kwargs.get("updated_at")
     )
 
+    visible_change = False
     for field_name, value in model_kwargs.items():
+        if field_name == "received_at":
+            continue
+        if not has_update_time and (
+            field_name == "updated_at" or (field_name in {"order_status", "financial_status", "fulfillment_status"} and getattr(existing, field_name, None))
+        ):
+            continue
         if older_snapshot and (
             field_name == "updated_at"
             or not _tiktok_order_value_is_blank(field_name, getattr(existing, field_name, None), missing_in_payload=True)
@@ -979,7 +993,15 @@ def upsert_tiktok_order(
             if _tiktok_order_value_is_blank(field_name, value, missing_in_payload=missing_in_payload):
                 if not _tiktok_order_value_is_blank(field_name, existing_value, missing_in_payload=False):
                     continue
+        if field_name not in {"raw_payload", "source"} and getattr(existing, field_name, None) != value:
+            if isinstance(value, datetime) and isinstance(getattr(existing, field_name, None), datetime):
+                previous = getattr(existing, field_name)
+                if previous.replace(tzinfo=previous.tzinfo or timezone.utc) == value.replace(tzinfo=value.tzinfo or timezone.utc):
+                    continue
+            visible_change = True
         setattr(existing, field_name, value)
+    if visible_change:
+        existing.received_at = datetime.now(timezone.utc)
     if not dry_run:
         session.add(existing)
     return "updated"

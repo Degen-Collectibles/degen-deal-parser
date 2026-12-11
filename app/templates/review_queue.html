@@ -295,6 +295,7 @@
                             </label>
                         </div>
                         <div class="lx-action-row rq-card-actions">
+                            {% if row.get("photo_comparison") and row.photo_comparison.status != "agree" %}<span class="lx-pill lx-pill-warn">Photo comparison needs review</span>{% endif %}
                             <a class="lx-btn rq-card-primary-action" href="/review/focus/{{ row['id'] }}?channel_id={{ selected_channel_id }}&expense_category={{ selected_expense_category }}&after={{ selected_after }}&before={{ selected_before }}&sort_by={{ selected_sort_by }}&sort_dir={{ selected_sort_dir }}&page={{ pagination['page'] }}&limit={{ selected_limit }}">Open Sheet</a>
                             <button type="submit" class="lx-btn lx-btn-ok" formaction="/messages/{{ row['id'] }}/approve-form" formmethod="post">Approve</button>
                             <button type="submit" class="lx-btn">Save</button>

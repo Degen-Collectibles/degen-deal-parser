@@ -83,6 +83,15 @@ def get_fast_model(*, default: str = "gpt-5-nano") -> str:
     return default
 
 
+def get_degen_agent_model() -> str:
+    override = get_settings().degen_agent_model.strip()
+    if override:
+        return override
+    if is_nvidia():
+        return "azure/anthropic/eccn-claude-sonnet-5-5"
+    return get_fast_model()
+
+
 def is_nvidia() -> bool:
     return _provider() == "nvidia"
 

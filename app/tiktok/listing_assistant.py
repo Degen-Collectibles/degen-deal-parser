@@ -157,11 +157,17 @@ def identify(raw: bytes) -> dict:
     return clean
 
 
-def create_draft(session: Session, actor_id: int) -> dict:
+def create_draft(session: Session, actor_id: int, *, product_name: str = "", commit: bool = True) -> dict:
     draft = {"id": str(uuid4()), "version": 1, "status": "draft", "created_by": actor_id,
              "updated_at": utcnow().isoformat(), "fields": {"fulfillment_mode": "rip"}, "candidates": [], "assets": {}}
+    if product_name:
+        draft["fields"]["product_name"] = product_name
+        draft["search_query"] = product_name
     session.add(AppSetting(key=draft_key(draft["id"]), value=json.dumps(draft)))
-    session.commit()
+    session.add(AuditLog(actor_user_id=actor_id, action="tiktok.listing.created",
+                         resource_key=draft_key(draft["id"]), details_json='{"status":"draft"}'))
+    if commit:
+        session.commit()
     return draft
 
 

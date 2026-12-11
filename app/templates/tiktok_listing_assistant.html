@@ -2,23 +2,59 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <title>Photo to listing · Degen</title>
+  <title>{{ 'Degen Agent' if manager_chat else 'TikTok assistant' if employee_assistant else 'Photo to listing' }} · Degen</title>
   <link rel="stylesheet" href="/static/linear.css"><link rel="stylesheet" href="/static/safe-area.css">
   <link rel="stylesheet" href="/static/tiktok-listing-assistant.css">
 </head>
 <body>
 {% include '_linear_sidebar.html' %}
-<main class="listing-app">
+{% set staff_drafting = employee_assistant and current_user.role not in ('admin','manager') %}
+<main class="listing-app{% if manager_chat %} agent-app{% endif %}"{% if manager_chat %} data-view="agent"{% endif %}>
   {% if preview_mode %}<p class="badge">Local demo · {% if listing_preview_live_ai|default(false) %}Live AI · TikTok submission simulated{% else %}AI and TikTok submissions are simulated{% endif %}</p>{% endif %}
-  <header class="listing-header"><div><p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p><h1>Photo to listing</h1><p class="muted">A clean product image. Your Degen style. Ready for review.</p></div><span class="badge">Admin & manager</span></header>
+{% if manager_chat %}
+  {# Degen Agent workspace: the chat and the listing editor are two views of this page. #}
+  <header class="agent-header">
+    <h1>Degen Agent</h1>
+    <nav class="agent-views" aria-label="Degen Agent views"><a href="?view=agent" data-view="agent" aria-current="page">Agent</a><a href="?view=drafts" data-view="drafts">Listing drafts</a></nav>
+    <button type="button" id="chat-new" class="quiet">New chat</button>
+  </header>
+  <section id="agent-chat" class="shop-chat" aria-label="Degen assistant chat" tabindex="0">
+    <div class="chat-column">
+      <div id="chat-empty" class="chat-empty" hidden>
+        <h2>Ask about the shop</h2>
+        <p class="muted">Shopify, TikTok Shop, inventory, and shared Discord and email records.</p>
+        <div id="chat-starters" role="group" aria-label="Starter questions"><button type="button">How did our latest stream do?</button><button type="button">Which refunds need attention?</button><button type="button">What sold best on Shopify this week?</button></div>
+      </div>
+      <div id="assistant-log" role="log" aria-live="polite"></div>
+    </div>
+  </section>
+{% else %}
+  <header class="listing-header"><div><p class="eyebrow">TIKTOK SHOP / SEALED PRODUCTS</p><h1>{{ 'TikTok assistant' if employee_assistant else 'Photo to listing' }}</h1>{% if not employee_assistant %}<p class="muted">A clean product image. Your Degen style. Ready for review.</p>{% endif %}</div>{% if not employee_assistant %}<span class="badge">Admin & manager</span>{% endif %}</header>
+{% if employee_assistant %}
+  <section class="panel" aria-label="Degen assistant chat">
+    <div id="assistant-log" role="log" aria-live="polite"></div>
+    <form id="assistant-form">
+      <label for="assistant-message">Ask about refunds or prepare a sealed listing</label>
+      <div class="actions"><textarea id="assistant-message" rows="2" maxlength="3500" required placeholder="Make a listing for … or paste order IDs to check refunds"></textarea><button class="primary">Send</button></div>
+    </form>
+  </section>
+  {% endif %}
+{% endif %}
 <div id="notice" role="status" aria-live="polite" hidden></div>
 <div id="image-recovery" hidden><button type="button" id="retry-image">Try again</button> <button type="button" id="change-image">Change image/details</button></div>
+  {% if manager_chat %}
+  <form id="assistant-form" class="chat-composer">
+    <label for="assistant-message" class="sr-only">Message Degen Agent</label>
+    <div class="composer-field"><textarea id="assistant-message" rows="1" maxlength="3500" required placeholder="Message Degen Agent"></textarea><button class="primary">Send</button></div>
+    <p class="composer-hint muted small">Enter to send · Shift+Enter for a new line</p>
+  </form>
+  <div id="listing-editor" class="agent-drafts" hidden>{% endif %}
   <section id="draft-picker" class="panel">
     <div class="section-head"><div><h2>Start with a product</h2><p class="muted">Take a photo or find a sealed product by name.</p></div><button id="new-draft" class="primary">New listing</button></div>
     <div id="draft-list" class="draft-list"></div>
   </section>
   <div id="workspace" hidden>
-    <div class="workspace-bar"><button id="all-drafts" class="quiet">← All drafts</button><span id="save-status" class="muted"></span><button id="save-draft">Save progress</button></div>
+    <div class="workspace-bar"><button id="all-drafts" class="quiet">← All drafts</button><span id="save-status" class="muted"></span>{% if employee_assistant %}<a id="handoff-link" href="#">Draft link for review</a>{% endif %}<button id="save-draft">Save progress</button></div>
     <nav class="steps" aria-label="Listing steps"><button data-step="1" aria-current="step"><span>1</span> Product</button><button data-step="2"><span>2</span> Quantity</button><button data-step="3"><span>3</span> Review</button></nav>
     <section data-panel="1" class="panel">
       <h2>What are we listing?</h2>
@@ -63,7 +99,7 @@
       <div class="search-row"><label>Find a brand<input id="brand-query" type="search" placeholder="e.g. Pokémon"></label><button id="find-brand">Search brands</button></div>
       <div id="category-attributes" class="fields two"></div>
       <h3>Packed shipping measurements</h3><p class="muted">Measure the product with its shipping packaging. Dimensions are in whole inches.</p>
-      <div class="fields two"><label>Saved packaging<select id="packaging-preset"><option value="">Enter measurements</option></select></label><div class="preset-save"><label>Save as a new preset<input id="preset-name" placeholder="e.g. ETB with outer box"></label><button id="save-preset">Save preset</button></div></div>
+      <div class="fields two"><label>Saved packaging<select id="packaging-preset"><option value="">Enter measurements</option></select></label><div class="preset-save" {% if staff_drafting %}hidden{% endif %}><label>Save as a new preset<input id="preset-name" placeholder="e.g. ETB with outer box"></label><button {% if staff_drafting %}hidden{% endif %} id="save-preset">Save preset</button></div></div>
       <div class="fields four"><label>Weight (lb)<input data-field="weight" type="number" inputmode="decimal" min="0.001" step="0.001"></label><label>Length (in)<input data-field="length" type="number" inputmode="numeric" min="1" step="1"></label><label>Width (in)<input data-field="width" type="number" inputmode="numeric" min="1" step="1"></label><label>Height (in)<input data-field="height" type="number" inputmode="numeric" min="1" step="1"></label></div>
       <h3>Degen listing image</h3><div class="fields two"><label>Image headline<input data-field="image_heading" maxlength="70"></label></div>
       <p class="muted">GPT Image 2 chooses a background suited to the product and follows our Degen design reference.</p>
@@ -73,18 +109,19 @@
     <section data-panel="3" class="panel" hidden>
       <h2>Review your listing</h2><div class="review-grid"><img id="designed-preview" alt="Finished Degen listing image" hidden><div><span class="badge" id="fulfillment-badge">Shipped Sealed</span><h3 id="review-title"></h3><p id="review-description"></p><p id="review-fulfillment"></p><p id="review-allocation"></p><dl id="review-details"></dl><p id="review-source" class="muted"></p></div></div>
       <section id="image-revisions"><label>Describe changes to the image <span class="muted">(optional)</span><textarea id="image-change" rows="2" maxlength="1500" placeholder="e.g. A darker background, green lighting, and a larger product"></textarea></label><button id="regenerate-image" type="button">Regenerate image</button><p class="muted">Uses this image, the original product photo and our Degen reference. Listing details stay the same.</p><details id="previous-images"><summary>Previous images</summary><div id="image-history" class="candidates"></div></details></section>
-      <div id="duplicates" hidden><h3>Check existing listings</h3><p class="muted">Possible matches in the last synced catalog:</p><ul id="duplicate-list"></ul><label class="check"><input data-field="duplicates_confirmed" type="checkbox">I checked the matches and intend to create a separate listing.</label></div>
+      <div id="duplicates" hidden><h3>Check existing listings</h3><p class="muted">Possible matches in the last synced catalog:</p><ul id="duplicate-list"></ul><label class="check" {% if staff_drafting %}hidden{% endif %}><input data-field="duplicates_confirmed" type="checkbox">I checked the matches and intend to create a separate listing.</label></div>
       <p>AI-generated art can change packaging details. Compare the artwork, edition, language and product shape against the source photo before submitting.</p>
       <input hidden type="checkbox" data-field="product_confirmed"><input hidden type="checkbox" data-field="image_confirmed"><input hidden type="checkbox" data-field="shipping_confirmed">
-      <label class="check"><input data-field="review_confirmed" type="checkbox">I verified the product, language, image and permission to use it, and reviewed the copy, price, quantity, category and packed shipping settings.</label>
-      <div class="actions"><button data-back="2">← Edit details</button><button id="tiktok-draft">Save as TikTok draft</button><button id="submit-listing" class="primary">Submit to TikTok for review</button></div>
-      <p class="muted small">Submission sends this listing to TikTok. TikTok’s review determines when it becomes available.</p>
+      <label class="check" {% if staff_drafting %}hidden{% endif %}><input data-field="review_confirmed" type="checkbox">I verified the product, language, image and permission to use it, and reviewed the copy, price, quantity, category and packed shipping settings.</label>
+      <div class="actions"><button data-back="2">← Edit details</button><button {% if staff_drafting %}hidden{% endif %} id="tiktok-draft">Save as TikTok draft</button><button {% if staff_drafting %}hidden{% endif %} id="submit-listing" class="primary">Submit to TikTok for review</button></div>
+      <p class="muted small">{% if staff_drafting %}Save your changes and share the draft link with a manager for review.{% else %}Submission sends this listing to TikTok. TikTok’s review determines when it becomes available.{% endif %}</p>
     </section>
-    <section id="submission-result" class="panel" hidden><h2 id="result-title"></h2><p id="result-text"></p><button id="verify-submission">Refresh TikTok status</button><div id="reconcile-panel" hidden><label>Product ID found in Seller Center<input id="reconcile-id" inputmode="numeric"></label><button id="reconcile-submission">Check and link this product</button></div>
+    <section id="submission-result" class="panel" hidden><h2 id="result-title"></h2><p id="result-text"></p><span {% if staff_drafting %}hidden{% endif %}><button id="verify-submission">Refresh TikTok status</button></span><div {% if staff_drafting %}hidden{% endif %}><div id="reconcile-panel" hidden><label>Product ID found in Seller Center<input id="reconcile-id" inputmode="numeric"></label><button id="reconcile-submission">Check and link this product</button></div></div>
       <div id="stock-transfer" hidden><h3>Move sealed stock to Live Rip</h3><p>Pause the listing in TikTok Seller Center first. Keep it paused until the transfer is verified, and avoid editing stock elsewhere during the transfer.</p><button id="refresh-stock">Refresh available stock</button><p id="stock-counts" role="status"></p><label>Units to move<input id="transfer-amount" type="number" min="1" step="1"></label><button id="preview-transfer">Preview transfer</button><p id="transfer-summary" role="status"></p><button id="confirm-transfer" hidden>Confirm stock transfer</button><button id="reconcile-transfer" hidden>Check transfer outcome</button></div>
     </section>
   </div>
+{% if manager_chat %}</div>{% endif %}
 </main>
-<script id="listing-config" type="application/json">{{ {"csrf": csrf_token}|tojson }}</script>
+<script id="listing-config" type="application/json">{{ {"csrf": csrf_token, "managerChat": manager_chat|default(false), "userId": current_user.id|default(0)}|tojson }}</script>
 <script src="/static/tiktok-listing-assistant.js" defer></script>
 </body></html>

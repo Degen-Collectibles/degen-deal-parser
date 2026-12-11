@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional
 
 import discord
+import httpx
+from ..display_media import stable_attachment_url_key
 from sqlalchemy.exc import ProgrammingError
 from sqlmodel import Session, select
 
@@ -428,20 +430,20 @@ def _download_missing_attachments(missing_payloads: list[dict], message_id: int)
     return downloaded
 
 
-def sync_attachment_assets(message_id: int, attachment_payloads: list[dict]) -> None:
+def sync_attachment_assets(message_id: int, attachment_payloads: list[dict], *, prune: bool = True) -> None:
     with managed_session() as session:
         existing_urls = {
-            asset.source_url
+            stable_attachment_url_key(asset.source_url)
             for asset in session.exec(
                 select(AttachmentAsset).where(AttachmentAsset.message_id == message_id)
             ).all()
         }
 
-    keep_urls = {payload["url"] for payload in attachment_payloads}
+    keep_urls = {stable_attachment_url_key(payload["url"]) for payload in attachment_payloads}
     missing_payloads = [
         payload
         for payload in attachment_payloads
-        if payload["url"] not in existing_urls
+        if stable_attachment_url_key(payload["url"]) not in existing_urls
     ]
 
     downloaded_payloads = _download_missing_attachments(missing_payloads, message_id)
@@ -450,18 +452,18 @@ def sync_attachment_assets(message_id: int, attachment_payloads: list[dict]) -> 
         existing_assets = session.exec(
             select(AttachmentAsset).where(AttachmentAsset.message_id == message_id)
         ).all()
-        existing_by_url = {asset.source_url: asset for asset in existing_assets}
+        existing_by_url = {stable_attachment_url_key(asset.source_url): asset for asset in existing_assets}
         deleted_assets: list[tuple[int, str | None, str | None]] = []
         new_assets: list[tuple[int, str | None, str | None, bytes]] = []
 
         for asset in existing_assets:
-            if asset.source_url not in keep_urls:
+            if prune and stable_attachment_url_key(asset.source_url) not in keep_urls:
                 if asset.id is not None:
                     deleted_assets.append((asset.id, asset.filename, asset.content_type))
                 session.delete(asset)
 
         for payload in downloaded_payloads:
-            if payload["source_url"] in existing_by_url:
+            if stable_attachment_url_key(payload["source_url"]) in existing_by_url:
                 continue
             asset = AttachmentAsset(
                 message_id=message_id,
@@ -475,7 +477,7 @@ def sync_attachment_assets(message_id: int, attachment_payloads: list[dict]) -> 
             session.flush()
             if asset.id is not None:
                 new_assets.append((asset.id, asset.filename, asset.content_type, asset.data))
-            existing_by_url[payload["source_url"]] = asset
+            existing_by_url[stable_attachment_url_key(payload["source_url"])] = asset
 
         return deleted_assets, new_assets
 
@@ -568,14 +570,28 @@ async def recover_attachment_assets_for_message(
     message_row_id: int,
 ) -> bool:
     client = get_discord_client()
-    if client is None or client.is_closed() or not client.is_ready():
-        return False
-
     try:
-        channel = client.get_channel(int(channel_id))
-        if channel is None:
-            channel = await client.fetch_channel(int(channel_id))
-        message = await channel.fetch_message(int(discord_message_id))
+        if client is not None and client.is_ready() and not client.is_closed():
+            channel = client.get_channel(int(channel_id)) or await client.fetch_channel(int(channel_id))
+            payloads = get_attachment_payloads(await channel.fetch_message(int(discord_message_id)))
+        else:
+            if not settings.discord_bot_token or not channel_id.isdecimal() or not discord_message_id.isdecimal():
+                return False
+            async with httpx.AsyncClient(timeout=12) as http:
+                response = await http.get(
+                    f"https://discord.com/api/v10/channels/{channel_id}/messages/{discord_message_id}",
+                    headers={"Authorization": "Bot " + settings.discord_bot_token},
+                )
+                response.raise_for_status()
+                message = response.json()
+            if message.get("id") != discord_message_id or message.get("channel_id") != channel_id:
+                return False
+            payloads = [
+                {"url": item["url"], "filename": item["filename"], "content_type": item.get("content_type"),
+                 "is_image": (item.get("content_type") or "").startswith("image/")
+                             or item["filename"].lower().endswith(IMAGE_ATTACHMENT_EXTENSIONS)}
+                for item in message["attachments"]
+            ]
     except Exception as exc:
         ingest_log(
             action="attachment_recovery_failed",
@@ -588,8 +604,8 @@ async def recover_attachment_assets_for_message(
         )
         return False
 
-    await asyncio.to_thread(sync_attachment_assets, message_row_id, get_attachment_payloads(message))
-    return True
+    await asyncio.to_thread(sync_attachment_assets, message_row_id, payloads, prune=False)
+    return bool(payloads)
 
 
 def is_watched_channel(channel_id: int, watched_channel_ids: Optional[set[int]] = None) -> bool:

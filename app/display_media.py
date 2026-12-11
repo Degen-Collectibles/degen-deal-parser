@@ -5,6 +5,8 @@ import io
 import json
 import logging
 from typing import Iterable
+from urllib.parse import urlsplit, parse_qs
+import time
 
 from sqlalchemy import select
 from sqlmodel import Session
@@ -51,6 +53,19 @@ def sniff_image_mime_type(data: bytes) -> str | None:
     if head.startswith(b"BM"):
         return "image/bmp"
     return None
+
+
+def expired_discord_attachment(url: str) -> bool:
+    parts = urlsplit(url)
+    if parts.hostname not in {"cdn.discordapp.com", "media.discordapp.net"}:
+        return False
+    expiry = parse_qs(parts.query).get("ex")
+    if not expiry:
+        return False
+    try:
+        return int(expiry[0], 16) <= time.time()
+    except ValueError:
+        return True
 
 
 def stable_attachment_url_key(url: str) -> str:
@@ -207,13 +222,13 @@ def get_cached_attachment_map(session: Session, message_ids: list[int]) -> dict[
         return {}
 
     assets = session.exec(
-        select(AttachmentAsset.id, AttachmentAsset.message_id, AttachmentAsset.is_image)
+        select(AttachmentAsset.id, AttachmentAsset.message_id, AttachmentAsset.is_image, AttachmentAsset.source_url)
         .where(AttachmentAsset.message_id.in_(valid_ids))
         .order_by(AttachmentAsset.message_id.asc(), AttachmentAsset.id.asc())
     ).all()
 
     results: dict[int, dict[str, list[str]]] = {}
-    for asset_id, message_id, is_image in assets:
+    for asset_id, message_id, is_image, source_url in assets:
         if asset_id is None:
             continue
         bucket = results.setdefault(
@@ -221,6 +236,7 @@ def get_cached_attachment_map(session: Session, message_ids: list[int]) -> dict[
             {"all_urls": [], "image_urls": []},
         )
         asset_url = f"/attachments/{asset_id}"
+        bucket.setdefault("source_keys", []).append(stable_attachment_url_key(source_url))
         bucket["all_urls"].append(asset_url)
         if is_image:
             bucket["image_urls"].append(asset_url)
@@ -232,21 +248,21 @@ def normalize_attachment_urls_for_row(
     row: DiscordMessage,
     cached_assets: dict[str, list[str]] | None = None,
 ) -> tuple[list[str], list[str]]:
-    if cached_assets:
-        return list(cached_assets["all_urls"]), list(cached_assets["image_urls"])
-
     attachment_urls = parse_attachment_urls_json(row.attachment_urls_json)
+    if cached_assets and (not attachment_urls or not cached_assets.get("source_keys")):
+        return list(cached_assets["all_urls"]), list(cached_assets["image_urls"])
+    cached_by_key = dict(zip((cached_assets or {}).get("source_keys", []), (cached_assets or {}).get("all_urls", [])))
     if row.id is None:
         return attachment_urls, extract_image_urls(attachment_urls)
 
     proxy_urls = [
-        f"/messages/{row.id}/attachments/{index}"
-        for index, _url in enumerate(attachment_urls)
+        cached_by_key.get(stable_attachment_url_key(url), f"/messages/{row.id}/attachments/{index}")
+        for index, url in enumerate(attachment_urls)
     ]
     image_proxy_urls = [
         proxy_urls[index]
         for index, url in enumerate(attachment_urls)
-        if any(ext in url.lower() for ext in IMAGE_EXTENSIONS)
+        if proxy_urls[index] in (cached_assets or {}).get("image_urls", []) or any(ext in url.lower() for ext in IMAGE_EXTENSIONS)
     ]
     return proxy_urls, image_proxy_urls
 

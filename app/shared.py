@@ -759,7 +759,7 @@ PARSE_STATUS_OPTIONS = [
 ]
 DEAL_TYPE_OPTIONS = ["", "sell", "buy", "trade", "unknown"]
 ENTRY_KIND_OPTIONS = ["", "sale", "buy", "trade", "expense", "unknown"]
-PAYMENT_METHOD_OPTIONS = ["", "cash", "zelle", "venmo", "paypal", "card", "mixed", "trade", "unknown"]
+PAYMENT_METHOD_OPTIONS = ["", "cash", "zelle", "venmo", "paypal", "card", "store_credit", "mixed", "trade", "unknown"]
 CASH_DIRECTION_OPTIONS = ["", "to_store", "from_store", "none", "unknown"]
 CATEGORY_OPTIONS = ["", "slabs", "singles", "sealed", "packs", "mixed", "accessories", "unknown"]
 IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
@@ -3544,6 +3544,7 @@ def run_tiktok_pull_cycle(
                 limit=safe_limit,
                 dry_run=False,
                 affiliate_attribution=affiliate_attribution_enabled,
+                reconcile_older=trigger == "automatic",
                 runtime_name=runtime_name,
             )
 
@@ -3999,7 +4000,16 @@ def _enrich_tiktok_order_from_api(order_id: str, *, raise_errors: bool = False) 
             if existing_order_shop_cipher:
                 record["shop_cipher"] = existing_order_shop_cipher
             from .tiktok.tiktok_ingest import upsert_tiktok_order
-            upsert_tiktok_order(session, TikTokOrder, record)
+            # Detail records normalize nested payment fields. Supply their actual
+            # presence so an omitted field cannot erase previous enrichment.
+            present = dict(details[0])
+            payment = present.get("payment") or present.get("payment_info") or {}
+            if isinstance(payment, dict):
+                for remote, local in (("total_amount", "total_price"), ("sub_total", "subtotal_price"),
+                                      ("tax", "total_tax"), ("taxes", "total_tax")):
+                    if payment.get(remote) is not None:
+                        present[local] = payment[remote]
+            upsert_tiktok_order(session, TikTokOrder, record, source_payload=present)
             _enrich_delay = 0.4
             for _enrich_attempt in range(4):
                 try:
@@ -4432,6 +4442,7 @@ def message_list_item(row: DiscordMessage) -> dict:
         "stitched_message_ids": stitched_ids,
         "stitched_count": len(stitched_ids),
         "parse_disagreement": _safe_json_load(row.parse_disagreement_json),
+        "photo_comparison": _safe_json_load(row.photo_trade_comparison_json),
         "ai_resolver_reasoning": _safe_json_load(row.ai_resolver_reasoning_json),
         "is_gmail_source": is_gmail_source,
         "source_message_label": "Original Source Message" if is_gmail_source else "Original Discord Message",
@@ -4721,6 +4732,7 @@ def message_detail_item(row: DiscordMessage) -> dict:
         "money_out": row.money_out,
         "expense_category": row.expense_category,
         "parse_disagreement": _safe_json_load(row.parse_disagreement_json),
+        "photo_comparison": _safe_json_load(row.photo_trade_comparison_json),
         "ai_resolver_reasoning": _safe_json_load(row.ai_resolver_reasoning_json),
     }
 
@@ -5053,6 +5065,7 @@ def compute_manual_financials(
     expense_category_override: Optional[str],
 ):
     financials = compute_financials(
+        payment_method=row.payment_method,
         parsed_type=deal_type,
         parsed_category=category,
         amount=amount,
@@ -5062,6 +5075,10 @@ def compute_manual_financials(
 
     entry_kind = entry_kind_override or financials.entry_kind
     expense_category = expense_category_override or financials.expense_category
+    if row.payment_method == "store_credit":
+        return entry_kind, 0.0, 0.0, expense_category
+    if row.payment_method == "mixed" and entry_kind == financials.entry_kind:
+        return entry_kind, financials.money_in, financials.money_out, expense_category
     normalized_amount = round(float(amount or 0.0), 2)
     money_in = 0.0
     money_out = 0.0
@@ -6006,6 +6023,7 @@ def recompute_financial_fields(session: Session) -> int:
     updated = 0
     for row in rows:
         financials = compute_financials(
+            payment_method=row.payment_method,
             parsed_type=row.deal_type,
             parsed_category=row.category,
             amount=row.amount,

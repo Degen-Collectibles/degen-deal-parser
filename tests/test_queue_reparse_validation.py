@@ -402,6 +402,38 @@ class QueueReparseValidationTests(unittest.TestCase):
             attachment_urls = parse_message_mock.await_args.kwargs["attachment_urls"]
             self.assertEqual(attachment_urls, [expected_data_url])
 
+    def test_photo_trade_disagreement_reaches_review_without_booking_sol_amount(self):
+        import json
+        from app.models import AppSetting
+        from app.discord.photo_trade_comparison import SETTING
+
+        with self.session() as session:
+            session.add(AppSetting(key=SETTING, value="2020-01-01T00:00:00+00:00"))
+            url = "https://cdn.discordapp.com/photo.jpg"
+            row = self.make_message(content="Top out bottom in", parse_status=PARSE_PENDING,
+                                    attachment_urls_json=json.dumps([url]))
+            session.add(row)
+            session.flush()
+            session.add(AttachmentAsset(message_id=row.id, source_url=url, filename="photo.jpg",
+                                        content_type="image/jpeg", is_image=True, data=b"photo"))
+            session.commit()
+            @contextmanager
+            def use_session():
+                yield session
+            opinion = dict(parsed_type="trade", parsed_amount=None, parsed_payment_method="trade",
+                           parsed_cash_direction="none", parsed_items_in=[], parsed_items_out=[],
+                           needs_review=False)
+            with patch("app.discord.worker.managed_session", new=use_session), patch(
+                "app.discord.worker.parse_message", new_callable=AsyncMock,
+                return_value=dict(opinion, confidence=0.96, _photo_opinion=opinion)
+            ), patch("app.discord.parser.parse_deal_with_ai",
+                     return_value={"_photo_opinion": dict(opinion, parsed_amount=50, parsed_cash_direction="to_store")}):
+                asyncio.run(process_row(row.id))
+            session.refresh(row)
+            assert row.parse_status == PARSE_REVIEW_REQUIRED
+            assert row.amount is None and not row.money_in
+            assert json.loads(row.photo_trade_comparison_json)["shadow"]["parsed_amount"] == 50
+
     def test_queue_reparse_range_includes_legacy_needs_review_alias(self) -> None:
         with self.session() as session:
             row = self.make_message(
