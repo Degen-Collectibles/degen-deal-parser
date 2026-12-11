@@ -6,10 +6,10 @@ from .models import TABLES
 
 
 def install_schema(engine):
-    SQLModel.metadata.create_all(engine, tables=TABLES)
     with engine.begin() as connection:
         if engine.dialect.name == 'postgresql':
             connection.execute(text('SELECT pg_advisory_xact_lock(7301202604)'))
+        SQLModel.metadata.create_all(connection, tables=TABLES)
         # Existing DEV reservations survive the additive reconciliation upgrade.
         columns = {c['name'] for c in inspect(connection).get_columns('loyalty_redemption')}
         if 'evidence_json' not in columns:

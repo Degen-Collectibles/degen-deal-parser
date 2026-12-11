@@ -14,9 +14,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty.pos_auth import AuthenticationRequired, POSAccess
+from ..loyalty.apple_pass import MIME as APPLE_PASS_MIME
 from ..loyalty.schema import schema_ready
-from ..loyalty import apple_pass
-from ..loyalty.wallet import WalletError, create, gates, issue, link, platforms, qr_png, valid
+from ..loyalty.wallet import WalletError, create, gates, issue_apple_pass, link, platforms, qr_png, valid
 from .loyalty_pos import POSRoute, ReadBudget, SHOPIFY_ORIGINS
 
 log = logging.getLogger(__name__)
@@ -44,8 +44,9 @@ button{{display:block;width:100%;margin:0 0 .75rem;padding:.9rem 1rem;border:0;b
 {body}
 </main></body></html>'''
 EXPIRED = '<p>This link has expired or was already used.</p><p>Ask a team member at the register for a new code.</p>'
-FAILED = '<p>The card could not be made.</p><p>Try again in a moment, or ask a team member at the register.</p>'
-NOT_YET = '<p>Phone wallet cards are not available yet.</p><p>Your points are still tracked at the register.</p>'
+FAILED = ('<p>The card could not be made. Try this link again in a moment.</p>'
+          '<form method="post"><button type="submit">Try again</button></form>')
+NOT_YET = '<p>Phone wallet cards are not available yet.</p><p>Ask the cashier to attach your profile before you pay.</p>'
 LABELS = {'apple': 'Add to Apple Wallet', 'google': 'Add to Google Wallet'}
 
 
@@ -136,7 +137,7 @@ def build_router(engine, settings):
             return page(NOT_YET)
         buttons = ''.join(f'<form method="post" action="/rewards/card/{token}/{name}"><button type="submit">{LABELS[name]}</button></form>'
                           for name in available)
-        return page('<p>Add your rewards card to your phone to see your points and get scanned at the register.</p>' + buttons)
+        return page('<p>Add your rewards card to your phone, then show its QR code at checkout.</p>' + buttons)
 
     @router.post(PAGE_PATH + '/apple', include_in_schema=False)
     async def apple(request: Request, token: str):
@@ -151,18 +152,16 @@ def build_router(engine, settings):
         def work():
             if not schema_ready(engine) or 'apple' not in platforms(settings):
                 return None
-            apple_pass.check(settings)                 # before the link is used up
-            card = issue(engine, settings, token, 'apple')
-            return card and apple_pass.build(settings, card['serial'], card['code'], card['points'])
+            return issue_apple_pass(engine, settings, token)
         try:
             data = await asyncio.to_thread(work)
-        except (SQLAlchemyError, ValueError):
+        except (OSError, SQLAlchemyError, ValueError):
             # Covers settings, certificate and member-code errors; never say which to the public.
             log.warning('loyalty apple card unavailable')
             return page(FAILED, 503)
         if not data:
             return page(EXPIRED, 404)
-        return Response(data, media_type=apple_pass.MIME, headers={
+        return Response(data, media_type=APPLE_PASS_MIME, headers={
             **PUBLIC_HEADERS, 'Content-Disposition': 'attachment; filename="degen-rewards.pkpass"'})
 
     @router.get(PAGE_PATH + '/qr.png', include_in_schema=False)

@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import re
 
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
@@ -61,25 +62,38 @@ def _hash(code):
     return hashlib.sha256(code.encode()).hexdigest()
 
 
+def _lock_key(shop, customer_gid):
+    digest = hashlib.sha256(f'loyalty-member-code|{shop}|{customer_gid}'.encode()).digest()
+    return int.from_bytes(digest[:8], 'big', signed=True)
+
+
 def _current(session, shop, customer_gid):
     """Newest generation for the customer, whether or not it is revoked."""
     return session.exec(select(MemberCode).where(MemberCode.shop == shop, MemberCode.customer_id == customer_gid)
                         .order_by(MemberCode.generation.desc()).limit(1)).first()
 
 
-def issue(engine, settings, shop, customer):
-    """Return the customer's current code, creating one if none is active."""
+def issue_in_session(session, settings, shop, customer):
+    """Get or create a code as part of the caller's transaction."""
     secret = _secret(settings)
     gid = _customer(customer)
+    if session.get_bind().dialect.name == 'postgresql':
+        session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, gid)})
+    row = _current(session, shop, gid)
+    if row and row.revoked_at is None:
+        return _derive(secret, shop, gid, row.generation)
+    generation = row.generation + 1 if row else 1
+    code = _derive(secret, shop, gid, generation)
+    session.add(MemberCode(shop=shop, customer_id=gid, generation=generation, code_hash=_hash(code)))
+    return code
+
+
+def issue(engine, settings, shop, customer):
+    """Return the customer's current code, creating one if none is active."""
     for _ in range(3):
         with Session(engine) as session:
-            row = _current(session, shop, gid)
-            if row and row.revoked_at is None:
-                return _derive(secret, shop, gid, row.generation)
-            generation = row.generation + 1 if row else 1
-            code = _derive(secret, shop, gid, generation)
-            session.add(MemberCode(shop=shop, customer_id=gid, generation=generation, code_hash=_hash(code)))
             try:
+                code = issue_in_session(session, settings, shop, customer)
                 session.commit()
                 return code
             except IntegrityError:

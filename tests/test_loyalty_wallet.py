@@ -91,6 +91,28 @@ def test_two_phones_racing_one_link_get_one_card(store):
     assert sorted(r for r in results if r) == ['101']
 
 
+def test_concurrent_link_creation_leaves_one_live_link(store):
+    settings = enabled()
+    # First issuance race (no prior rows), then replacement race (existing live link).
+    all_tokens = []
+    for wave in range(2):
+        with ThreadPoolExecutor(4) as pool:
+            tokens = list(pool.map(lambda _: create(store.engine, settings, SHOP, '101', WHO)[0], range(8)))
+        all_tokens.extend(tokens)
+        live_tokens = [token for token in all_tokens if valid(store.engine, settings, token)]
+        assert len(live_tokens) == 1
+        with store.engine.connect() as connection:
+            unused = connection.execute(text(
+                "SELECT COUNT(*) FROM loyalty_wallet_enrollment "
+                "WHERE shop = :shop AND customer_id = :cid AND used_at IS NULL"
+            ), {'shop': SHOP, 'cid': 'gid://shopify/Customer/101'}).scalar_one()
+        assert unused == 1
+    winner = [token for token in all_tokens if valid(store.engine, settings, token)]
+    assert len(winner) == 1
+    assert consume(store.engine, settings, winner[0], 'apple') == '101'
+    assert all(consume(store.engine, settings, token, 'apple') is None for token in all_tokens)
+
+
 def test_links_do_not_cross_shops_and_bad_input_is_refused(store):
     settings = enabled()
     token, _ = create(store.engine, settings, 'other-shop.myshopify.com', '101', WHO)

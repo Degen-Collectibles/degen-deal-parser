@@ -9,15 +9,17 @@ screen.
 from datetime import timedelta
 import hashlib
 import io
+import random
 import re
 import secrets
+import time
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, text, update
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel import Session, select
 
 from . import apple_pass, member_codes
 from .models import LoyaltyWalletCard as Card, LoyaltyWalletEnrollment as Enrollment, now_utc
-from .queries import ledger_snapshot
 
 LIFETIME = timedelta(minutes=10)
 KEEP = timedelta(days=1)
@@ -49,6 +51,11 @@ def _hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _lock_key(purpose, shop, gid):
+    digest = hashlib.sha256(f'{purpose}|{shop}|{gid}'.encode()).digest()
+    return int.from_bytes(digest[:8], 'big', signed=True)
+
+
 def _require(settings):
     if gates(settings):
         raise WalletError('wallet_enrollment_unavailable')
@@ -58,20 +65,46 @@ def link(settings, token):
     return f'{settings.loyalty_card_base_url}/rewards/card/{token}'
 
 
+def _write_transaction(engine, operation):
+    for attempt in range(5):
+        try:
+            with Session(engine, expire_on_commit=False) as session:
+                if engine.dialect.name == 'sqlite':
+                    session.execute(text('BEGIN IMMEDIATE'))
+                result = operation(session)
+                session.commit()
+                return result
+        except DBAPIError as exc:
+            code = getattr(exc.orig, 'sqlstate', None)
+            retry = code in ('40001', '40P01', '55P03') or (
+                engine.dialect.name == 'sqlite'
+                and isinstance(exc, OperationalError)
+                and any(s in str(exc.orig).lower() for s in ('locked', 'busy'))
+            )
+            if not retry or attempt == 4:
+                raise
+            time.sleep(min(.05 * 2**attempt, .8) + random.random() * .02)
+
+
 def create(engine, settings, shop, customer, session_hash, *, now=None):
     """New link for the customer; any earlier unused link of theirs stops working."""
     _require(settings)
     gid = member_codes._customer(customer)
     now = now or now_utc()
     token = secrets.token_urlsafe(32)
-    with Session(engine) as session:
+
+    def work(session):
+        if engine.dialect.name == 'postgresql':
+            session.execute(text('SELECT pg_advisory_xact_lock(:key)'),
+                            {'key': _lock_key('loyalty-wallet-create', shop, gid)})
         session.exec(delete(Enrollment).where(Enrollment.expires_at < now - KEEP))
         session.exec(update(Enrollment).where(Enrollment.shop == shop, Enrollment.customer_id == gid,
                                               Enrollment.used_at.is_(None), Enrollment.expires_at > now)
                      .values(used_at=now, platform='replaced'))
         session.add(Enrollment(shop=shop, customer_id=gid, token_hash=_hash(token), session_hash=session_hash,
                                created_at=now, expires_at=now + LIFETIME))
-        session.commit()
+
+    _write_transaction(engine, work)
     return token, now + LIFETIME
 
 
@@ -89,55 +122,43 @@ def valid(engine, settings, token, *, now=None):
         return session.exec(select(Enrollment.id).where(*_live(token, settings.loyalty_shop_domain, now or now_utc()))).first() is not None
 
 
-def consume(engine, settings, token, platform, *, now=None):
-    """Use the link once. Returns the numeric Shopify customer ID, else None."""
-    _require(settings)
+def _claim(session, settings, token, platform, now):
     if platform not in PLATFORMS:
         raise WalletError('invalid_platform')
     if not isinstance(token, str) or not TOKEN.fullmatch(token):
         return None
-    now = now or now_utc()
-    with Session(engine) as session:
-        # One statement decides the winner when two phones use the same link.
-        result = session.exec(update(Enrollment).where(*_live(token, settings.loyalty_shop_domain, now))
-                              .values(used_at=now, platform=platform))
-        if result.rowcount != 1:
-            session.rollback()
-            return None
-        customer = session.exec(select(Enrollment.customer_id).where(Enrollment.token_hash == _hash(token))).one()
-        session.commit()
-        return customer.rsplit('/', 1)[1]
+    return session.exec(update(Enrollment).where(*_live(token, settings.loyalty_shop_domain, now))
+                        .values(used_at=now, platform=platform).returning(Enrollment.customer_id)).scalar_one_or_none()
 
 
-def issue(engine, settings, token, platform, *, now=None):
-    """Use the link and record a new card. Returns its details, else None.
-
-    The balance is read before the link is used, so a failed read leaves the
-    link working. The card's serial is random and says nothing about the customer.
-    """
+def consume(engine, settings, token, platform, *, now=None):
+    """Use the link once. Returns the numeric Shopify customer ID, else None."""
     _require(settings)
-    if platform not in platforms(settings):
-        raise WalletError('platform_unavailable')
-    if not isinstance(token, str) or not TOKEN.fullmatch(token):
-        return None
+    now = now or now_utc()
+
+    def work(session):
+        gid = _claim(session, settings, token, platform, now)
+        return gid.rsplit('/', 1)[1] if gid else None
+
+    return _write_transaction(engine, work)
+
+
+def issue_apple_pass(engine, settings, token):
+    """Commit the single-use claim, member code and card only after signing succeeds."""
+    _require(settings)
     shop = settings.loyalty_shop_domain
-    with Session(engine) as session:
-        gid = session.exec(select(Enrollment.customer_id).where(*_live(token, shop, now or now_utc()))).first()
-    if gid is None:
-        return None
-    snapshot = ledger_snapshot(engine, shop, gid.rsplit('/', 1)[1], limit=1)
-    if snapshot is None:
-        raise WalletError('wallet_enrollment_unavailable')
-    points = int(snapshot[0]['balance_points'])
-    customer = consume(engine, settings, token, platform, now=now)
-    if customer is None:
-        return None
-    code = member_codes.issue(engine, settings, shop, customer)
-    serial = secrets.token_hex(16)
-    with Session(engine) as session:
-        session.add(Card(shop=shop, customer_id=gid, platform=platform, serial=serial))
-        session.commit()
-    return {'serial': serial, 'code': code, 'points': points}
+
+    def work(session):
+        gid = _claim(session, settings, token, 'apple', now_utc())
+        if gid is None:
+            return None
+        code = member_codes.issue_in_session(session, settings, shop, gid.rsplit('/', 1)[1])
+        serial = secrets.token_hex(16)
+        data = apple_pass.build(settings, serial, code)
+        session.add(Card(shop=shop, customer_id=gid, platform='apple', serial=serial))
+        return data
+
+    return _write_transaction(engine, work)
 
 
 def qr_png(text):
