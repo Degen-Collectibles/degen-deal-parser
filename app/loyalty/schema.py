@@ -13,6 +13,10 @@ def install_schema(engine):
             dbapi = connection.connection.dbapi_connection
             if not getattr(dbapi, 'in_transaction', False):
                 connection.exec_driver_sql('BEGIN IMMEDIATE')
+            if connection.execute(text(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loyalty_redemption_old'"
+            )).first():
+                raise RuntimeError('loyalty_redemption_migration_incomplete')
         SQLModel.metadata.create_all(connection, tables=TABLES)
         # Existing DEV reservations survive the additive reconciliation upgrade.
         columns = {c['name'] for c in inspect(connection).get_columns('loyalty_redemption')}
