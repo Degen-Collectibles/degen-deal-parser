@@ -81,7 +81,12 @@ def issue_in_session(session, settings, shop, customer):
         session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, gid)})
     row = _current(session, shop, gid)
     if row and row.revoked_at is None:
-        return _derive(secret, shop, gid, row.generation)
+        existing = _derive(secret, shop, gid, row.generation)
+        if hmac.compare_digest(row.code_hash, _hash(existing)):
+            return existing
+        # The server secret rotated: retire the stale generation and advance.
+        row.revoked_at = now_utc()
+        session.add(row)
     generation = row.generation + 1 if row else 1
     code = _derive(secret, shop, gid, generation)
     session.add(MemberCode(shop=shop, customer_id=gid, generation=generation, code_hash=_hash(code)))

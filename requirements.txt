@@ -29,5 +29,5 @@ firecrawl-py
 browser-use
 playwright
 bcrypt
-cryptography
+cryptography>=42
 PyJWT==2.13.0
