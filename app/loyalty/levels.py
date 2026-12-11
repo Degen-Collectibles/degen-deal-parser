@@ -198,6 +198,9 @@ def authorize_level_discount(
 
     def work(session):
         if engine.dialect.name == 'postgresql':
+            # Consistent MVCC snapshot across account flags, balance, and spend
+            # reads; must run before the first query in the transaction.
+            session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'))
             session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, customer)})
         needs_review, updates_pending = _account_flags_in_session(session, shop, customer)
         if needs_review or updates_pending:

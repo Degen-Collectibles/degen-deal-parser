@@ -6,7 +6,7 @@ import type {ContextApi} from '../src/LoyaltyView';
 
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
 const level={name:'Gold',percent:5};
-function register(opts?:{applyMutatesCart?:boolean;rejectApply?:boolean;existingDiscount?:boolean}){
+function register(opts?:{applyMutatesCart?:boolean;appliedTitle?:string;rejectApply?:boolean;existingDiscount?:boolean}){
   const lines=['Market Box','MSRP Pack','Gift Card'].map((title,i)=>({
     uuid:String(i),title,quantity:1,isGiftCard:i===2,
     discounts:opts?.existingDiscount && i===0?[{title:'Existing'}]:[],
@@ -18,7 +18,7 @@ function register(opts?:{applyMutatesCart?:boolean;rejectApply?:boolean;existing
     if(opts?.applyMutatesCart!==false){
       for(const item of items){
         const found=value.lineItems.find(l=>l.uuid===item.lineItemUuid);
-        if(found)found.discounts.push({title:item.lineItemDiscount.title} as never);
+        if(found)found.discounts.push({title:opts?.appliedTitle ?? item.lineItemDiscount.title} as never);
       }
     }
   });
@@ -71,8 +71,8 @@ test('warns when native apply fails or leaves cart unconfirmed, and blocks concu
   expect(apply).toHaveBeenCalledOnce();
   cleanup();
 
-  // Unconfirmed cart allocation warns cashier instead of claiming success.
-  const r2=register({applyMutatesCart:false});
+  // Unconfirmed cart allocation (or unrelated discount title) warns cashier instead of claiming success.
+  const r2=register({appliedTitle:'Unrelated Manual Discount'});
   render(<LevelDiscount api={r2.api} level={level}/>);
   fireEvent.click(screen.getByText('Select: Market Box × 1'));
   fireEvent.click(screen.getByText('Apply 5% to 1 selected'));

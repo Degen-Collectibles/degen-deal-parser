@@ -25,8 +25,7 @@ function discountsApplied(api:ContextApi, selected:string[], title:string) {
     const line=cart.lineItems.find(item=>item.uuid===uuid);
     if (!line) return false;
     return line.discounts.some(d=>(d as {title?:string}).title===title) ||
-      Boolean(line.discountAllocations?.length) ||
-      line.discounts.length>0;
+      Boolean(line.discountAllocations?.some(a=>(a as {title?:string}).title===title));
   });
 }
 

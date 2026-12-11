@@ -166,6 +166,7 @@ export function RewardView({api}:{api:ContextApi}) {
       setMessage('Another discount is already being applied. Wait for it to finish.');
       return;
     }
+    let lockHandedOff=false;
     setBusy(true);
     const fresh=!reservation;
     try {
@@ -205,11 +206,12 @@ export function RewardView({api}:{api:ContextApi}) {
       const deadline=Date.now()+3000;
       let nativeTimer:ReturnType<typeof setTimeout>;
       try {
+        lockHandedOff=true;
         await Promise.race([Promise.resolve().then(()=>{
           if(!current())throw Error('Customer or staff changed. Reopen rewards.');
           return api.cart!.addCartCodeDiscount(row.code!);
         })
-          .finally(()=>pendingApplications.delete(row.code!)),new Promise<never>((_,reject)=>{
+          .finally(()=>{pendingApplications.delete(row.code!);releaseCartDiscountLock(lockKey);}),new Promise<never>((_,reject)=>{
           nativeTimer=setTimeout(()=>reject(Error('Discount application timed out. Do not complete checkout. Check the cart and redemption; points remain reserved.')),3000);
         })]);
       } finally {clearTimeout(nativeTimer!);}
@@ -222,7 +224,7 @@ export function RewardView({api}:{api:ContextApi}) {
       if(current())setMessage('Reward applied. Complete this sale in POS. Points remain reserved until the completed order is verified.');
     } catch(error) {
       if(current())setMessage(error instanceof Error?error.message:'Reward could not be confirmed. Retry here.');
-    } finally {releaseCartDiscountLock(lockKey);if(mounted.current)setBusy(false);}
+    } finally {if(!lockHandedOff)releaseCartDiscountLock(lockKey);if(mounted.current)setBusy(false);}
   }
   async function check() {
     if(!reservation || busy)return;
