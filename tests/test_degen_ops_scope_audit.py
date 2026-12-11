@@ -16,8 +16,6 @@ def test_scope_audit_confirms_employee_boundary_and_partner_owner_tools():
         "get_ops_agent_manifest",
         "get_ops_memory",
         "get_price_lookup",
-        "get_shopify_product_sales",
-        "get_tiktok_product_sales",
     ]
     assert audit["scopes"]["employee"]["forbidden_tools_present"] == []
     assert audit["scopes"]["partner"]["tool_count"] == 17

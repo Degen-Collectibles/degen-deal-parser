@@ -27,7 +27,7 @@ DEFAULT_PROMPT_CASES = [
     },
     {
         "id": "tiktok_151_sales",
-        "scope": "employee",
+        "scope": "manager",
         "prompt": "How many 151 packs have we sold in the last seven days on TikTok?",
         "required_tools": ["get_tiktok_product_sales"],
         "forbidden_tools": ["get_cash_snapshot", "get_loan_and_payback_snapshot"],
@@ -47,6 +47,8 @@ DEFAULT_PROMPT_CASES = [
         "forbidden_tools": [
             "get_tiktok_top_products",
             "get_shopify_top_products",
+            "get_tiktok_product_sales",
+            "get_shopify_product_sales",
             "get_sales_summary",
             "get_inventory_snapshot",
             "get_discord_sales_summary",

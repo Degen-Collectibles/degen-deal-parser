@@ -22,6 +22,7 @@ def test_prompt_coverage_confirms_core_ops_questions_have_tools():
     assert cases["employee_price_check"]["status"] == "pass"
     assert cases["employee_storewide_numbers_are_manager_only"]["status"] == "pass"
     assert "get_sales_summary" in cases["employee_storewide_numbers_are_manager_only"]["forbidden_tools_absent"]
+    assert "get_tiktok_product_sales" in cases["employee_storewide_numbers_are_manager_only"]["forbidden_tools_absent"]
     assert cases["partner_buy_decision"]["scope"] == "partner"
     assert "get_cash_snapshot" in cases["partner_buy_decision"]["forbidden_tools_absent"]
 

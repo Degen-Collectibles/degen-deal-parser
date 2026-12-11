@@ -222,15 +222,16 @@ def test_chat_tool_schemas_follow_employee_scope():
     schemas = tool_schemas_for_scope("employee")
     names = {schema["function"]["name"] for schema in schemas}
 
-    # Employees get product-level lookups only; storewide revenue, top sellers,
+    # Employees get the sticker-price lookup only. Storewide revenue, top
+    # sellers (including the ranked list the product-sales tools return),
     # inventory valuation, comps and web search are manager/admin only.
     assert names == {
         "get_ops_agent_manifest",
         "get_ops_memory",
-        "get_tiktok_product_sales",
-        "get_shopify_product_sales",
         "get_price_lookup",
     }
+    assert "get_tiktok_product_sales" not in names
+    assert "get_shopify_product_sales" not in names
     assert "get_cash_snapshot" not in names
     assert "evaluate_inventory_buy" not in names
     assert "get_sales_summary" not in names
@@ -493,7 +494,7 @@ def test_chat_runner_dispatches_tiktok_orders_with_filters():
 
 
 def test_chat_runner_dispatches_tiktok_product_sales():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_tiktok_product_sales", {"product_query": "151 packs", "days": 7, "limit": 10})
 
@@ -513,7 +514,7 @@ def test_chat_runner_dispatches_tiktok_top_products():
 
 
 def test_chat_runner_dispatches_shopify_product_sales():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_shopify_product_sales", {"product_query": "151 pack", "days": 7, "limit": 5})
 
@@ -657,8 +658,6 @@ def test_preflight_report_lists_scope_tools_without_model_call():
         "get_ops_agent_manifest",
         "get_ops_memory",
         "get_price_lookup",
-        "get_shopify_product_sales",
-        "get_tiktok_product_sales",
     ]
 
 
