@@ -46,6 +46,14 @@ def save_link(settings, serial, code):
     private_key = creds.get('private_key')
     if not isinstance(email, str) or not email or not isinstance(private_key, str) or not private_key:
         raise GooglePassError('google_wallet_credentials_invalid')
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    try:
+        parsed_key = load_pem_private_key(private_key.encode('utf-8'), password=None)
+    except (ValueError, TypeError) as exc:
+        raise GooglePassError('google_wallet_credentials_invalid') from exc
+    if not isinstance(parsed_key, rsa.RSAPrivateKey):
+        raise GooglePassError('google_wallet_credentials_invalid')
     class_id = settings.loyalty_google_class_id
     obj = {
         'id': class_id.split('.')[0] + '.' + serial,
@@ -65,7 +73,7 @@ def save_link(settings, serial, code):
         'payload': {'loyaltyObjects': [obj]},
     }
     try:
-        signed = jwt.encode(claims, private_key, algorithm='RS256')
+        signed = jwt.encode(claims, parsed_key, algorithm='RS256')
     except (jwt.PyJWTError, ValueError, TypeError) as exc:
         raise GooglePassError('google_wallet_signing_failed') from exc
     return 'https://pay.google.com/gp/v/save/' + signed
