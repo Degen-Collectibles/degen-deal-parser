@@ -2,14 +2,14 @@
 import re
 from sqlalchemy import inspect, text, BigInteger, Integer, String
 from sqlmodel import SQLModel
-from .models import TABLES
+from .models import CUSTOMER_TABLES, TABLES
 
 
 def install_schema(engine):
     with engine.begin() as connection:
         if engine.dialect.name == 'postgresql':
             connection.execute(text('SELECT pg_advisory_xact_lock(7301202604)'))
-        SQLModel.metadata.create_all(connection, tables=TABLES)
+        SQLModel.metadata.create_all(connection, tables=TABLES + CUSTOMER_TABLES)
         # Existing DEV reservations survive the additive reconciliation upgrade.
         columns = {c['name'] for c in inspect(connection).get_columns('loyalty_redemption')}
         if 'evidence_json' not in columns:
@@ -39,7 +39,7 @@ def install_schema(engine):
             connection.execute(text("""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='loyalty_ledger'::regclass AND tgname='loyalty_ledger_immutable') THEN CREATE TRIGGER loyalty_ledger_immutable BEFORE UPDATE OR DELETE ON loyalty_ledger FOR EACH ROW EXECUTE FUNCTION loyalty_ledger_immutable(); END IF; END $$"""))
         else:
             raise RuntimeError('loyalty_unsupported_database')
-    if not schema_ready(engine):
+    if not schema_ready(engine, include_customer=True):
         raise RuntimeError('loyalty_schema_not_ready')
 
 
@@ -82,10 +82,11 @@ def normalized_check(sql):
     return sql
 
 
-def schema_ready(engine):
+def schema_ready(engine, *, include_customer=False):
+    target_tables = TABLES + (CUSTOMER_TABLES if include_customer else [])
     try:
         inspector = inspect(engine)
-        for table in TABLES:
+        for table in target_tables:
             columns = {v['name']:v for v in inspector.get_columns(table.name)}
             if any(c.name not in columns or (not c.nullable and columns[c.name]['nullable'] and not c.primary_key) for c in table.columns):
                 return False
@@ -127,7 +128,7 @@ def schema_ready(engine):
                     if normalized_check(actual)!=normalized_check(expected):return False
                 return True
             if engine.dialect.name == 'postgresql':
-                for table in TABLES:
+                for table in target_tables:
                     if connection.execute(text("SELECT 1 FROM pg_index WHERE indrelid=to_regclass(:name) AND (NOT indisvalid OR NOT indisready)"),{'name':table.name}).first():return False
                     if connection.execute(text("SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass(:name) AND NOT convalidated"),{'name':table.name}).first():return False
                 body=connection.execute(text("SELECT p.prosrc FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid='loyalty_ledger'::regclass AND t.tgname='loyalty_ledger_immutable' AND t.tgenabled='O' AND t.tgtype=27 AND t.tgqual IS NULL")).scalar()

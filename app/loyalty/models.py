@@ -232,4 +232,19 @@ class LoyaltyWalletCard(SQLModel, table=True):
     revoked_at: Optional[datetime] = None
 
 
+class RewardsAppMember(SQLModel, table=True):
+    """Customer web app closure state, isolated from the store points ledger.
+
+    Stores only the shop domain, numeric Shopify customer ID, and closure
+    timestamp; never stores contact details, names, or OAuth tokens.
+    """
+    __tablename__ = 'rewards_app_member'
+    __table_args__ = (UniqueConstraint('shop', 'customer', name='uq_rewards_app_member'),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    shop: str = Field(max_length=255)
+    customer: str = Field(max_length=32)
+    deletion_requested_at: Optional[datetime] = None
+
+
 TABLES = [m.__table__ for m in (LoyaltyAccount,LoyaltyEntitlement,LoyaltyLedger,LoyaltyInbox,LoyaltyReconciliation,LoyaltyRedemption,LoyaltyMemberCode,LoyaltyWalletEnrollment,LoyaltyWalletCard)]
+CUSTOMER_TABLES = [RewardsAppMember.__table__]

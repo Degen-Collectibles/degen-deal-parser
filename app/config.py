@@ -296,6 +296,12 @@ class Settings(BaseSettings):
     # JSON key kept outside the repo for the pre-approved loyalty class.
     loyalty_google_class_id: str = Field(default="", alias="LOYALTY_GOOGLE_CLASS_ID")
     loyalty_google_credentials_path: str = Field(default="", alias="LOYALTY_GOOGLE_CREDENTIALS_PATH")
+    # Read-only customer rewards web app (/rewards/app). Disabled by default.
+    loyalty_customer_app_enabled: bool = Field(default=False, alias="LOYALTY_CUSTOMER_APP_ENABLED")
+    loyalty_customer_client_id: str = Field(default="", alias="LOYALTY_CUSTOMER_CLIENT_ID")
+    loyalty_customer_session_key: SecretStr = Field(default="", repr=False, alias="LOYALTY_CUSTOMER_SESSION_KEY")
+    loyalty_customer_announcements: list[str] = Field(default_factory=list, alias="LOYALTY_CUSTOMER_ANNOUNCEMENTS")
+    loyalty_allocation_signup_url: str = Field(default="", alias="LOYALTY_ALLOCATION_SIGNUP_URL")
     # Apple Wallet card. Paths point at PEM files kept outside the repo: the
     # Pass Type ID certificate, its private key, and Apple's WWDR intermediate.
     loyalty_apple_team_id: str = Field(default="", alias="LOYALTY_APPLE_TEAM_ID")
