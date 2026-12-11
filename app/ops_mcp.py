@@ -9,6 +9,7 @@ import json
 from math import isfinite
 import os
 import re
+import unicodedata
 from typing import Annotated, Any, Callable, Iterator
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from zoneinfo import ZoneInfo
@@ -121,14 +122,16 @@ DEGEN_OPS_MCP_TOOL_NAMES = [
 EMPLOYEE_MCP_TOOL_NAMES = [
     "get_ops_agent_manifest",
     "get_ops_memory",
-    "get_tiktok_product_sales",
-    "get_shopify_product_sales",
     "get_price_lookup",
 ]
 
 # Storewide revenue, top sellers, store valuation, market comps and open web
 # search are manager/admin information. Employees get item-level lookups only.
+# The product-sales tools belong here too: besides the matched product they
+# return every product sold in the window, ranked, with revenue.
 STOREWIDE_MCP_TOOL_NAMES = [
+    "get_tiktok_product_sales",
+    "get_shopify_product_sales",
     "get_inventory_snapshot",
     "get_channel_velocity",
     "get_sales_summary",
@@ -633,27 +636,65 @@ def _singular_term(term: str) -> str:
     return term
 
 
+def _plain_words(value: str) -> list[str]:
+    # "Pokémon" should match "pokemon".
+    folded = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode("ascii")
+    return re.findall(r"[a-z0-9]+", folded.lower())
+
+
 def _query_terms(value: str) -> list[str]:
-    return [_singular_term(term) for term in re.findall(r"[a-z0-9]+", str(value or "").lower())]
+    return [_singular_term(term) for term in _plain_words(value)]
+
+
+def _match_tokens(value: str) -> list[str]:
+    """Words compared whole. Numbers drop leading zeros, so "25" matches card 025/165."""
+    return [term.lstrip("0") or "0" if term.isdigit() else term for term in _query_terms(value)]
 
 
 def _query_term_groups(value: str) -> list[tuple[str, ...]]:
     """One group per query word; a group matches when any alternative matches."""
     groups = []
-    for raw in re.findall(r"[a-z0-9]+", str(value or "").lower()):
+    for raw in _plain_words(value):
         stem = _singular_term(raw)
         alternatives = (stem, raw, *QUERY_TERM_ALIASES.get(stem, ()))
         groups.append(tuple(dict.fromkeys(alternatives)))
     return groups
 
 
+def _alternative_matches(alternative: str, tokens: list[str], token_set: set[str]) -> bool:
+    words = _match_tokens(alternative)
+    if not words:
+        return False
+    if len(words) > 1:
+        # A phrase alias ("booster box") must appear as consecutive words.
+        return any(tokens[index:index + len(words)] == words for index in range(len(tokens) - len(words) + 1))
+    word = words[0]
+    if word in token_set:
+        return True
+    # Someone still typing ("chariz") may match the start of a longer word.
+    # Short words and numbers must match whole: "bb" is not "hobby", and
+    # "10" is not part of a cert number.
+    return word.isalpha() and len(word) >= 4 and any(token.startswith(word) for token in token_set)
+
+
 def _haystack_matches_groups(haystack: str, groups: list[tuple[str, ...]]) -> bool:
-    lowered = str(haystack or "").lower()
-    haystack_terms = set(_query_terms(lowered))
+    tokens = _match_tokens(haystack)
+    token_set = set(tokens)
     return all(
-        any(alternative in haystack_terms or alternative in lowered for alternative in group)
+        any(_alternative_matches(alternative, tokens, token_set) for alternative in group)
         for group in groups
     )
+
+
+def _sql_prefilter_pattern(alternative: str) -> str:
+    """A loose LIKE pattern for the SQL pre-filter; the Python match decides."""
+    words = _plain_words(alternative)
+    longest = max(words, key=len) if words else alternative
+    if longest.isdigit():
+        longest = longest.lstrip("0") or "0"
+    # SQL can't fold accents, so let "e" stand for any letter: "pokemon" must
+    # still reach rows that say "Pokémon".
+    return "%" + longest.replace("e", "_") + "%"
 
 
 def _pacific_window_start(days: int, *, now: datetime | None = None) -> datetime:
@@ -667,6 +708,17 @@ def _created_at_utc(value: Any) -> datetime | None:
     if not isinstance(value, datetime):
         return None
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _paid_tiktok_orders_since(session: Any, start: datetime, days: int) -> list[Any]:
+    """Paid TikTok orders created at or after ``start``.
+
+    load_paid_tiktok_orders counts back whole 24-hour days. A Pacific calendar
+    window can be an hour longer (the day clocks fall back), so load one extra
+    day and cut at the window start, the same boundary the other channels use.
+    """
+    orders = load_paid_tiktok_orders(session, days=max(1, int(days)) + 1)
+    return [order for order in orders if (_created_at_utc(order.created_at) or start) >= start]
 
 
 def _match_product_query(product_query: str, item: dict[str, Any]) -> bool:
@@ -693,24 +745,11 @@ def _text_matches_query(query: str, *values: Any) -> bool:
 
 
 def _inventory_query_text(item: InventoryItem) -> str:
+    # Barcodes, UPCs and cert numbers are matched exactly (see
+    # INVENTORY_EXACT_ID_COLUMNS), never word by word: "151" must not find a
+    # barcode ending in 151, and "PSA 10" must not find a cert containing 10.
     return " ".join(
-        str(value or "")
-        for value in (
-            item.barcode,
-            item.item_type,
-            item.game,
-            item.card_name,
-            item.set_name,
-            item.set_code,
-            item.card_number,
-            item.variant,
-            item.sealed_product_kind,
-            item.upc,
-            item.condition,
-            item.grading_company,
-            item.grade,
-            item.cert_number,
-        )
+        str(getattr(item, column, None) or "") for column in INVENTORY_SEARCH_COLUMNS
     )
 
 
@@ -722,8 +761,8 @@ def _inventory_item_matches_query(item: InventoryItem, query: str) -> bool:
 
 
 INVENTORY_SEARCH_COLUMNS = (
-    "barcode", "item_type", "game", "card_name", "set_name", "set_code", "card_number", "variant",
-    "sealed_product_kind", "upc", "condition", "grading_company", "grade", "cert_number",
+    "item_type", "game", "card_name", "set_name", "set_code", "card_number", "variant",
+    "sealed_product_kind", "condition", "grading_company", "grade",
 )
 INVENTORY_EXACT_ID_COLUMNS = ("barcode", "upc", "cert_number", "shopify_sku")
 INVENTORY_STATUS_RANK = {"in_stock": 0, "listed": 1, "held": 2}
@@ -738,30 +777,29 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
     base = select(InventoryItem).where(InventoryItem.archived_at == None)  # noqa: E711
     if not include_sold:
         base = base.where(InventoryItem.status != "sold")
+    # Sellable stock first, then most recently changed. Postgres sorts NULLs
+    # first on DESC and SQLite last, so say where never-edited rows go.
+    status_rank = case(INVENTORY_STATUS_RANK, value=InventoryItem.status, else_=len(INVENTORY_STATUS_RANK))
+    ordering = (status_rank, InventoryItem.updated_at.desc().nullslast(), InventoryItem.created_at.desc(),
+                InventoryItem.id.desc())
+    lowered = clean.lower()
     exact_filters = [
-        getattr(InventoryItem, column) == clean
+        func.lower(getattr(InventoryItem, column)) == lowered
         for column in INVENTORY_EXACT_ID_COLUMNS
         if hasattr(InventoryItem, column)
     ]
-    exact = list(session.exec(base.where(or_(*exact_filters)).limit(limit)).all()) if exact_filters else []
-    if exact:
-        return exact
+    if exact_filters:
+        exact = list(session.exec(base.where(or_(*exact_filters)).order_by(*ordering).limit(limit)).all())
+        if exact:
+            return exact
     statement = base
     columns = [getattr(InventoryItem, column) for column in INVENTORY_SEARCH_COLUMNS if hasattr(InventoryItem, column)]
     for group in groups:
         statement = statement.where(or_(*[
-            column.ilike(f"%{alternative}%") for alternative in group for column in columns
+            column.ilike(_sql_prefilter_pattern(alternative)) for alternative in group for column in columns
         ]))
-    # Sellable stock first, newest first, so a broad query is not crowded out by sold rows.
-    status_rank = case(INVENTORY_STATUS_RANK, value=InventoryItem.status, else_=len(INVENTORY_STATUS_RANK))
-    statement = statement.order_by(status_rank, InventoryItem.updated_at.desc())
-    candidates = session.exec(statement.limit(max(limit * 10, 200))).all()
-    matched = [item for item in candidates if _inventory_item_matches_query(item, clean)]
-    matched.sort(key=lambda item: (
-        INVENTORY_STATUS_RANK.get(str(item.status or ""), 3),
-        -(_created_at_utc(item.updated_at) or datetime.min.replace(tzinfo=timezone.utc)).timestamp(),
-    ))
-    return matched[:limit]
+    candidates = session.exec(statement.order_by(*ordering).limit(max(limit * 10, 200))).all()
+    return [item for item in candidates if _inventory_item_matches_query(item, clean)][:limit]
 
 
 def _inventory_effective_price(item: InventoryItem) -> tuple[float | None, str]:
@@ -1542,7 +1580,7 @@ class DegenOpsMcpHarness:
             "transfers",
         }
         with self._session() as session:
-            tiktok_rows = load_paid_tiktok_orders(session, days=safe_days)
+            tiktok_rows = _paid_tiktok_orders_since(session, start, safe_days)
             shopify_rows = [
                 row
                 for row in get_shopify_reporting_rows(session, start=start)
@@ -1915,10 +1953,9 @@ class DegenOpsMcpHarness:
     def get_tiktok_top_products(self, days: int = 7, limit: int = 10, sort_by: str = "quantity") -> dict[str, Any]:
         safe_days = _bounded_days(days, default=7)
         safe_limit = _bounded_limit(limit, default=10, maximum=100)
-        with self._session() as session:
-            orders = load_paid_tiktok_orders(session, days=safe_days)
         window_start = _pacific_window_start(safe_days)
-        orders = [order for order in orders if (_created_at_utc(order.created_at) or window_start) >= window_start]
+        with self._session() as session:
+            orders = _paid_tiktok_orders_since(session, window_start, safe_days)
         aggregate = _aggregate_external_product_rows(orders, channel="tiktok")
         products = _sort_product_rows(aggregate["products"], sort_by)[:safe_limit]
         data_gaps = [] if products else [f"No paid TikTok line items found in the last {safe_days} day(s)."]
@@ -1954,10 +1991,9 @@ class DegenOpsMcpHarness:
         total_quantity = 0
         total_revenue = 0.0
 
-        with self._session() as session:
-            orders = load_paid_tiktok_orders(session, days=safe_days)
         window_start = _pacific_window_start(safe_days)
-        orders = [order for order in orders if (_created_at_utc(order.created_at) or window_start) >= window_start]
+        with self._session() as session:
+            orders = _paid_tiktok_orders_since(session, window_start, safe_days)
 
         for order in orders:
             order_id = str(order.tiktok_order_id or order.order_number or order.id or "")
@@ -2170,7 +2206,12 @@ class DegenOpsMcpHarness:
                     "last_priced_at": _iso(item.last_priced_at),
                     "evidence_url": f"/inventory/{item.id}" if item.id else "/inventory",
                 }
-                if not employee_view:
+                if employee_view:
+                    # One price to quote: the sticker. The automatic price is a
+                    # market suggestion and only confuses the counter.
+                    row.pop("list_price")
+                    row.pop("auto_price")
+                else:
                     latest_history = session.exec(
                         select(PriceHistory)
                         .where(PriceHistory.item_id == item.id)

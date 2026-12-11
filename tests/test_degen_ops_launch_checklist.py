@@ -61,13 +61,11 @@ def test_launch_checklist_after_approval_commands_are_green_bash_commands():
 def test_launch_checklist_employee_scope_stays_employee_but_buy_demo_uses_partner_redaction():
     checklist = build_launch_checklist(audience="employee", client="hermes")
 
-    assert checklist["scope"]["tool_count"] == 5
+    assert checklist["scope"]["tool_count"] == 3
     assert checklist["scope"]["tools"] == [
         "get_ops_agent_manifest",
         "get_ops_memory",
         "get_price_lookup",
-        "get_shopify_product_sales",
-        "get_tiktok_product_sales",
     ]
     assert any("scripts/degen_ops_live_data.py --scope employee" in command for command in checklist["after_approval_green_commands"])
     assert any("scripts/degen_ops_pilot_demo.py --scope partner" in command for command in checklist["after_approval_green_commands"])

@@ -56,7 +56,7 @@ DEFAULT_PROMPTS = [
     },
     {
         "id": "tiktok_151_sales",
-        "scope": "employee",
+        "scope": "manager",
         "prompt": "How many 151 packs have we sold in the last seven days on TikTok?",
         "required_markers": [
             "tiktok",
