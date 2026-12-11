@@ -92,24 +92,27 @@ def test_invalid_credentials_are_refused(credentials, key_name):
 
 
 def test_google_membership_card_signed_single_use_and_scannable(store, credentials):
+    import re
     settings = google_settings(credentials)
     c = client(store, settings)
     link = path(c)
     landing = c.get(link)
     assert 'Add to Google Wallet' in landing.text and 'Apple' not in landing.text
-    assert 'https://pay.google.com' in landing.headers['content-security-policy']
-    result = c.post(link + '/google', follow_redirects=False)
-    assert result.status_code == 303 and result.headers['cache-control'] == 'no-store'
-    url = result.headers['location']
+    assert "form-action 'self'" in landing.headers['content-security-policy']
+    result = c.post(link + '/google')
+    assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
+    assert 'Open in Google Wallet' in result.text
+    match = re.search(r'href="(https://pay\.google\.com/gp/v/save/[^"]+)"', result.text)
+    assert match, result.text
+    url = match.group(1)
     prefix = 'https://pay.google.com/gp/v/save/'
-    assert url.startswith(prefix)
     claims = jwt.decode(url[len(prefix):], credentials['public_key'], algorithms=['RS256'], audience='google')
     assert claims['origins'] == ['cards.example.test']
     obj, = claims['payload']['loyaltyObjects']
     assert obj['classId'] == '1234.rewards' and 'loyaltyPoints' not in obj
     assert 'gid://' not in json.dumps(obj) and '101' not in obj['id']
     assert member_codes.resolve(store.engine, settings, SHOP, obj['barcode']['value']) == '101'
-    assert c.post(link + '/google', follow_redirects=False).status_code == 404
+    assert c.post(link + '/google').status_code == 404
     assert c.get(link).status_code == 404
     with Session(store.engine) as db:
         record = db.exec(select(LoyaltyWalletCard)).one()
@@ -144,16 +147,16 @@ def test_failed_google_issuance_can_retry_same_link_without_partial_records(stor
         for table in ('loyalty_wallet_card', 'loyalty_member_code'):
             assert connection.execute(text(f'SELECT COUNT(*) FROM {table}')).scalar_one() == 0
     assert c.get(link).status_code == 200
-    assert c.post(link + '/google', follow_redirects=False).status_code == 303
-    assert c.post(link + '/google', follow_redirects=False).status_code == 404
+    assert c.post(link + '/google').status_code == 200
+    assert c.post(link + '/google').status_code == 404
 
 
 def test_two_phones_racing_google_pass_get_one_card(store, credentials):
     c = client(store, google_settings(credentials))
     link = path(c)
     with ThreadPoolExecutor(2) as pool:
-        replies = list(pool.map(lambda _: c.post(link + '/google', follow_redirects=False), range(2)))
-    assert sorted(reply.status_code for reply in replies) == [303, 404]
+        replies = list(pool.map(lambda _: c.post(link + '/google'), range(2)))
+    assert sorted(reply.status_code for reply in replies) == [200, 404]
     with store.engine.connect() as connection:
         assert connection.execute(text('SELECT COUNT(*) FROM loyalty_wallet_card')).scalar_one() == 1
 
@@ -161,10 +164,10 @@ def test_two_phones_racing_google_pass_get_one_card(store, credentials):
 def test_google_route_is_closed_when_unset_off_unknown_or_oversized(store, credentials):
     c = client(store, google_settings(credentials))
     link = path(c)
-    assert client(store, enabled()).post(link + '/google', follow_redirects=False).status_code == 404
+    assert client(store, enabled()).post(link + '/google').status_code == 404
     assert client(store, google_settings(credentials, loyalty_wallet_enrollment_enabled=False)).post(
-        link + '/google', follow_redirects=False).status_code == 404
-    assert c.post('/rewards/card/' + 'B' * 43 + '/google', follow_redirects=False).status_code == 404
-    assert c.post(link + '/google', content=b'x' * 2000, follow_redirects=False).status_code == 404
+        link + '/google').status_code == 404
+    assert c.post('/rewards/card/' + 'B' * 43 + '/google').status_code == 404
+    assert c.post(link + '/google', content=b'x' * 2000).status_code == 404
     assert c.get(link + '/google').status_code in (404, 405)
-    assert c.post(link + '/google', follow_redirects=False).status_code == 303
+    assert c.post(link + '/google').status_code == 200
