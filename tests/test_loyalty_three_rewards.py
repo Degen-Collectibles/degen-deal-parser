@@ -184,3 +184,21 @@ def test_interrupted_sqlite_upgrade_rolls_back_atomically_and_leftover_table_fai
     downgrade_to_ten_percent_rule(engine)
     with pytest.raises(RuntimeError, match='loyalty_redemption_migration_incomplete'):
         install_schema(engine)
+
+    # Rename-only interrupted state (only loyalty_redemption_old exists) must leave schema untouched.
+    insert(engine, 'old_row_0002', 1000, 10000)
+    with engine.begin() as c:
+        c.execute(text('DROP TABLE loyalty_redemption_old'))
+        c.execute(text('ALTER TABLE loyalty_redemption RENAME TO loyalty_redemption_old'))
+        for (index,) in c.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='loyalty_redemption_old' AND sql IS NOT NULL"
+        )).all():
+            c.execute(text(f'DROP INDEX "{index}"'))
+    assert not schema_ready(engine)
+    with pytest.raises(RuntimeError, match='loyalty_redemption_migration_incomplete'):
+        install_schema(engine)
+    with engine.connect() as c:
+        tables = set(inspect(c).get_table_names())
+        assert 'loyalty_redemption' not in tables and 'loyalty_redemption_old' in tables
+        assert c.execute(text('SELECT count(*) FROM loyalty_redemption_old')).scalar() == 1
