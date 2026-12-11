@@ -13,19 +13,11 @@ def test_scope_audit_confirms_employee_boundary_and_partner_owner_tools():
     assert audit["default_scope_check"]["default_scope"] == "employee"
     assert audit["scopes"]["employee"]["status"] == "pass"
     assert audit["scopes"]["employee"]["tools"] == [
-        "get_channel_velocity",
-        "get_discord_sales_summary",
-        "get_inventory_snapshot",
-        "get_market_trend_lookup",
         "get_ops_agent_manifest",
         "get_ops_memory",
         "get_price_lookup",
-        "get_sales_summary",
         "get_shopify_product_sales",
-        "get_shopify_top_products",
         "get_tiktok_product_sales",
-        "get_tiktok_top_products",
-        "get_web_search",
     ]
     assert audit["scopes"]["employee"]["forbidden_tools_present"] == []
     assert audit["scopes"]["partner"]["tool_count"] == 17

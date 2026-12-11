@@ -36,6 +36,7 @@ from app.ops_mcp import (
     _reset_session_read_only,
     register_degen_ops_tools,
 )
+from app.ops_mcp import _pacific_window_start, _text_matches_query
 
 
 class FakeMcp:
@@ -169,7 +170,19 @@ def test_register_degen_ops_tools_employee_scope_limits_sensitive_tools():
     assert "get_loan_and_payback_snapshot" not in fake.tools
     assert "evaluate_inventory_buy" not in fake.tools
     assert "get_tiktok_orders" not in fake.tools
-    assert "get_web_search" in fake.tools
+    # Storewide revenue, top sellers, valuation, comps and web search are manager/admin only.
+    for storewide_tool in (
+        "get_web_search",
+        "get_sales_summary",
+        "get_tiktok_top_products",
+        "get_shopify_top_products",
+        "get_inventory_snapshot",
+        "get_channel_velocity",
+        "get_discord_sales_summary",
+        "get_market_trend_lookup",
+    ):
+        assert storewide_tool not in fake.tools
+    assert "get_price_lookup" in fake.tools
 
 
 def test_manager_scope_includes_employee_ops_but_excludes_owner_cash_and_loan_tools():
@@ -191,7 +204,9 @@ def test_role_scopes_are_hierarchical_for_employee_manager_owner():
 
     assert employee.issubset(manager)
     assert manager.issubset(owner)
-    assert {"get_price_lookup", "get_market_trend_lookup"}.issubset(employee)
+    assert "get_price_lookup" in employee
+    assert {"get_market_trend_lookup", "get_sales_summary", "get_tiktok_top_products"}.issubset(manager)
+    assert not {"get_market_trend_lookup", "get_sales_summary", "get_tiktok_top_products"} & employee
 
 
 def test_register_degen_ops_tools_partner_scope_excludes_raw_cash_and_loan_tools():
@@ -863,8 +878,17 @@ def test_discord_sales_summary_filters_by_keyword_and_breaks_down_channels():
         session.commit()
 
         harness = DegenOpsMcpHarness(session_factory=lambda: session)
-        result = harness.get_discord_sales_summary(product_query="151 packs", days=7)
+        result = harness.get_discord_sales_summary(product_query="151 packs", days=7, audience_scope="owner")
+        manager_result = harness.get_discord_sales_summary(product_query="151 packs", days=7, audience_scope="manager")
+        default_result = harness.get_discord_sales_summary(product_query="151 packs", days=7)
 
+    # Raw deal text can name customers, so it is owner-only; the default is the safe view.
+    for redacted in (manager_result, default_result):
+        assert redacted["summary"]["matched_sales"] == 2
+        assert redacted["matches"]
+        for match in redacted["matches"]:
+            assert "content_preview" not in match
+            assert "discord_message_id" not in match
     assert result["read_only"] is True
     assert result["summary"] == {
         "matched_sales": 2,
@@ -1221,14 +1245,16 @@ def test_price_lookup_uses_cross_channel_recent_sales_when_inventory_missing():
         harness = DegenOpsMcpHarness(session_factory=lambda: session)
         result = harness.get_price_lookup(query="151 booster pack", days=7)
 
-    assert result["summary"]["recommended_price"] == 19.0
+    # Discord deals are whole-deal totals, so only TikTok/Shopify units set the average.
+    assert result["summary"]["recommended_price"] == 17.5
     assert result["summary"]["recommended_price_source"] == "recent_cross_channel_avg_sale_price"
-    assert result["summary"]["recent_cross_channel_quantity"] == 5
-    assert result["summary"]["recent_cross_channel_revenue"] == 95.0
+    assert result["summary"]["recent_cross_channel_quantity"] == 4
+    assert result["summary"]["recent_cross_channel_revenue"] == 70.0
+    assert result["summary"]["discord_deal_count"] == 1
+    assert result["summary"]["discord_deal_revenue"] == 25.0
     assert result["recent_channel_prices"] == [
         {"channel": "tiktok", "quantity": 2, "revenue": 30.0, "avg_sale_price": 15.0},
         {"channel": "shopify", "quantity": 2, "revenue": 40.0, "avg_sale_price": 20.0},
-        {"channel": "discord", "quantity": 1, "revenue": 25.0, "avg_sale_price": 25.0},
     ]
 
 
@@ -1382,10 +1408,12 @@ def test_market_trend_lookup_uses_cross_channel_sales_when_tiktok_is_not_enough(
 
     assert result["summary"]["trend_direction"] == "up"
     assert result["summary"]["cross_channel_direction"] == "up"
-    assert result["cross_channel_trend"]["current_window"]["quantity"] == 3
-    assert result["cross_channel_trend"]["current_window"]["avg_price"] == 31.67
-    assert result["cross_channel_trend"]["previous_window"]["avg_price"] == 21.67
-    assert result["cross_channel_trend"]["channels"] == ["discord", "shopify"]
+    # Discord deal totals are reported beside the unit trend, never inside it.
+    assert result["cross_channel_trend"]["current_window"]["quantity"] == 2
+    assert result["cross_channel_trend"]["current_window"]["avg_price"] == 30.0
+    assert result["cross_channel_trend"]["previous_window"]["avg_price"] == 20.0
+    assert result["cross_channel_trend"]["channels"] == ["shopify"]
+    assert result["cross_channel_trend"]["current_window"]["discord_deals"] == {"deal_count": 1, "deal_revenue": 35.0}
     assert "No recent TikTok comparison windows matched query='151 booster pack'." in result["data_gaps"]
 
 
@@ -1873,3 +1901,179 @@ def test_mcp_harness_generate_partner_update_uses_evaluate_result(monkeypatch):
 
     assert result["partner_update"].startswith("Weekly business update")
     assert result["evidence"][0]["source"] == "finance_statement"
+
+
+def test_query_matching_handles_plurals_and_shorthand():
+    assert _text_matches_query("booster boxes", "Pokemon 151 Booster Box")
+    assert _text_matches_query("151 etb", "Pokemon Scarlet & Violet 151 Elite Trainer Box")
+    assert _text_matches_query("151 ETB", "151 ETB (sealed)")
+    assert _text_matches_query("charizard 151", "Charizard ex", "Scarlet & Violet 151")
+    assert not _text_matches_query("booster boxes", "Pokemon 151 Booster Bundle")
+    # Words that only look plural keep their spelling.
+    assert _text_matches_query("series", "Base Set Series Binder")
+
+
+def test_pacific_window_start_uses_shop_calendar_days():
+    # 7:30 UTC on Dec 10 is still Dec 9 in San Jose (PST, UTC-8).
+    now = datetime(2026, 12, 10, 7, 30, tzinfo=timezone.utc)
+
+    assert _pacific_window_start(1, now=now) == datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc)
+    assert _pacific_window_start(7, now=now) == datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc)
+    assert _pacific_window_start(0, now=now) == _pacific_window_start(1, now=now)
+
+
+def test_tiktok_top_products_counts_completed_orders_with_blank_financial_status():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                TikTokOrder(
+                    tiktok_order_id="tt-completed-blank-fin",
+                    order_number="order-completed-blank-fin",
+                    created_at=now - timedelta(hours=1),
+                    updated_at=now - timedelta(hours=1),
+                    subtotal_price=40.0,
+                    financial_status="",
+                    order_status="COMPLETED",
+                    line_items_summary_json=json.dumps(
+                        [{"title": "Pokemon 151 Booster Pack", "quantity": 4, "unit_price": 10.0}]
+                    ),
+                ),
+                TikTokOrder(
+                    tiktok_order_id="tt-cancelled-blank-fin",
+                    order_number="order-cancelled-blank-fin",
+                    created_at=now - timedelta(hours=1),
+                    updated_at=now - timedelta(hours=1),
+                    subtotal_price=500.0,
+                    financial_status="",
+                    order_status="CANCELLED",
+                    line_items_summary_json=json.dumps(
+                        [{"title": "Cancelled Product", "quantity": 50, "unit_price": 10.0}]
+                    ),
+                ),
+            ]
+        )
+        session.commit()
+
+        harness = DegenOpsMcpHarness(session_factory=lambda: session)
+        top = harness.get_tiktok_top_products(days=1, limit=5, sort_by="quantity")
+        sales = harness.get_tiktok_product_sales(product_query="151 booster pack", days=1)
+
+    # Top sellers and product sales follow the same TikTok paid rule (either status field).
+    assert [product["title"] for product in top["products"]] == ["Pokemon 151 Booster Pack"]
+    assert top["products"][0]["quantity"] == 4
+    assert sales["summary"]["matched_quantity"] == 4
+
+
+def test_price_lookup_finds_older_stock_by_barcode_beyond_recent_rows():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    with Session(engine) as session:
+        session.add(
+            InventoryItem(
+                barcode="DGN-OLD-0001",
+                item_type="single",
+                game="Pokemon",
+                card_name="Umbreon VMAX Alternate Art",
+                set_name="Evolving Skies",
+                quantity=1,
+                list_price=1450.0,
+                location="Case 3",
+                created_at=now - timedelta(days=400),
+                updated_at=now - timedelta(days=400),
+            )
+        )
+        session.add_all(
+            [
+                InventoryItem(
+                    barcode=f"DGN-NEW-{index:04d}",
+                    item_type="sealed",
+                    game="Pokemon",
+                    card_name="Pokemon 151 Booster Pack",
+                    quantity=1,
+                    list_price=6.0,
+                    created_at=now - timedelta(minutes=index),
+                    updated_at=now - timedelta(minutes=index),
+                )
+                for index in range(520)
+            ]
+        )
+        session.commit()
+
+        harness = DegenOpsMcpHarness(session_factory=lambda: session)
+        by_barcode = harness.get_price_lookup(query="DGN-OLD-0001", audience_scope="employee")
+        by_name = harness.get_price_lookup(query="umbreon vmax", audience_scope="employee")
+
+    for result in (by_barcode, by_name):
+        assert result["summary"]["inventory_match_count"] == 1
+        assert result["inventory_matches"][0]["barcode"] == "DGN-OLD-0001"
+        assert result["inventory_matches"][0]["effective_price"] == 1450.0
+        assert result["inventory_matches"][0]["location"] == "Case 3"
+
+
+def test_employee_price_lookup_shows_only_sellable_stock_without_comps_or_cost():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    with Session(engine) as session:
+        in_stock = InventoryItem(
+            barcode="DGN-ETB-1",
+            item_type="sealed",
+            game="Pokemon",
+            card_name="Scarlet & Violet 151 Elite Trainer Box",
+            quantity=3,
+            list_price=89.99,
+            cost_basis=55.0,
+            location="Shelf B",
+            status="in_stock",
+            updated_at=now - timedelta(days=3),
+        )
+        sold = InventoryItem(
+            barcode="DGN-ETB-2",
+            item_type="sealed",
+            game="Pokemon",
+            card_name="Scarlet & Violet 151 Elite Trainer Box",
+            quantity=0,
+            list_price=79.99,
+            status="sold",
+            updated_at=now - timedelta(hours=1),
+        )
+        session.add_all([in_stock, sold])
+        session.commit()
+        session.add(PriceHistory(item_id=in_stock.id, source="tcgtracking", market_price=70.0, fetched_at=now))
+        session.add(
+            TikTokOrder(
+                tiktok_order_id="tt-etb",
+                order_number="order-etb",
+                created_at=now - timedelta(hours=2),
+                updated_at=now - timedelta(hours=2),
+                subtotal_price=60.0,
+                financial_status="paid",
+                line_items_summary_json=json.dumps(
+                    [{"title": "Pokemon 151 Elite Trainer Box", "quantity": 1, "unit_price": 60.0}]
+                ),
+            )
+        )
+        session.commit()
+
+        harness = DegenOpsMcpHarness(session_factory=lambda: session)
+        employee = harness.get_price_lookup(query="151 etb", audience_scope="employee")
+        manager = harness.get_price_lookup(query="151 etb", audience_scope="manager")
+
+    assert [row["barcode"] for row in employee["inventory_matches"]] == ["DGN-ETB-1"]
+    row = employee["inventory_matches"][0]
+    assert row["effective_price"] == 89.99
+    assert row["effective_price_source"] == "list_price"
+    assert row["location"] == "Shelf B"
+    assert "cost_basis" not in row
+    assert "latest_price_history" not in row
+    assert "recent_tiktok_sales" not in employee
+    assert "recent_channel_prices" not in employee
+    assert "recommended_price" not in employee["summary"]
+    # Managers keep comps; sellable stock still sorts ahead of sold rows.
+    assert [row["barcode"] for row in manager["inventory_matches"]] == ["DGN-ETB-1", "DGN-ETB-2"]
+    assert manager["inventory_matches"][0]["latest_price_history"]["market_price"] == 70.0
+    assert "cost_basis" not in manager["inventory_matches"][0]

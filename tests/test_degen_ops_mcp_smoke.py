@@ -14,15 +14,16 @@ def test_smoke_expected_employee_tools_exclude_finance_and_cash():
     tools = EXPECTED_TOOLS_BY_SCOPE["employee"]
 
     assert "get_ops_agent_manifest" in tools
-    assert "get_inventory_snapshot" in tools
-    assert "get_channel_velocity" in tools
-    assert "get_sales_summary" in tools
-    assert "get_discord_sales_summary" in tools
     assert "get_tiktok_product_sales" in tools
     assert "get_shopify_product_sales" in tools
     assert "get_price_lookup" in tools
-    assert "get_market_trend_lookup" in tools
-    assert "get_web_search" in tools
+    # Storewide numbers, comps and web search are manager/admin only.
+    assert "get_inventory_snapshot" not in tools
+    assert "get_channel_velocity" not in tools
+    assert "get_sales_summary" not in tools
+    assert "get_discord_sales_summary" not in tools
+    assert "get_market_trend_lookup" not in tools
+    assert "get_web_search" not in tools
     assert "get_cash_snapshot" not in tools
     assert "get_loan_and_payback_snapshot" not in tools
     assert "evaluate_inventory_buy" not in tools

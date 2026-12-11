@@ -18,6 +18,10 @@ def test_prompt_coverage_confirms_core_ops_questions_have_tools():
     assert "get_market_trend_lookup" in cases["price_and_market_trend"]["available_tools"]
     assert cases["owner_employee_clock_status"]["scope"] == "owner"
     assert "get_employee_clock_status" in cases["owner_employee_clock_status"]["available_tools"]
+    assert cases["price_and_market_trend"]["scope"] == "manager"
+    assert cases["employee_price_check"]["status"] == "pass"
+    assert cases["employee_storewide_numbers_are_manager_only"]["status"] == "pass"
+    assert "get_sales_summary" in cases["employee_storewide_numbers_are_manager_only"]["forbidden_tools_absent"]
     assert cases["partner_buy_decision"]["scope"] == "partner"
     assert "get_cash_snapshot" in cases["partner_buy_decision"]["forbidden_tools_absent"]
 

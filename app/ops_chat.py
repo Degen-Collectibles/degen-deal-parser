@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime, timezone
 import json
+import logging
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .ops_agent import MAX_HISTORY_DAYS
 from .ops_mcp import (
@@ -11,6 +14,9 @@ from .ops_mcp import (
     _bounded_days,
     _normalize_scope,
 )
+
+logger = logging.getLogger(__name__)
+SHOP_TZ = ZoneInfo("America/Los_Angeles")
 
 
 DEGEN_OPS_CHAT_SYSTEM_PROMPT = """You are the Degen Ops Agent for Degen Collectibles.
@@ -564,6 +570,7 @@ class DegenOpsChatToolRunner:
                 product_query=payload.get("product_query", ""),
                 days=payload.get("days", 7),
                 limit=payload.get("limit", 25),
+                audience_scope=self.scope,
             )
         if name == "get_loan_and_payback_snapshot":
             return self.harness.get_loan_and_payback_snapshot(days=payload.get("days", 90))
@@ -743,6 +750,7 @@ def run_chat_turn(
     max_tool_rounds: int = 4,
     tool_schemas: list[dict[str, Any]] | None = None,
     finish_on_last_round: bool = False,
+    tool_error_fallback: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     if tool_schemas is None:
         tool_schemas = tool_schemas_for_scope(runner.scope)
@@ -765,7 +773,17 @@ def run_chat_turn(
         working_messages.append(_assistant_message_for_history(message, tool_calls))
         for index, tool_call in enumerate(tool_calls):
             tool_name = _tool_call_name(tool_call)
-            tool_result = runner.call_tool(tool_name, _loads_args(_tool_call_arguments(tool_call)))
+            try:
+                tool_result = runner.call_tool(tool_name, _loads_args(_tool_call_arguments(tool_call)))
+            except Exception as exc:
+                if not tool_error_fallback:
+                    raise
+                # Let the model say this lookup failed instead of failing the whole answer.
+                logger.warning("Degen Ops tool %s failed: %s", tool_name, type(exc).__name__)
+                tool_result = {
+                    "error": f"The {tool_name} lookup failed ({type(exc).__name__}). Say this data is unavailable right now.",
+                    "read_only": True,
+                }
             working_messages.append(
                 {
                     "role": "tool",
@@ -778,5 +796,15 @@ def run_chat_turn(
     raise RuntimeError(f"Model exceeded {max_tool_rounds} tool rounds without a final answer.")
 
 
-def initial_chat_messages(system_prompt: str | None = None) -> list[dict[str, str]]:
-    return [{"role": "system", "content": system_prompt or DEGEN_OPS_CHAT_SYSTEM_PROMPT}]
+def current_time_context(now: datetime | None = None) -> str:
+    current = (now or datetime.now(timezone.utc)).astimezone(SHOP_TZ)
+    return (
+        f"Current shop time (Pacific): {current.strftime('%A %Y-%m-%d %H:%M %Z')}. "
+        "Sales tool windows are Pacific calendar days: days=1 means today since midnight Pacific, "
+        "days=7 means today plus the previous six days."
+    )
+
+
+def initial_chat_messages(system_prompt: str | None = None, *, now: datetime | None = None) -> list[dict[str, str]]:
+    prompt = system_prompt or DEGEN_OPS_CHAT_SYSTEM_PROMPT
+    return [{"role": "system", "content": f"{prompt}\n\n{current_time_context(now)}"}]

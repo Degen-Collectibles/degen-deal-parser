@@ -13,19 +13,11 @@ def test_readiness_report_confirms_scoped_read_only_code_and_flags_live_data_dec
     assert "live_data_access_topology" in report["required_decisions"]
     assert "partner_scope_finance_visibility" not in report["required_decisions"]
     assert report["scopes"]["employee"]["tools"] == [
-        "get_channel_velocity",
-        "get_discord_sales_summary",
-        "get_inventory_snapshot",
-        "get_market_trend_lookup",
         "get_ops_agent_manifest",
         "get_ops_memory",
         "get_price_lookup",
-        "get_sales_summary",
         "get_shopify_product_sales",
-        "get_shopify_top_products",
         "get_tiktok_product_sales",
-        "get_tiktok_top_products",
-        "get_web_search",
     ]
     assert "get_cash_snapshot" not in report["scopes"]["employee"]["tools"]
     assert "evaluate_inventory_buy" not in report["scopes"]["employee"]["tools"]
