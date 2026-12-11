@@ -1,0 +1,364 @@
+"""Read-only customer rewards web app (/rewards/app).
+
+Identity comes exclusively from Shopify's Customer Account API (PKCE OAuth).
+Separate trusted-IP anonymous throttling prevents unauthenticated callers from
+starving authenticated customers.
+"""
+import base64
+import hashlib
+import json
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from sqlalchemy.exc import SQLAlchemyError
+
+from ..loyalty import customer_account, member_codes
+from ..loyalty.config import policy_from_settings
+from ..loyalty.queries import ledger_snapshot
+from ..loyalty.redemption import Redemptions
+from ..loyalty.reward_policy import Reward, redemption_gates
+from ..loyalty.schema import schema_ready
+from ..loyalty.service import Store
+from ..loyalty.wallet import gates as wallet_gates, platforms, qr_png
+from ..rate_limit import _client_ip
+from .loyalty_pos import ReadBudget
+
+ROOT = '/rewards/app'
+FLOW = '__Host-degen-rewards-flow'
+SESSION = '__Host-degen-rewards-session'
+QUERY = 'query RewardsIdentity { customer { id } }'
+DISCOVERY_TTL_SECONDS = 300
+HEADERS = {
+    'Cache-Control': 'private, no-store',
+    # same-origin is required so browsers send a real Origin header on same-origin
+    # form POSTs (no-referrer causes browsers to emit Origin: null).
+    'Referrer-Policy': 'same-origin',
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': (
+        "default-src 'none'; style-src 'self'; img-src 'self'; "
+        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+}
+views = Environment(
+    loader=FileSystemLoader(Path(__file__).resolve().parents[1] / 'templates'),
+    autoescape=select_autoescape(),
+)
+
+
+def reward_choices(balance):
+    return [
+        {
+            'points': r.points,
+            'dollars': r.discount_cents // 100,
+            'minimum': r.minimum_cents // 100,
+            'remaining': max(0, r.points - balance),
+        }
+        for r in Reward.approved()
+    ]
+
+
+def build_router(engine, settings):
+    router = APIRouter(prefix=ROOT)
+    anon_budget = ReadBudget()
+    member_budget = ReadBudget()
+    discovery_cache = {}
+    discovery_lock = threading.Lock()
+
+    def cipher():
+        if customer_account.gates(settings):
+            return None
+        return Fernet(settings.loyalty_customer_session_key.get_secret_value().encode())
+
+    def allow_anon(request: Request):
+        if not anon_budget.allow(settings.loyalty_pos_total_requests):
+            return False
+        per_ip = min(30, settings.loyalty_pos_session_requests)
+        return anon_budget.allow(per_ip, 'ip:' + _client_ip(request))
+
+    def allow_member(customer: str):
+        return member_budget.allow(settings.loyalty_pos_session_requests, 'member:' + customer)
+
+    def read_cookie(request: Request, key: Fernet, name: str, ttl: int):
+        raw = request.cookies.get(name, '')
+        if not raw or len(raw) > 4096:
+            return {}
+        try:
+            data = json.loads(key.decrypt(raw.encode(), ttl=ttl))
+            if (data.get('use') == name and data.get('shop') == settings.loyalty_shop_domain
+                    and data['expires_at'] > time.time()):
+                return data
+        except (InvalidToken, KeyError, TypeError, ValueError):
+            pass
+        return {}
+
+    def set_cookie(response: Response, key: Fernet, name: str, ttl: int, **fields):
+        value = key.encrypt(json.dumps(dict(
+            use=name,
+            shop=settings.loyalty_shop_domain,
+            expires_at=time.time() + ttl,
+            **fields,
+        )).encode())
+        response.set_cookie(name, value.decode(), max_age=ttl, secure=True, httponly=True, samesite='lax')
+
+    def valid_origin(request: Request):
+        return request.headers.get('origin') == settings.loyalty_card_base_url
+
+    def capabilities(*, redemption_ready=None):
+        can_redeem = not bool(redemption_gates(settings))
+        if redemption_ready is not None:
+            can_redeem = can_redeem and bool(redemption_ready)
+        return {
+            'redemption_available': can_redeem,
+            'earning_paused': not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled),
+            'wallet_available': not wallet_gates(settings) and bool(platforms(settings)),
+            'scan_available': not member_codes.gates(settings),
+        }
+
+    def page(status=200, **context):
+        redemption_ready = context.pop('redemption_ready', None)
+        caps = capabilities(redemption_ready=redemption_ready)
+        caps.update(context)
+        return HTMLResponse(
+            views.get_template('rewards_customer.html').render(**caps),
+            status_code=status,
+            headers=HEADERS,
+        )
+
+    def redirect(url: str):
+        return RedirectResponse(url, status_code=303, headers=HEADERS)
+
+    def unavailable():
+        return page(503, error='Rewards are temporarily unavailable. Please check again or ask at the register.')
+
+    def too_many():
+        return page(429, error='Too many requests. Please wait a minute and try again.')
+
+    def callback_url():
+        return settings.loyalty_card_base_url + ROOT + '/callback'
+
+    def discovery(client: httpx.Client, path: str, field: str):
+        cache_key = (settings.loyalty_shop_domain, path)
+        now = time.monotonic()
+        with discovery_lock:
+            cached = discovery_cache.get(cache_key)
+            if cached and cached[0] > now:
+                doc = cached[1]
+            else:
+                doc = None
+        if doc is None:
+            result = client.get(f'https://{settings.loyalty_shop_domain}/.well-known/{path}')
+            result.raise_for_status()
+            doc = result.json()
+            if not isinstance(doc, dict):
+                raise ValueError('invalid discovery document')
+            with discovery_lock:
+                discovery_cache[cache_key] = (now + DISCOVERY_TTL_SECONDS, doc)
+        url = doc[field]
+        if not isinstance(url, str) or urlsplit(url).scheme != 'https':
+            raise ValueError('invalid discovery endpoint')
+        return url
+
+    def identify(client: httpx.Client, access_token: str):
+        endpoint = discovery(client, 'customer-account-api', 'graphql_api')
+        identity = client.post(endpoint, headers={'Authorization': access_token}, json={'query': QUERY})
+        identity.raise_for_status()
+        gid = identity.json()['data']['customer']['id']
+        match = re.fullmatch(r'gid://shopify/Customer/([1-9][0-9]{0,15})', gid)
+        if not match:
+            raise ValueError('missing customer')
+        return match[1]
+
+    def dashboard(customer: str):
+        shop = settings.loyalty_shop_domain
+        snapshot, _ = ledger_snapshot(engine, shop, customer)
+        snapshot.pop('customer_id')
+        redemptions = Redemptions(Store(engine), policy_getter=lambda: policy_from_settings(settings))
+        overview = redemptions.overview(shop, customer)
+        snapshot['available_points'] = overview['available_points']
+        snapshot['reserved_points'] = overview['reserved_points']
+        snapshot['needs_review'] |= overview['needs_review']
+        redemption_ready = not bool(redemption_gates(settings)) and redemptions.issuance_ready(shop)
+        signup = urlsplit(settings.loyalty_allocation_signup_url)
+        signup_url = signup.geturl() if signup.scheme == 'https' and signup.netloc in (
+            'degencollectibles.com', 'www.degencollectibles.com', shop) else None
+        return {
+            'snapshot': snapshot,
+            'announcements': settings.loyalty_customer_announcements,
+            'signup_url': signup_url,
+            'choices': reward_choices(overview['available_points']),
+            'redemption_ready': redemption_ready,
+        }
+
+    @router.get('/')
+    def home(request: Request):
+        key = cipher()
+        if key is None:
+            return unavailable()
+        customer = read_cookie(request, key, SESSION, 3600).get('customer')
+        if not customer:
+            return page(choices=reward_choices(0))
+        if not allow_member(customer):
+            return too_many()
+        if not schema_ready(engine, include_customer=True):
+            return unavailable()
+        try:
+            if customer_account.is_closed(engine, settings.loyalty_shop_domain, customer):
+                return page(
+                    410,
+                    closed_account=True,
+                    error='This rewards web account is closed. Reopen access below or ask at the register.',
+                )
+            return page(**dashboard(customer))
+        except (SQLAlchemyError, ValueError):
+            return unavailable()
+
+    @router.get('/login')
+    def login(request: Request):
+        key = cipher()
+        if key is None:
+            return unavailable()
+        if not allow_anon(request):
+            return too_many()
+        state = secrets.token_urlsafe(32)
+        verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+        try:
+            with httpx.Client(timeout=8) as client:
+                endpoint = discovery(client, 'openid-configuration', 'authorization_endpoint')
+        except (httpx.HTTPError, KeyError, ValueError):
+            return unavailable()
+        args = {
+            'client_id': settings.loyalty_customer_client_id,
+            'response_type': 'code',
+            'redirect_uri': callback_url(),
+            'scope': 'openid customer-account-api:full',
+            'state': state,
+            'code_challenge': challenge,
+            'code_challenge_method': 'S256',
+            'prompt': 'login',
+        }
+        response = redirect(endpoint + '?' + urlencode(args))
+        set_cookie(response, key, FLOW, 600, state=state, verifier=verifier)
+        return response
+
+    @router.get('/callback')
+    def callback(request: Request, state: str = '', code: str = ''):
+        key = cipher()
+        if key is None:
+            return unavailable()
+        if not allow_anon(request):
+            return too_many()
+        flow = read_cookie(request, key, FLOW, 600)
+        if (not code or len(code) > 4096 or not flow or not state.isascii()
+                or not secrets.compare_digest(flow['state'], state)):
+            return page(401, error='Sign-in expired. Please sign in again.', retry=True)
+        try:
+            with httpx.Client(timeout=8) as client:
+                endpoint = discovery(client, 'openid-configuration', 'token_endpoint')
+                token = client.post(endpoint, data={
+                    'grant_type': 'authorization_code',
+                    'code': code,
+                    'client_id': settings.loyalty_customer_client_id,
+                    'code_verifier': flow['verifier'],
+                    'redirect_uri': callback_url(),
+                })
+                token.raise_for_status()
+                auth = token.json()
+                customer = identify(client, auth['access_token'])
+                age = min(3600, int(auth['expires_in']))
+                if age <= 0:
+                    raise ValueError('expired')
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return page(401, error='We could not complete sign-in. Try again.', retry=True)
+        response = redirect(ROOT + '/')
+        set_cookie(response, key, SESSION, age, customer=customer)
+        response.delete_cookie(FLOW, secure=True, httponly=True)
+        return response
+
+    @router.get('/card.png')
+    def card(request: Request):
+        key = cipher()
+        customer = read_cookie(request, key, SESSION, 3600).get('customer') if key else None
+        if not customer or member_codes.gates(settings):
+            return Response(status_code=403, headers=HEADERS)
+        if not allow_member(customer):
+            return Response(status_code=429, headers=HEADERS)
+        if not schema_ready(engine, include_customer=True):
+            return Response(status_code=503, headers=HEADERS)
+        try:
+            code = customer_account.issue_member_code_if_open(
+                engine, settings, settings.loyalty_shop_domain, customer
+            )
+            if code is None:
+                return Response(status_code=403, headers=HEADERS)
+            return Response(qr_png(code), media_type='image/png', headers=HEADERS)
+        except (OSError, SQLAlchemyError, ValueError):
+            return Response(status_code=503, headers=HEADERS)
+
+    @router.post('/logout')
+    def logout(request: Request):
+        key = cipher()
+        if key is None:
+            return unavailable()
+        if not valid_origin(request):
+            return Response(status_code=403, headers=HEADERS)
+        response = redirect(ROOT + '/')
+        response.delete_cookie(SESSION, secure=True, httponly=True)
+        response.delete_cookie(FLOW, secure=True, httponly=True)
+        return response
+
+    @router.post('/delete')
+    def delete_account(request: Request):
+        key = cipher()
+        if key is None:
+            return unavailable()
+        if not valid_origin(request):
+            return Response(status_code=403, headers=HEADERS)
+        customer = read_cookie(request, key, SESSION, 3600).get('customer')
+        if not customer:
+            return Response(status_code=401, headers=HEADERS)
+        if not allow_member(customer):
+            return too_many()
+        if not schema_ready(engine, include_customer=True):
+            return unavailable()
+        try:
+            customer_account.close_account(engine, settings.loyalty_shop_domain, customer)
+        except (SQLAlchemyError, ValueError):
+            return unavailable()
+        response = page(
+            error='Your rewards web account is closed and your member QR code and wallet cards have been revoked.',
+        )
+        response.delete_cookie(SESSION, secure=True, httponly=True)
+        return response
+
+    @router.post('/reopen')
+    def reopen_account(request: Request):
+        key = cipher()
+        if key is None:
+            return unavailable()
+        if not valid_origin(request):
+            return Response(status_code=403, headers=HEADERS)
+        customer = read_cookie(request, key, SESSION, 3600).get('customer')
+        if not customer:
+            return Response(status_code=401, headers=HEADERS)
+        if not allow_member(customer):
+            return too_many()
+        if not schema_ready(engine, include_customer=True):
+            return unavailable()
+        try:
+            customer_account.reopen_account(engine, settings.loyalty_shop_domain, customer)
+        except (SQLAlchemyError, ValueError):
+            return unavailable()
+        return redirect(ROOT + '/')
+
+    return router

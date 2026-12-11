@@ -107,17 +107,26 @@ def issue(engine, settings, shop, customer):
     raise MemberCodeError('member_code_busy')
 
 
+def revoke_in_session(session, shop, customer):
+    """Revoke the customer's active code as part of the caller's transaction."""
+    gid = _customer(customer)
+    if session.get_bind().dialect.name == 'postgresql':
+        session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, gid)})
+    row = _current(session, shop, gid)
+    if not row or row.revoked_at is not None:
+        return False
+    row.revoked_at = now_utc()
+    session.add(row)
+    return True
+
+
 def revoke(engine, shop, customer):
     """Revoke the customer's active code. Returns True when one was revoked."""
-    gid = _customer(customer)
     with Session(engine) as session:
-        row = _current(session, shop, gid)
-        if not row or row.revoked_at is not None:
-            return False
-        row.revoked_at = now_utc()
-        session.add(row)
-        session.commit()
-        return True
+        changed = revoke_in_session(session, shop, customer)
+        if changed:
+            session.commit()
+        return changed
 
 
 def resolve(engine, settings, shop, code):
