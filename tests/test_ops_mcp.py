@@ -1958,8 +1958,10 @@ def test_tiktok_top_products_counts_completed_orders_with_blank_financial_status
         session.commit()
 
         harness = DegenOpsMcpHarness(session_factory=lambda: session)
-        top = harness.get_tiktok_top_products(days=1, limit=5, sort_by="quantity")
-        sales = harness.get_tiktok_product_sales(product_query="151 booster pack", days=1)
+        # A 7-day window keeps this test independent of the Pacific clock
+        # (an order from an hour ago can be "yesterday" just after midnight).
+        top = harness.get_tiktok_top_products(days=7, limit=5, sort_by="quantity")
+        sales = harness.get_tiktok_product_sales(product_query="151 booster pack", days=7)
 
     # Top sellers and product sales follow the same TikTok paid rule (either status field).
     assert [product["title"] for product in top["products"]] == ["Pokemon 151 Booster Pack"]
