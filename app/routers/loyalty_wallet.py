@@ -6,11 +6,12 @@ no session; the unguessable single-use link is the only credential, and
 neither response contains anything about the customer.
 """
 import asyncio
+import html
 import logging
 import re
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty.pos_auth import AuthenticationRequired, POSAccess
@@ -26,7 +27,7 @@ PAGE_PATH = '/rewards/card/{token}'
 STATUS = {'wallet_enrollment_unavailable': 503, 'rate_limited': 429, 'invalid_origin': 403, 'request_too_large': 431}
 PUBLIC_HEADERS = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow',
                   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
-                  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://pay.google.com; base-uri 'none'; frame-ancestors 'none'"}
+                  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}
 
 PAGE = '''<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -38,7 +39,7 @@ body{{margin:0;font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-seri
 main{{max-width:28rem;margin:0 auto;padding:3rem 1.25rem}}
 h1{{font-size:1.6rem;margin:0 0 .75rem}}
 p{{margin:0 0 1rem;color:#cfcfcf}}
-button{{display:block;width:100%;margin:0 0 .75rem;padding:.9rem 1rem;border:0;border-radius:.6rem;background:#f4f4f4;color:#111;font:inherit;font-weight:600}}
+button,a.button{{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;margin:0 0 .75rem;padding:.9rem 1rem;border:0;border-radius:.6rem;background:#f4f4f4;color:#111;font:inherit;font-weight:600}}
 </style></head><body><main>
 <h1>Degen Rewards</h1>
 {body}
@@ -46,6 +47,8 @@ button{{display:block;width:100%;margin:0 0 .75rem;padding:.9rem 1rem;border:0;b
 EXPIRED = '<p>This link has expired or was already used.</p><p>Ask a team member at the register for a new code.</p>'
 FAILED = ('<p>The card could not be made. Try this link again in a moment.</p>'
           '<form method="post"><button type="submit">Try again</button></form>')
+GOOGLE_READY = ('<p>Your Google Wallet card is ready. Tap below to save it to your phone.</p>'
+                '<a class="button" href="{url}" rel="noopener noreferrer">Open in Google Wallet</a>')
 NOT_YET = '<p>Phone wallet cards are not available yet.</p><p>Ask the cashier to attach your profile before you pay.</p>'
 LABELS = {'apple': 'Add to Apple Wallet', 'google': 'Add to Google Wallet'}
 
@@ -184,7 +187,11 @@ def build_router(engine, settings):
             return page(FAILED, 503)
         if not target:
             return page(EXPIRED, 404)
-        return RedirectResponse(target, status_code=303, headers=PUBLIC_HEADERS)
+        # Render a same-origin handoff link instead of a 303 redirect from a
+        # <form> POST: Chromium enforces CSP form-action across redirect hops
+        # (including Google's pay.google.com -> accounts/wallet.google.com),
+        # and a direct <a> tap reliably triggers Android Google Wallet App Links.
+        return page(GOOGLE_READY.format(url=html.escape(target, quote=True)))
 
     @router.get(PAGE_PATH + '/qr.png', include_in_schema=False)
     async def qr(token: str):
