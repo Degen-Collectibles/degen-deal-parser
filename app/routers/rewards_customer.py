@@ -23,6 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty import customer_account, member_codes
 from ..loyalty.config import policy_from_settings
+from ..loyalty.levels import LEVELS, customer_level
 from ..loyalty.queries import ledger_snapshot
 from ..loyalty.redemption import Redemptions
 from ..loyalty.reward_policy import Reward, redemption_gates
@@ -122,6 +123,8 @@ def build_router(engine, settings):
             'earning_paused': not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled),
             'wallet_available': not wallet_gates(settings) and bool(platforms(settings)),
             'scan_available': not member_codes.gates(settings),
+            'levels_enabled': bool(getattr(settings, 'loyalty_levels_enabled', False)),
+            'levels': LEVELS,
         }
 
     def page(status=200, **context):
@@ -191,13 +194,16 @@ def build_router(engine, settings):
         signup = urlsplit(settings.loyalty_allocation_signup_url)
         signup_url = signup.geturl() if signup.scheme == 'https' and signup.netloc in (
             'degencollectibles.com', 'www.degencollectibles.com', shop) else None
-        return {
+        result = {
             'snapshot': snapshot,
             'announcements': settings.loyalty_customer_announcements,
             'signup_url': signup_url,
             'choices': reward_choices(overview['available_points']),
             'redemption_ready': redemption_ready,
         }
+        if getattr(settings, 'loyalty_levels_enabled', False):
+            result['level'] = customer_level(engine, shop, customer)
+        return result
 
     @router.get('/')
     def home(request: Request):

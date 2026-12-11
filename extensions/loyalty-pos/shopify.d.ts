@@ -74,3 +74,12 @@ declare module './src/MemberScan.tsx' {
   const shopify: import('@shopify/ui-extensions/pos.home.modal.render').Api;
   const globalThis: { shopify: typeof shopify };
 }
+
+//@ts-ignore
+declare module './src/LevelDiscount.tsx' {
+  const shopify:
+    | import('@shopify/ui-extensions/pos.customer-details.block.render').Api
+    | import('@shopify/ui-extensions/pos.customer-details.action.render').Api
+    | import('@shopify/ui-extensions/pos.cart.line-item-details.action.render').Api;
+  const globalThis: { shopify: typeof shopify };
+}
