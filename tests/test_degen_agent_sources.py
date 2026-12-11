@@ -148,3 +148,22 @@ def test_grant_operator_preview_approve_revoke(monkeypatch, capsys):
         audits = db.exec(select(AuditLog).order_by(AuditLog.id)).all()
         assert [a.action for a in audits] == ["agent.share.approve","agent.share.revoke"]
         assert all("synthetic store buy" not in a.details_json for a in audits)
+
+
+def test_inventory_is_shop_data_not_a_private_lookup():
+    from app.models import InventoryItem, RolePermission, User
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[m.__table__ for m in (User, RolePermission, InventoryItem)])
+    with Session(engine) as db:
+        db.add(User(id=7, username="manager", password_hash="x", role="manager"))
+        db.add(RolePermission(role="manager", resource_key="ops.inventory.view", is_allowed=True))
+        db.add(InventoryItem(barcode="DGN-1", item_type="sealed", game="Pokemon", card_name="Prismatic Evolutions Booster Box",
+                             sealed_product_kind="Booster Box", quantity=2, list_price=289.99, cost_basis=200, location=" "))
+        db.commit()
+        tool = ShopTools(db, user_id=7)
+        found = tool.call_tool("inventory", {"query": "booster boxes"})
+        assert found["items"][0]["sticker_price"] == 289.99 and found["items"][0]["location"] == "Ungrouped"
+        assert "200" not in json.dumps(found)
+        # Looking up stock keeps the answer and its arguments, and still allows a draft.
+        assert not tool.private_lookup
+        assert "error" not in tool.call_tool("prepare_draft", {"product_name": "Prismatic Evolutions Booster Box"})

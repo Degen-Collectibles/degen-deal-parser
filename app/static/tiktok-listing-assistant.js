@@ -79,14 +79,29 @@
     }
     return result;
   }
+  // Chat controls (data-chat) belong to the chat's own request, so a listing step
+  // never locks the chat and a pending answer never locks the listing editor.
+  const editorButtons = () => document.querySelectorAll('button:not([data-chat])');
   async function task(fn) {
     if (busy) return;
     busy = true; $('image-recovery').hidden = true; notice('Working…');
     lockState();
-    document.querySelectorAll('button').forEach(b => b.disabled = true);
+    editorButtons().forEach(b => b.disabled = true);
     try { await fn(); notice(''); }
     catch (error) { notice(error.message, true); }
-    finally { busy = false; document.querySelectorAll('button').forEach(b => b.disabled = false); lockState(); }
+    finally { busy = false; editorButtons().forEach(b => b.disabled = false); lockState(); }
+  }
+  let chatBusy = false;
+  function syncChatControls() {
+    document.querySelectorAll('#assistant-form [data-chat], #chat-starters [data-chat], #chat-recent-list [data-chat], #chat-retry')
+      .forEach(b => b.disabled = chatBusy);
+  }
+  async function chatTask(fn) {
+    if (chatBusy) return;
+    chatBusy = true; syncChatControls(); notice('Working…');
+    try { await fn(); notice(''); }
+    catch (error) { notice(error.message, true); }
+    finally { chatBusy = false; syncChatControls(); }
   }
   const path = suffix => '/drafts/' + draft.id + suffix;
   function fields() {
@@ -526,7 +541,8 @@
   }
   const conversationKey = 'degen-shop-chat-' + config.userId;
   const app = document.querySelector('.listing-app');
-  let conversation, chatVersion = 0, retryTurn = null;
+  let conversation, chatVersion = 0, retryTurn = null, resumeRecent = false;
+  const RESUME_WINDOW_MS = 2 * 60 * 60 * 1000;
   function fitComposer() {
     const input = $('assistant-message');
     input.style.height = 'auto';
@@ -582,15 +598,44 @@
     $('assistant-log').append(turn);
     return turn;
   }
-  function newConversation() {
-    conversation = crypto.randomUUID();
-    sessionStorage.setItem(conversationKey, conversation);
+  // The server keeps each conversation. This tab only remembers which one is open.
+  function openConversation(id) {
+    conversation = id;
+    sessionStorage.setItem(conversationKey, id);
     chatVersion = 0;
     retryTurn = null;
+    $('chat-retry-row').hidden = true;
+  }
+  function newConversation() {
+    openConversation(crypto.randomUUID());
     $('chat-empty').hidden = false;
     $('assistant-message').value = '';
     $('assistant-log').replaceChildren();
     fitComposer();
+  }
+  async function loadRecentChats() {
+    let listed = [];
+    try { listed = (await api('/chat')).conversations || []; }
+    catch (error) { return listed; }  // The list is a convenience; the chat still works without it.
+    const buttons = listed.filter(item => item.conversation !== conversation).slice(0, 5).map(item => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.chat = '';
+      button.textContent = item.title;
+      button.title = item.title;
+      button.onclick = () => chatTask(async () => {
+        const state = await api('/chat/' + encodeURIComponent(item.conversation));
+        openConversation(item.conversation);
+        renderChat(state);
+        loadRecentChats();
+        focusChat();
+      });
+      return button;
+    });
+    $('chat-recent-list').replaceChildren(...buttons);
+    $('chat-recent').hidden = !buttons.length;
+    syncChatControls();
+    return listed;
   }
   function renderChat(state) {
     $('chat-empty').hidden = state.turns.length > 0;
@@ -635,36 +680,54 @@
     scrollToTurn($('assistant-log').lastElementChild);
   }
   async function askManager(message) {
-    const input = $('assistant-message');
-    if (retryTurn?.message !== message) {
-      retryTurn = {conversation, version: chatVersion, request_id: crypto.randomUUID(), message};
+    const input = $('assistant-message'), asked = conversation;
+    if (retryTurn?.message !== message || retryTurn.conversation !== asked) {
+      retryTurn = {conversation: asked, version: chatVersion, request_id: crypto.randomUUID(), message};
     }
+    const turn = retryTurn;
+    $('chat-retry-row').hidden = true;
     $('chat-empty').hidden = true;
     $('assistant-log').querySelector('.is-pending')?.remove();
     const pending = addTurn(message);
     pending.classList.add('is-pending');
     scrollToTurn(pending);
+    let state;
     try {
-      renderChat(await api('/chat', retryTurn));
-      retryTurn = null;
+      state = await api('/chat', turn);
     } catch (error) {
+      if (conversation !== asked) return;  // Another chat is open now; leave it alone.
+      // Show the saved conversation again. If that also fails, keep the first error.
+      let saved = null;
+      try { saved = await api('/chat/' + asked); } catch (recoveryError) { saved = null; }
+      if (conversation !== asked) return;
+      if (saved) {
+        renderChat(saved);
+        if (saved.last_request === turn.request_id) {
+          // The answer finished after all.
+          input.value = '';
+          fitComposer();
+          retryTurn = null;
+          loadRecentChats();
+          return;
+        }
+        if (saved.version !== turn.version) retryTurn = null;
+      } else {
+        pending.remove();
+        $('chat-empty').hidden = $('assistant-log').childElementCount > 0;
+      }
       input.value = message;
       fitComposer();
-      const state = await api('/chat/' + conversation);
-      renderChat(state);
-      if (state.last_request === retryTurn.request_id) {
-        input.value = '';
-        fitComposer();
-        retryTurn = null;
-        return;
-      }
-      if (state.version !== retryTurn.version) retryTurn = null;
+      $('chat-retry-row').hidden = false;
       throw error;
     }
+    if (retryTurn === turn) retryTurn = null;
+    if (conversation === asked) renderChat(state);
+    loadRecentChats();
   }
   if (config.managerChat) {
     const plainClick = event => !(event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
-    $('chat-new').onclick = () => { newConversation(); notice(''); showView('agent'); focusChat(); };
+    $('chat-new').onclick = () => { newConversation(); notice(''); showView('agent'); loadRecentChats(); focusChat(); };
+    $('chat-retry').onclick = () => { if ($('assistant-message').value.trim()) assistantForm.requestSubmit(); };
     for (const link of document.querySelectorAll('.agent-views a')) {
       link.onclick = event => { if (plainClick(event)) { event.preventDefault(); showView(link.dataset.view); } };
     }
@@ -689,6 +752,7 @@
       fitViewport();
     }
     conversation = sessionStorage.getItem(conversationKey);
+    resumeRecent = !conversation;
     if (!conversation) newConversation();
     const query = new URLSearchParams(location.search);
     showView(query.get('draft') || query.get('view') === 'drafts' ? 'drafts' : 'agent');
@@ -702,11 +766,11 @@
   if (assistantForm) assistantForm.onsubmit = event => {
     event.preventDefault();
     const input = $('assistant-message'), message = input.value.trim();
-    if (!message || busy) return;
+    if (!message || (config.managerChat ? chatBusy : busy)) return;
     input.value = '';
     if (config.managerChat) {
       fitComposer();
-      task(() => askManager(message));
+      chatTask(() => askManager(message));
       // Clicking Send disables the button; return desktop focus to the composer.
       if (event.submitter && matchMedia('(pointer: fine)').matches) input.focus();
     }
@@ -715,6 +779,12 @@
   task(async () => {
     let historyError;
     if (config.managerChat) {
+      // A new tab picks up the chat from the last couple of hours instead of starting blank.
+      const recent = (await loadRecentChats())[0];
+      if (resumeRecent && recent && Date.now() - Date.parse(recent.updated) < RESUME_WINDOW_MS) {
+        openConversation(recent.conversation);
+        loadRecentChats();
+      }
       try { renderChat(await api('/chat/' + conversation)); }
       catch (error) { historyError = error; }
     }

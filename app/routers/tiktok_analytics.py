@@ -14,6 +14,7 @@ from typing import Any, Optional
 import httpx
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse
+from sqlalchemy import or_
 from sqlmodel import Session, select
 
 import time
@@ -54,11 +55,26 @@ logger = logging.getLogger(__name__)
 # Helpers (only used by the routes in this file)
 # ---------------------------------------------------------------------------
 
-def _enrich_orders_for_range(session: Session, start_utc: datetime, end_utc: Optional[datetime]) -> dict:
-    """Compute top sellers, top buyers, refund rate, and AOV from local orders in [start, end]."""
+def tiktok_shop_order_filter(shop_ids):
+    """Orders from these shops, plus older rows that never recorded a shop."""
+    return or_(TikTokOrder.shop_id.in_(sorted(shop_ids)), TikTokOrder.shop_id.is_(None), TikTokOrder.shop_id == "")
+
+
+def _enrich_orders_for_range(
+    session: Session,
+    start_utc: datetime,
+    end_utc: Optional[datetime],
+    shop_ids: Optional[set[str]] = None,
+) -> dict:
+    """Compute top sellers, top buyers, refund rate, and AOV from local orders in [start, end].
+
+    With ``shop_ids``, orders recorded against another shop are left out.
+    """
     q = select(TikTokOrder).where(TikTokOrder.created_at >= start_utc)
     if end_utc is not None:
         q = q.where(TikTokOrder.created_at <= end_utc)
+    if shop_ids:
+        q = q.where(tiktok_shop_order_filter(shop_ids))
     rows = session.exec(q).all()
 
     gmv = 0.0

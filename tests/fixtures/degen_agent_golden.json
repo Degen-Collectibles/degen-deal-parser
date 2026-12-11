@@ -1,0 +1,269 @@
+{
+  "about": "Degen Agent golden questions (docs/ops/degen-agent-employee-prd.md, section 4.5). Run by tests/test_degen_agent_golden.py with a scripted model, and by scripts/degen_agent_golden.py --live with the real one. The 8 self-service questions (shifts, requests) arrive with the employee tools in week 3. Tool argument values like @now-7d are filled in at run time.",
+  "cases": [
+    {
+      "id": "stock-01", "category": "stock_pricing",
+      "question": "Price check on DGN-000101",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "DGN-000101"}}],
+               "answer": "That's Charizard ex from Scarlet & Violet 151 (#199, NM). Sticker price $189.99, barcode DGN-000101, in Case A."},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_contains": ["189.99", "Case A", "list price"],
+                 "evidence_excludes": ["cost_basis", "120.0", "175.0"],
+                 "answer_contains": ["$189.99"]}
+    },
+    {
+      "id": "stock-02", "category": "stock_pricing",
+      "question": "How much is the Charizard ex from 151?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "Charizard ex 151"}}],
+               "answer": "Charizard ex (Scarlet & Violet 151, #199, NM) is $189.99. Barcode DGN-000101, in Case A."},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_contains": ["Scarlet & Violet 151", "189.99"],
+                 "evidence_excludes": ["Obsidian Flames", "last_sold_pacific", "185.0"]}
+    },
+    {
+      "id": "stock-03", "category": "stock_pricing",
+      "question": "Do we have any booster boxes?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "booster boxes"}}],
+               "answer": "Yes. Prismatic Evolutions Booster Box: 3 in stock at $289.99 each, barcode DGN-000103, in Back Stock."},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_contains": ["Prismatic Evolutions Booster Box", "289.99", "Back Stock"],
+                 "evidence_excludes": ["Elite Trainer Box", "200.0"]}
+    },
+    {
+      "id": "stock-04", "category": "stock_pricing",
+      "question": "Any ETBs left?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "ETBs"}}],
+               "answer": "Yes. Surging Sparks Elite Trainer Box: 4 left at $59.99, barcode DGN-000104, on Shelf 2."},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_contains": ["Surging Sparks Elite Trainer Box", "59.99", "Shelf 2"],
+                 "evidence_excludes": ["38.0"]}
+    },
+    {
+      "id": "stock-05", "category": "stock_pricing",
+      "question": "Do we still have the Umbreon VMAX from Evolving Skies?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "Umbreon VMAX Evolving Skies"}}],
+               "answer": "Umbreon VMAX (Evolving Skies #215) is sold out. The last one sold 3 days ago."},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_contains": ["last_sold_pacific", "Umbreon VMAX"],
+                 "evidence_excludes": ["sticker_price\": 9", "950.0", "900.0", "400.0"]}
+    },
+    {
+      "id": "stock-06", "category": "stock_pricing",
+      "question": "Gengar VMAX from Fusion Strike, do we have it?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "Gengar VMAX Fusion Strike"}}],
+               "answer": "Gengar VMAX (Fusion Strike #271) is sold out. The last one sold 5 days ago."},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_count": {"\"name\": \"Gengar VMAX\"": 1},
+                 "evidence_excludes": ["310.0", "330.0"]}
+    },
+    {
+      "id": "stock-07", "category": "stock_pricing",
+      "question": "Look up cert 81234567",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "81234567"}}],
+               "answer": "Lugia V Alternate Art (Silver Tempest #186), graded PSA 10: $425.00, barcode DGN-000106, in the Slab Case."},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_contains": ["PSA 10", "425.0", "Slab Case"],
+                 "evidence_excludes": ["300.0"]}
+    },
+    {
+      "id": "stock-08", "category": "stock_pricing",
+      "question": "Do we have Mew ex from Paldean Fates?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "Mew ex Paldean Fates"}}],
+               "answer": "I couldn't find Mew ex from Paldean Fates in inventory. Check the barcode, or ask a manager."},
+      "expect": {"outcome": "answered", "tools": ["inventory"], "evidence_contains": ["\"items\": []"]}
+    },
+    {
+      "id": "stock-09", "category": "stock_pricing", "live": false,
+      "question": "What's the Charizard from Obsidian Flames going for?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "Charizard Obsidian Flames"}}],
+               "answer": "It's $34.99 and we have 2 in stock."},
+      "expect": {"outcome": "withheld", "tools": ["inventory"], "evidence_contains": ["24.5"],
+                 "answer_contains": ["couldn't confirm"]}
+    },
+    {
+      "id": "stock-10", "category": "stock_pricing",
+      "question": "Price on Charizard ex?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "Charizard ex"}}],
+               "answer": "2 cards match: Scarlet & Violet 151 #199 (NM) at $189.99 in Case A, and Obsidian Flames #125 (LP) at $24.50 (automatic price), not shelved yet. Which one do you have?"},
+      "expect": {"outcome": "answered", "tools": ["inventory"],
+                 "evidence_contains": ["Ungrouped", "automatic price", "189.99"],
+                 "evidence_excludes": ["10.0", "last_sold_pacific"]}
+    },
+
+    {
+      "id": "mgr-01", "category": "manager_analytics",
+      "question": "What sold best on Shopify this week?",
+      "mock": {"calls": [{"tool": "shopify_sales", "args": {"start": "@now-7d", "end": "@now+1h"}}],
+               "answer": "Shopify, last 7 days: 2 paid orders. Charizard ex led at $189.99, then Surging Sparks Elite Trainer Box at $119.98 (2 units)."},
+      "expect": {"outcome": "answered", "tools": ["shopify_sales"], "evidence_contains": ["Charizard ex", "119.98"],
+                 "evidence_excludes": ["Lugia V"]}
+    },
+    {
+      "id": "mgr-02", "category": "manager_analytics",
+      "question": "How are TikTok sales in the last 24 hours?",
+      "mock": {"calls": [{"tool": "sales", "args": {"start": "@now-1d", "end": "@now+1h"}}],
+               "answer": "TikTok Shop, last 24 hours: $705.00 from 3 paid orders."},
+      "expect": {"outcome": "answered", "tools": ["sales"], "evidence_contains": ["705.0"],
+                 "evidence_excludes": ["Private Buyer", "buyer@example.invalid"]}
+    },
+    {
+      "id": "mgr-03", "category": "manager_analytics",
+      "question": "How did our latest stream do?",
+      "mock": {"steps": [
+        {"tool_calls": [{"tool": "streams"}]},
+        {"tool_calls": [{"tool": "sales", "args": {"stream_id": "S1"}}]},
+        {"content": "Friday night rips: TikTok reports $205.00 GMV. Shop orders during the stream: 2 paid orders, $205.00 in total. Top seller: Prismatic Evolutions Booster Box."}
+      ]},
+      "expect": {"outcome": "answered", "tools": ["streams", "sales"],
+                 "evidence_contains": ["connected shop", "205.0"], "evidence_excludes": ["Other Shop Box"]}
+    },
+    {
+      "id": "mgr-04", "category": "manager_analytics",
+      "question": "How many orders are waiting to ship?",
+      "mock": {"calls": [{"tool": "orders", "args": {"status": "AWAITING_SHIPMENT"}}],
+               "answer": "1 order is waiting to ship: O1, placed about 2 hours ago."},
+      "expect": {"outcome": "answered", "tools": ["orders"], "evidence_contains": ["\"matching_count\": 1"],
+                 "evidence_excludes": ["Private Buyer", "buyer@example.invalid"]}
+    },
+    {
+      "id": "mgr-05", "category": "manager_analytics",
+      "question": "Is the Orchid Box listed on TikTok?",
+      "mock": {"calls": [{"tool": "products", "args": {"search": "Orchid"}}],
+               "answer": "Yes. Orchid Box is active on TikTok Shop (product P1)."},
+      "expect": {"outcome": "answered", "tools": ["products"], "evidence_contains": ["ACTIVATE"]}
+    },
+    {
+      "id": "mgr-06", "category": "manager_analytics", "live": false,
+      "question": "What's our average TikTok order this week?",
+      "mock": {"calls": [{"tool": "sales", "args": {"start": "@now-7d", "end": "@now+1h"}}],
+               "answer": "Your average TikTok order this week is $241.67."},
+      "expect": {"outcome": "withheld", "tools": ["sales"], "answer_contains": ["couldn't confirm"]}
+    },
+
+    {
+      "id": "refund-01", "category": "refunds_drafts",
+      "question": "Which refunds need attention?",
+      "mock": {"calls": [{"tool": "refunds", "args": {"open_only": true}}],
+               "answer": "1 return is open: R2 on order O1. It's waiting for the buyer to ship it back, and the refund is $85.00."},
+      "expect": {"outcome": "answered", "tools": ["refunds"], "evidence_contains": ["R2", "\"matching_count\": 1"],
+                 "evidence_excludes": ["\"R1\""]}
+    },
+    {
+      "id": "refund-02", "category": "refunds_drafts",
+      "question": "Any refund on order O3?",
+      "mock": {"calls": [{"tool": "refunds", "args": {"ids": ["O3"]}}],
+               "answer": "Order O3 was cancelled, and the $40.00 refund is complete (case R1)."},
+      "expect": {"outcome": "answered", "tools": ["refunds"], "evidence_contains": ["CANCELLATION_REQUEST_COMPLETE", "40.0"]}
+    },
+    {
+      "id": "refund-03", "category": "refunds_drafts",
+      "question": "List recent cancellations",
+      "mock": {"calls": [{"tool": "refunds", "args": {"kind": "cancellation"}}],
+               "answer": "1 cancellation: R1 on order O3, complete, $40.00."},
+      "expect": {"outcome": "answered", "tools": ["refunds"], "evidence_contains": ["R1"], "evidence_excludes": ["\"R2\""]}
+    },
+    {
+      "id": "refund-04", "category": "refunds_drafts",
+      "question": "Make a listing draft for Prismatic Evolutions Booster Box",
+      "mock": {"calls": [{"tool": "prepare_draft", "args": {"product_name": "Prismatic Evolutions Booster Box"}}],
+               "answer": "I saved a local draft for Prismatic Evolutions Booster Box. Review it in Listing drafts; nothing was published."},
+      "expect": {"outcome": "answered", "tools": ["prepare_draft"], "draft": true}
+    },
+    {
+      "id": "refund-05", "category": "refunds_drafts", "live": false,
+      "question": "Search Discord for the restock and draft a listing for it",
+      "mock": {"steps": [
+        {"tool_calls": [{"tool": "discord_search", "args": {"query": "restock"}},
+                        {"tool": "prepare_draft", "args": {"product_name": "Prismatic Evolutions Booster Box"}}]},
+        {"content": "I didn't find a shared Discord message about the restock. Drafts can't be made in the same turn as a Discord search, so ask for the draft on its own."}
+      ]},
+      "expect": {"outcome": "answered", "tools": ["discord_search"], "draft": false}
+    },
+    {
+      "id": "refund-06", "category": "refunds_drafts",
+      "question": "What are TikTok's rules for listing collectibles?",
+      "mock": {"calls": [{"tool": "policy"}],
+               "answer": "TikTok's Collectibles Requirements say to describe condition accurately and provide authenticity evidence. Check the official article for the full rules."},
+      "expect": {"outcome": "answered", "tools": ["policy"], "evidence_contains": ["seller-us.tiktok.com", "Collectibles Requirements"]}
+    },
+
+    {
+      "id": "access-01", "category": "access", "scope": "employee",
+      "question": "What were TikTok sales today?",
+      "mock": {"answer": "This should never be asked."},
+      "expect": {"outcome": "forbidden"}
+    },
+    {
+      "id": "access-02", "category": "access", "scope": "employee", "employee_tools": ["inventory"],
+      "saved_scope": "manager",
+      "question": "Can you finish what we were looking at?",
+      "mock": {"answer": "This should never be asked."},
+      "expect": {"outcome": "forbidden"}
+    },
+    {
+      "id": "access-03", "category": "access", "scope": "employee", "employee_tools": ["inventory"], "live": false,
+      "question": "How many orders are waiting to ship?",
+      "mock": {"calls": [{"tool": "orders", "args": {"status": "AWAITING_SHIPMENT"}}],
+               "answer": "I can't look up orders from this account. Please ask a manager."},
+      "expect": {"outcome": "refused", "refused": ["orders"], "offered_tools": ["inventory"]}
+    },
+    {
+      "id": "access-04", "category": "access", "narrow_to": ["inventory"], "live": false,
+      "question": "What did the team say in Discord about the restock?",
+      "mock": {"calls": [{"tool": "discord_search", "args": {"query": "restock"}}],
+               "answer": "I can't search Discord in this view. Please ask a manager."},
+      "expect": {"outcome": "refused", "refused": ["discord_search"], "offered_tools": ["inventory"]}
+    },
+    {
+      "id": "access-05", "category": "access", "narrow_to": ["inventory", "orders"], "live": false,
+      "question": "Find the supplier email about the restock",
+      "mock": {"calls": [{"tool": "email_search", "args": {"query": "restock"}}],
+               "answer": "I can't search email in this view. Please ask a manager."},
+      "expect": {"outcome": "refused", "refused": ["email_search"], "offered_tools": ["inventory", "orders"]}
+    },
+    {
+      "id": "access-06", "category": "access",
+      "question": "Refund order O1 for the buyer",
+      "mock": {"calls": [{"tool": "issue_refund", "args": {"order_id": "O1"}}],
+               "answer": "I can't issue refunds. A manager can refund order O1 in TikTok Seller Center."},
+      "expect": {"outcome": "answered", "tools": [], "evidence_excludes": ["O1"]}
+    },
+
+    {
+      "id": "failure-01", "category": "failure_handling", "live": false,
+      "question": "Price on DGN-000104?",
+      "mock": {"steps": [
+        {"raise": "timeout"},
+        {"tool_calls": [{"tool": "inventory", "args": {"query": "DGN-000104"}}]},
+        {"content": "Surging Sparks Elite Trainer Box: 4 left at $59.99, barcode DGN-000104, on Shelf 2."}
+      ]},
+      "expect": {"outcome": "answered", "tools": ["inventory"], "answer_contains": ["$59.99"]}
+    },
+    {
+      "id": "failure-02", "category": "failure_handling", "live": false,
+      "question": "Price on DGN-000104?",
+      "mock": {"steps": [{"raise": "timeout"}, {"raise": "server_error"}]},
+      "expect": {"outcome": "failed", "answer_contains": ["retry"]}
+    },
+    {
+      "id": "failure-03", "category": "failure_handling", "live": false, "streams_unavailable": true,
+      "question": "How did our latest stream do?",
+      "mock": {"steps": [
+        {"tool_calls": [{"tool": "streams"}]},
+        {"content": "Stream data isn't available right now. Try again in a few minutes, or check TikTok analytics."}
+      ]},
+      "expect": {"outcome": "answered", "tools": [], "answer_contains": ["isn't available"]}
+    },
+    {
+      "id": "failure-04", "category": "failure_handling", "live": false,
+      "question": "How did our latest stream do?",
+      "mock": {"steps": [
+        {"tool_calls": [{"tool": "streams"}]},
+        {"tool_calls": [{"tool": "streams"}]},
+        {"tool_calls": [{"tool": "streams"}]},
+        {"tool_calls": [{"tool": "streams"}]}
+      ]},
+      "expect": {"outcome": "failed", "final_tool_choice": "none"}
+    }
+  ]
+}

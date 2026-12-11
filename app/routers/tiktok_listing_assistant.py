@@ -186,14 +186,22 @@ def chat_manager(user=Depends(authorized)):
     return user
 
 
+@router.get("/chat")
+def chat_list(user=Depends(chat_manager), session: Session = Depends(get_session)):
+    # Saved on the server, so a refresh, a second tab or another device finds them.
+    return {"conversations": shop_chat.conversations(session, user.id)}
+
+
 @router.get("/chat/{conversation}")
 def chat_history(conversation: UUID, user=Depends(chat_manager), session: Session = Depends(get_session)):
-    return shop_chat.visible(shop_chat.transcript(session, user.id, conversation))
+    state = shop_chat.transcript(session, user.id, conversation)
+    shop_chat.check_access(state, user)
+    return shop_chat.visible(state)
 
 
 @router.post("/chat")
 def manager_chat(body: shop_chat.Turn, user=Depends(chat_manager), session: Session = Depends(get_session)):
-    return shop_chat.visible(shop_chat.respond(session, user.id, body))
+    return shop_chat.visible(shop_chat.respond(session, user.id, body, user=user))
 
 
 @router.post("/refund-status")

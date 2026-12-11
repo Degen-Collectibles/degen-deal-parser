@@ -1454,3 +1454,39 @@ def test_private_chat_rechecks_sources_without_saving_excerpts(client, monkeypat
         assert "private test restock" not in saved.value
         audit = db.exec(select(AuditLog).where(AuditLog.resource_key == cid)).one()
         assert json.loads(audit.details_json)["calls"][0]["arguments"] == {}
+
+
+def test_agent_chat_list_is_per_person_and_unconfirmed_numbers_are_withheld(client, monkeypatch):
+    from uuid import uuid4
+    from contextlib import contextmanager
+    from app.tiktok import shop_chat
+    monkeypatch.setenv("TIKTOK_EMPLOYEE_ASSISTANT_ENABLED", "true")
+    monkeypatch.setattr(shop_chat.rate_limit, "check", lambda *a, **kw: True)
+    seen = {}
+
+    def model(**kwargs):
+        seen["tools"] = sorted(schema["function"]["name"] for schema in kwargs["tool_schemas"])
+        seen["limits"] = (kwargs["deadline"] is not None, kwargs["call_timeout"], kwargs["retries"])
+        kwargs["runner"].call_tool("products", {"search": "Orchid"})
+        return "The Orchid Box is $999 right now.", []
+
+    cid = str(uuid4())
+    body = {"conversation": cid, "message": "What's the Orchid Box price?", "request_id": str(uuid4()), "version": 0}
+    assert client.get(BASE + "/chat").json() == {"conversations": []}
+    with patch.object(shop_chat, "get_ai_client"), patch.object(shop_chat, "run_chat_turn", side_effect=model):
+        turn = client.post(BASE + "/chat", json=body).json()["turns"][-1]
+    assert turn["answer"] == shop_chat.UNCONFIRMED_ANSWER and turn["unconfirmed"] is True
+    assert seen == {"tools": sorted(shop_chat.TOOLS), "limits": (True, 25.0, 1)}
+    assert "999" not in client.get(BASE + "/chat/" + cid).text
+
+    listed = client.get(BASE + "/chat").json()["conversations"]
+    assert [(row["conversation"], row["title"], row["turns"]) for row in listed] == [(cid, "What's the Orchid Box price?", 1)]
+    # Another person never sees it, and an employee can't open the list at all.
+    assert client.get(BASE + "/chat", headers={"x-user-id": "2", "x-role": "manager"}).json() == {"conversations": []}
+    assert client.get(BASE + "/chat", headers={"x-user-id": "2", "x-role": "employee"}).status_code == 403
+    with contextmanager(client.app.dependency_overrides[get_session])() as db:
+        audit = db.exec(select(AuditLog).where(AuditLog.resource_key == cid)).one()
+        details = json.loads(audit.details_json)
+        assert details["grounding"] == {"withheld": True, "unconfirmed_figures": ["$999"]}
+        assert details["scope"] == "manager" and details["calls"][0]["tool"] == "products"
+        assert json.loads(db.get(AppSetting, shop_chat.key(1, cid)).value)["scope"] == "manager"

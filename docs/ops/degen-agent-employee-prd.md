@@ -1,6 +1,6 @@
 # PRD: Degen Agent for every employee
 
-Status: **open questions answered by Jeffrey on 2026-12-11 (section 11). Nothing below is built yet.**
+Status: **open questions answered by Jeffrey on 2026-12-11 (section 11). Week 1 is PR #72. Week 2 is built (section 7.1) and waiting for review.**
 Date: 2026-12-10, updated 2026-12-11. Written against `origin/main` @ `e28e84a`.
 Inputs: two independent design reviews (GPT 6.2 Astra and Gemini 4 Neon, xhigh), a code read of the Degen Agent, and Jeffrey's decisions of 2026-12-10 and 2026-12-11.
 
@@ -154,6 +154,27 @@ There are 40 golden questions, stored as fixtures:
 | 2 | Section 4.3 fixes for managers, the permission enforcement in section 4.4, and the eval harness in CI | Golden set passes; managers use it for a week |
 | 3 | Quick taps and employee tools ship to **managers and admins first**, who pilot employee mode with the "See what employees see" switch. Employee access stays off (`DEGEN_AGENT_EMPLOYEE_ENABLED=false`). Load the first batch of store policies (section 11). | Managers use it on real shifts; daily review of the audit log |
 | 4 | Turn on `DEGEN_AGENT_EMPLOYEE_ENABLED` for all staff, load the remaining policies, and retire the Discord bot's employee and manager scopes | Success criteria in section 3 are met |
+
+### 7.1 Week 2 as built
+
+Built as planned:
+- Inventory search: the term-group matcher, price, location and condition, and sold-out dates.
+- Inventory is no longer treated as a private lookup.
+- The grounding check, with every withheld answer logged.
+- Time limits: 45 s per turn, 25 s per model call, one retry.
+- Page fixes:
+  - Only the chat's own buttons wait for an answer.
+  - Error recovery is guarded.
+  - Saved chats are listed from the server, and a new tab resumes a chat from the last two hours.
+  - There's a "Try again" button.
+- Stream sales are filtered to the connected shop.
+- The role-based tool list, enforced on both the schemas and dispatch, and re-checked when a saved chat reopens.
+- The golden set, run in CI.
+
+Where it differs from the plan above:
+- **Last round.** The final model call still lists the tools, with `tool_choice="none"`, and its tool requests are never run. Removing the tools entirely risks the model endpoint rejecting a conversation that already contains tool calls.
+- **Golden set.** 32 of the 40 questions are in place. The 8 self-service questions need the week-3 employee tools.
+- **"See what employees see".** The server side is built: a chat can be narrowed to fewer tools, never widened. The switch on the page ships in week 3, with the employee tools it switches to.
 
 ## 8. Risks
 

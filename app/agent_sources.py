@@ -1,7 +1,7 @@
 """Read tools available to the manager and admin Degen Agent."""
 import json
 import re
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -12,7 +12,36 @@ from .agent_sharing import SHARED_MAILBOX, email_excerpt, fingerprint, grant_key
 from .auth import has_permission
 
 from .discord.gmail_financials import GmailAPIError
-from .models import AppSetting, DiscordMessage, InventoryItem, ShopifyOrder, User, WatchedChannel
+from .models import INVENTORY_SOLD, AppSetting, DiscordMessage, ShopifyOrder, User, WatchedChannel
+
+PACIFIC = ZoneInfo("America/Los_Angeles")
+INVENTORY_RESULT_LIMIT = 20
+SOLD_OUT_LIMIT = 5
+PRICE_SOURCE_LABELS = {"list_price": "list price", "auto_price": "automatic price"}
+
+
+def _aware(value):
+    if value is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _identity_key(item):
+    return tuple(value for key, value in item.items() if key != "barcode")
+
+
+def _inventory_identity(row):
+    """What a person needs to tell matching items apart at the counter."""
+    graded = " ".join(part for part in (row.grading_company, row.grade) if part)
+    item = {"name": row.card_name, "set": row.set_name, "number": row.card_number,
+            "type": row.item_type, "language": row.language, "barcode": row.barcode}
+    if row.variant:
+        item["variant"] = row.variant
+    if graded:
+        item["grade"] = graded
+    elif row.condition:
+        item["condition"] = row.condition
+    return item
 
 
 class OperationsSources:
@@ -39,13 +68,47 @@ class OperationsSources:
     def inventory(self, query):
         if not self.user_id or not has_permission(self.db, self.db.get(User, self.user_id), "ops.inventory.view"):
             return {"error": "Inventory access unavailable for this account."}
-        item = InventoryItem
-        rows = self.db.exec(select(item).where(item.archived_at.is_(None),
-            item.card_name.icontains(query, autoescape=True) | (item.barcode == query) | (item.shopify_sku == query))
-            .order_by(item.card_name, item.id).limit(21)).all()
+        from .ops_mcp import _inventory_effective_price, _search_inventory_items
+
+        # Exact barcode, UPC, cert or SKU first; otherwise every query word (with
+        # plurals and ETB/booster box style shorthand) must match a name, set,
+        # number, condition or grade. Sellable stock sorts ahead of sold rows.
+        rows = _search_inventory_items(self.db, query, limit=INVENTORY_RESULT_LIMIT + 1)
         self.sources["Degen inventory"] = "/inventory"
-        return {"more": len(rows) > 20, "items": [{"name": r.card_name, "set": r.set_name,
-                "barcode": r.barcode, "quantity": r.quantity, "status": r.status} for r in rows[:20]]}
+        listed = rows[:INVENTORY_RESULT_LIMIT]
+        available, in_stock = [], set()
+        for row in listed:
+            if row.status == INVENTORY_SOLD:
+                continue
+            item = _inventory_identity(row)
+            in_stock.add(_identity_key(item))
+            price, price_source = _inventory_effective_price(row)
+            item.update({
+                "quantity": row.quantity,
+                "status": row.status,
+                "location": (row.location or "").strip() or "Ungrouped",
+                "sticker_price": price,
+                "price_source": PRICE_SOURCE_LABELS.get(price_source, "no price set"),
+            })
+            available.append(item)
+        # An item is sold out only when no copy of it is still in stock. Show the
+        # date the last one sold, never a price.
+        sold_out, seen = [], set(in_stock)
+        sold_rows = sorted((row for row in listed if row.status == INVENTORY_SOLD),
+                           key=lambda row: _aware(row.sold_at), reverse=True)
+        for row in sold_rows:
+            item = _inventory_identity(row)
+            identity = _identity_key(item)
+            if identity in seen or len(sold_out) >= SOLD_OUT_LIMIT:
+                continue
+            seen.add(identity)
+            item["last_sold_pacific"] = (_aware(row.sold_at).astimezone(PACIFIC).date().isoformat()
+                                         if row.sold_at else None)
+            sold_out.append(item)
+        return {"query": query, "items": available, "sold_out": sold_out,
+                "more": len(rows) > INVENTORY_RESULT_LIMIT,
+                "scope": ("Sticker price is the manual list price, or the automatic price when no list price is set. "
+                          "Sold-out items show only the date the last one sold. Cost and sale prices are not included.")}
 
     def discord_search(self, query, *, references=None):
         # Approval binds to the exact content of one message. A later edit,
