@@ -292,6 +292,10 @@ class Settings(BaseSettings):
     # code. The base URL is the public https address customers' phones open.
     loyalty_wallet_enrollment_enabled: bool = Field(default=False, alias="LOYALTY_WALLET_ENROLLMENT_ENABLED")
     loyalty_card_base_url: str = Field(default="", alias="LOYALTY_CARD_BASE_URL")
+    # Google Wallet membership card. Credentials path points at a service-account
+    # JSON key kept outside the repo for the pre-approved loyalty class.
+    loyalty_google_class_id: str = Field(default="", alias="LOYALTY_GOOGLE_CLASS_ID")
+    loyalty_google_credentials_path: str = Field(default="", alias="LOYALTY_GOOGLE_CREDENTIALS_PATH")
     # Apple Wallet card. Paths point at PEM files kept outside the repo: the
     # Pass Type ID certificate, its private key, and Apple's WWDR intermediate.
     loyalty_apple_team_id: str = Field(default="", alias="LOYALTY_APPLE_TEAM_ID")
