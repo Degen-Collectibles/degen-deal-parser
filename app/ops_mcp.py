@@ -755,32 +755,57 @@ def _inventory_query_text(item: InventoryItem) -> str:
 
 
 _GRADER = r"(?:psa|cgc|bgs|sgc)"
-_GRADE = r"(?:10(?:\.0)?|[1-9](?:\.[05])?)"
-_GRADE_QUERY = re.compile(rf"\b(?P<company>{_GRADER})\s*(?P<grade>{_GRADE})(?!\.\d)\b", re.I)
-_REVERSED_GRADE = re.compile(rf"(?<![#./])\b(?P<grade>{_GRADE})\s*(?P<company>{_GRADER})\b", re.I)
+_GRADE = r"\d{1,2}(?:\.\d+)?"
+_GRADE_QUERY = re.compile(
+    rf"\b({_GRADER})\s*({_GRADE})\b(?:\s+or\s+(?:({_GRADER})\s*)?({_GRADE})\b)?", re.I)
+_REVERSED_GRADE = re.compile(rf"\b({_GRADE})\s*({_GRADER})\b", re.I)
+_CARD_NUMBER = re.compile(
+    r"(?:#\s*|\bcard\s+(?:number|no\.?)\s+)([a-z]*\d+[a-z]*(?:\s*/\s*[a-z]*\d+)?)\b"
+    r"|\b([a-z]*\d+[a-z]*\s*/\s*[a-z]*\d+)\b", re.I)
+_NUMBERED_SET = re.compile(r"\bset\s+(\d+)\b", re.I)
+
+
+def _card_parts(value):
+    return tuple(re.sub(r"(?<!\d)0+(?=\d)", "", part.strip().lower())
+                 for part in (value or "").split("/"))
 
 
 def _inventory_search_terms(query: str):
-    # "Charizard #4 PSA 10" has a forward pair. Only consider "10 PSA"
-    # when no forward pair exists and the number is not a card identifier.
+    # Reserve card identifiers and numbered sets before matching reversed grades.
     text = "".join(" " if unicodedata.category(c) == "Pd" or c == "\u2212" else c for c in query)
-    match = _GRADE_QUERY.search(text) or _REVERSED_GRADE.search(text)
-    if not match:
-        return _query_term_groups(text), None
-    company = match["company"].lower()
-    grade = match["grade"].removesuffix(".0")
-    return _query_term_groups(text[:match.start()] + " " + text[match.end():]), (company, grade)
+    numbers = [_card_parts(m[1] or m[2]) for m in _CARD_NUMBER.finditer(text)]
+    text = _CARD_NUMBER.sub(" ", text)
+    sets = _NUMBERED_SET.findall(text)
+    text = _NUMBERED_SET.sub(" ", text)
+    grades = []
+    match = _GRADE_QUERY.search(text)
+    if match:
+        grades.append((match[1].lower(), match[2].removesuffix(".0")))
+        if match[4]:
+            grades.append(((match[3] or match[1]).lower(), match[4].removesuffix(".0")))
+    else:
+        match = _REVERSED_GRADE.search(text)
+        if match:
+            grades.append((match[2].lower(), match[1].removesuffix(".0")))
+    if match:
+        text = text[:match.start()] + " " + text[match.end():]
+    return _query_term_groups(text), grades, numbers, sets
 
 
-def _matches_inventory_terms(item, groups, slab):
-    if slab:
-        company, grade = slab
-        # Certificate providers also return descriptive grades such as GEM MT 10.
-        numbers = re.findall(r"\d+(?:\.\d+)?", str(item.grade or ""))
-        if ((item.grading_company or "").strip().lower() != company
-                or len(numbers) != 1 or numbers[0].removesuffix(".0") != grade):
+def _matches_inventory_terms(item, groups, grades, numbers, sets):
+    if grades:
+        # Only the primary grade counts. Subgrades and auto grades are separate.
+        primary = re.search(r"\d+(?:\.\d+)?", str(item.grade or ""))
+        company = (item.grading_company or "").strip().lower()
+        if not primary or (company, primary[0].removesuffix(".0")) not in grades:
             return False
-    return bool(groups or slab) and _haystack_matches_groups(_inventory_query_text(item), groups)
+    if numbers:
+        actual = _card_parts(item.card_number)
+        if any(actual[:len(number)] != number for number in numbers):
+            return False
+    if any(not re.search(rf"\bset\s+{number}\b", item.set_name or "", re.I) for number in sets):
+        return False
+    return bool(groups or grades or numbers or sets) and _haystack_matches_groups(_inventory_query_text(item), groups)
 
 
 def _inventory_item_matches_query(item: InventoryItem, query: str) -> bool:
@@ -798,8 +823,8 @@ INVENTORY_STATUS_RANK = {"in_stock": 0, "listed": 1, "held": 2}
 def _search_inventory_items(session: Any, query: str, *, limit: int, include_sold: bool = True) -> list[InventoryItem]:
     """Match the whole catalog in SQL, so older stock is never outside a recency window."""
     clean = str(query or "").strip()
-    groups, slab = _inventory_search_terms(clean)
-    if not groups and not slab:
+    groups, grades, numbers, sets = _inventory_search_terms(clean)
+    if not (groups or grades or numbers or sets):
         return []
     base = select(InventoryItem).where(InventoryItem.archived_at == None)  # noqa: E711
     if not include_sold:
@@ -821,9 +846,16 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
         exact = session.exec(base.where(or_(*folded)).order_by(*ordering).limit(limit)).all()
         if exact:
             return list(exact)
+    if re.fullmatch(r"DGN-[\w-]+", clean, re.I):
+        return []  # An unavailable barcode must never fall through to a name search.
     statement = base
-    if slab:
-        statement = statement.where(func.lower(func.trim(InventoryItem.grading_company)) == slab[0])
+    if grades:
+        statement = statement.where(func.lower(func.trim(InventoryItem.grading_company)).in_(
+            {company for company, _ in grades}))
+    if numbers:
+        statement = statement.where(InventoryItem.card_number.is_not(None))
+    if sets:
+        statement = statement.where(InventoryItem.set_name.is_not(None))
     columns = [getattr(InventoryItem, column) for column in INVENTORY_SEARCH_COLUMNS if hasattr(InventoryItem, column)]
     for group in groups:
         statement = statement.where(or_(*[
@@ -834,7 +866,7 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
     candidates = session.exec(statement.order_by(*ordering).execution_options(yield_per=200))
     try:
         for item in candidates:
-            if _matches_inventory_terms(item, groups, slab):
+            if _matches_inventory_terms(item, groups, grades, numbers, sets):
                 matches.append(item)
                 if len(matches) >= limit:
                     break
