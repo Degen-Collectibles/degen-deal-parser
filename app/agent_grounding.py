@@ -1,4 +1,4 @@
-"""Block Degen Agent answers that state numbers no lookup produced.
+"""Secondary checks for prose outside the server-rendered shop cards.
 
 Every dollar amount and every count of things ("3 orders", "12 left") in an
 answer must match a number the agent actually saw. Evidence is kept by kind:
@@ -108,7 +108,7 @@ class Evidence:
         """Dollar amounts and counted phrases written in text the agent saw."""
         for _text, value, _tolerance in _money_claims(text):
             self.money.add(value)
-        for _text, value in _count_claims(text):
+        for _text, value in _count_claims(text, self.labels):
             self.counts.add(value)
 
     def add_result(self, value: Any, key: str = "") -> None:
@@ -144,7 +144,7 @@ class Evidence:
             return
         if _MONEY_KEY.search(key):
             self.money.update(numbers)
-        else:
+        elif _COUNT_KEY.search(key) or key in {"returns", "cancellations"}:
             self.counts.update(numbers)
 
     def add_excerpt(self, excerpt: str) -> None:
@@ -161,13 +161,13 @@ class Evidence:
 
 def collect_evidence(*, results: Iterable[Any] = (), texts: Iterable[str] = (),
                      excerpts: Iterable[str] = ()) -> Evidence:
-    """Evidence from this turn's tool results, text the agent saw, and saved results."""
+    """Only tool results and excerpts establish figures. Chat text is label context."""
     evidence = Evidence()
     for result in results:
         evidence.add_result(result)
     for text in texts:
         evidence.labels.add((text or "").lower())
-        evidence.add_text(text or "")
+        # A question or old reply cannot establish a current price or count.
     for excerpt in excerpts:
         evidence.add_excerpt(excerpt or "")
     return evidence

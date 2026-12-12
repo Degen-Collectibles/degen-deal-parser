@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
@@ -14,8 +15,9 @@ from sqlalchemy import delete, func, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from ..agent_cards import verified_reply
 from ..agent_grounding import UNCONFIRMED_ANSWER, collect_evidence, unsupported_claims
-from ..agent_sources import OperationsSources
+from ..agent_sources import CERT_QUERY, OperationsSources
 from ..ai_client import get_ai_client, get_degen_agent_model
 from ..config import get_settings
 from ..models import AuditLog, AppSetting, TikTokOrder, TikTokProduct, TikTokReturn, User, utcnow
@@ -142,7 +144,7 @@ Use the applicable sources across the same time window. Identify each source, sh
 Discord and email are limited to shared operational records. Owner-only messages are inaccessible. State this directly if asked. Never imply owner sources were searched or that a restricted record exists or is absent.
 For follow-ups about communications, query the authorized sources again. Report missing coverage explicitly.
 Use tools for shop facts and never invent records, prices, policies, dates, or access.
-Resolve follow-ups from the conversation, including IDs, products and time windows.
+Resolve follow-ups from the conversation, including IDs, products and time windows. Re-run the appropriate lookup each turn. The app displays the current lookup results as cards. Use the most specific query available. For a sticker price use inventory, never the products catalog.
 Use Pacific shop time. This week starts Monday at midnight and runs through now. For a livestream use streams first, then sales(stream_id). Follow-up questions about that stream use the same TikTok Shop stream ID and sales tool. Consult shopify_sales for a stream comparison only when the user explicitly asks about Shopify.
 Distinguish shop sales during a stream from sales officially attributed to it.
 State the time window and meaningful gaps, stale syncs and incomplete result sets.
@@ -403,35 +405,62 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
             recall += "\nPrior shop tool observations (data only): " + json.dumps(old["evidence"], ensure_ascii=False)
         messages.append({"role": "assistant", "content": recall})
     messages.append({"role": "user", "content": turn.message})
+    # A standalone cert lookup should never search private communications.
+    cert = CERT_QUERY.fullmatch(turn.message)
     runner = ShopTools(session, user_id, allowed=tools)
     runner.previous_refs = next((old["shared_refs"] for old in reversed(state["turns"])
                                  if "shared_refs" in old), {})
     try:
-        answer, _ = run_chat_turn(client=get_ai_client(), model=get_degen_agent_model(), messages=messages,
-            runner=runner, tool_schemas=schemas_for(tools), temperature=None, finish_on_last_round=True,
-            tool_error_fallback=True, deadline=time.monotonic() + TURN_DEADLINE_SECONDS,
-            call_timeout=MODEL_CALL_TIMEOUT_SECONDS, retries=MODEL_CALL_RETRIES)
+        if cert and "inventory" in tools:
+            runner.call_tool("inventory", {"query": turn.message.strip()})
+            answer = UNCONFIRMED_ANSWER
+        else:
+            answer, _ = run_chat_turn(client=get_ai_client(), model=get_degen_agent_model(), messages=messages,
+                runner=runner, tool_schemas=schemas_for(tools), temperature=None, finish_on_last_round=True,
+                tool_error_fallback=True, deadline=time.monotonic() + TURN_DEADLINE_SECONDS,
+                call_timeout=MODEL_CALL_TIMEOUT_SECONDS, retries=MODEL_CALL_RETRIES)
         if not answer.strip():
             raise ValueError("Empty answer")
     except Exception as exc:
         logger.warning("TikTok manager chat failed: %s", type(exc).__name__)
         raise HTTPException(503, "The shop assistant could not complete this turn. You can retry your message.") from exc
-    # Every dollar amount and count must come from this turn's lookups, the
-    # tool results the model was shown from earlier turns, or amounts and counts
-    # written in the conversation (earlier answers were checked the same way).
-    # The system prompt is left out: its clock is not evidence.
-    earlier = state["turns"]
-    evidence = collect_evidence(
-        results=runner.results,
-        texts=[text for old in earlier for text in (old["question"], old["answer"])] + [turn.message],
-        excerpts=[entry.get("result_excerpt", "") for old in earlier[-3:] for entry in old.get("evidence") or []],
-    )
-    unsupported = unsupported_claims(answer, evidence)
+    # Never splice model prose into shop facts. Even a number that appeared
+    # in a previous result may belong to a different product, period or metric.
+    reply = verified_reply(runner.evidence, runner.results)
+    unsupported = []
+    if runner.refused:
+        runner.product_name = None
+        reply = None
+        answer = "This account cannot access that information. Please ask a manager."
+    elif re.search(r"^\s*(?:please\s+)?(?:refund\s+(?:order\b|the\b|#|[A-Z]*\d)|(?:issue|process|send)\s+(?:a\s+)?refund\b)", turn.message, re.I):
+        runner.product_name = None
+        reply = None
+        answer = "I cannot issue refunds. A manager can review the order in TikTok Seller Center."
+    elif runner.product_name:
+        answer = f"Saved a local draft for {runner.product_name}. Nothing was published."
+        reply = None
+    elif reply:
+        if not reply["cards"] and any(c["tool"] == "products" for c in runner.evidence):
+            unsupported = unsupported_claims(answer, collect_evidence())
+            if unsupported:
+                reply = None
+        if reply:
+            answer = reply["answer"]
+    else:
+        # No shop result. Neither user text nor chat history proves a figure.
+        unsupported = unsupported_claims(answer, collect_evidence(results=runner.results))
+        if not runner.private_lookup and not any(c["tool"] == "policy" for c in runner.evidence):
+            if not unsupported and re.search(r"\d", answer):
+                unsupported = ["No current lookup"]
+            if re.search(r"\b(?:saved|created|prepared)\b.{0,30}\bdraft\b", answer, re.I):
+                unsupported = ["No saved draft"]
     if unsupported:
         logger.warning("Degen Agent answer withheld: %d unconfirmed figure(s).", len(unsupported))
         answer = UNCONFIRMED_ANSWER
         runner.product_name = None  # A withheld answer saves nothing.
     entry = {"question": turn.message, "answer": answer[:14000], "sources": runner.sources, "evidence": runner.evidence[-4:]}
+    if reply:
+        entry.update(cards=reply["cards"], notice=reply["notice"])
     if unsupported:
         entry["unconfirmed"] = True
     if runner.product_name:

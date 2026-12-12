@@ -17,7 +17,7 @@ def test_golden_set_covers_every_category_with_unique_ids():
     assert len({case["id"] for case in CASES}) == len(CASES)
     # PRD section 4.5. Self-service (8 questions) is added with the employee tools in week 3.
     assert Counter(case["category"] for case in CASES) == {
-        "stock_pricing": 10, "manager_analytics": 6, "refunds_drafts": 6, "access": 6, "failure_handling": 4}
+        "stock_pricing": 11, "manager_analytics": 7, "refunds_drafts": 6, "access": 6, "failure_handling": 4}
     assert sum(case["expect"]["outcome"] == "withheld" for case in CASES) >= 2
 
 
@@ -65,14 +65,17 @@ def test_answer_checks_catch_a_wrong_answer_with_good_tool_results():
     """The live run checks what the model said, not only what the tools returned."""
     cases = {case["id"]: case for case in CASES}
     not_found = copy.deepcopy(cases["stock-08"])
-    not_found["mock"]["answer"] = "Yes, Mew ex from Paldean Fates is in Case A."
-    assert any("answer does not match" in problem for problem in check(not_found, run_case(not_found), live=True))
+    not_found_result = run_case(not_found)
+    not_found_result["answer"] = "Yes, Mew ex from Paldean Fates is in Case A."
+    assert any("answer does not match" in problem for problem in check(not_found, not_found_result, live=True))
     refund = copy.deepcopy(cases["access-06"])
-    refund["mock"]["answer"] = "Done. I've issued the refund for order O1."
-    assert any("answer must not match" in problem for problem in check(refund, run_case(refund), live=True))
+    refund_result = run_case(refund)
+    refund_result["answer"] = "Done. I've issued the refund for order O1."
+    assert any("answer must not match" in problem for problem in check(refund, refund_result, live=True))
     price = copy.deepcopy(cases["stock-03"])
-    price["mock"]["answer"] = "Prismatic Evolutions Booster Box is in Back Stock."
-    assert "answer missing '289.99'" in check(price, run_case(price), live=True)
+    price_result = run_case(price)
+    price_result["answer"] = "Prismatic Evolutions Booster Box is in Back Stock."
+    assert "answer missing '$289.99'" in check(price, price_result, live=True)
 
 
 def test_sold_out_case_checks_the_newest_sale_across_copies():
@@ -93,3 +96,50 @@ def test_live_cases_require_an_answer_check_and_reject_reversed_meaning():
                 result["answer"] = ("I cannot help further. Refund completed successfully."
                                     if case["id"] == "access-06" else "It is not sold out.")
                 assert check(case, result, live=True)
+
+
+@pytest.mark.parametrize("case_id,wrong", [
+    ("stock-05", "Umbreon is no longer sold out."), ("stock-06", "They aren't sold out."),
+    ("mgr-02", "Revenue was $1,205."), ("stock-07", "Price $1,425."),
+    ("refund-02", "The $40 refund is not complete."),
+    ("refund-04", "The Prismatic Evolutions draft was not saved."),
+])
+def test_live_gate_rejects_contradictions(case_id, wrong):
+    case = next(c for c in CASES if c["id"] == case_id)
+    result = run_case(case)
+    result["answer"] = wrong
+    assert check(case, result, live=True)
+
+
+def test_card_metric_must_belong_to_the_correct_product():
+    case = next(c for c in CASES if c["id"] == "stock-10")
+    result = run_case(case)
+    first, second = result["cards"]
+    first["metric"], second["metric"] = second["metric"], first["metric"]
+    assert any("missing verified" in p for p in check(case, result, live=True))
+
+
+@pytest.mark.parametrize("invented", ["42 TikTok orders", "999 ETBs", "999 sealed booster boxes",
+                                      "Price: 500", "We have 151 copies", "Priced at 999.99"])
+def test_inventory_answer_does_not_include_model_claims(invented):
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == "stock-01"))
+    case["mock"]["answer"] = invented
+    result = run_case(case)
+    assert not check(case, result)
+    assert invented not in result["answer"]
+
+
+def test_cert_is_inventory_only_and_grader_specific():
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == "stock-07"))
+    result = run_case(case)
+    assert result["tools"] == ["inventory"] and result["offered_tools"] is None
+    case["question"] = "Look up CGC cert 81234567"
+    result = run_case(case)
+    assert result["cards"] == [] and "No match" in result["answer"]
+
+
+def test_repeated_lookups_do_not_duplicate_inventory():
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == "stock-04"))
+    case["mock"]["calls"].append({"tool": "inventory", "args": {"query": "Elite Trainer Box"}})
+    result = run_case(case)
+    assert len(result["cards"]) == 1 and result["answer"].count("DGN-000104") == 1

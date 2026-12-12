@@ -1399,7 +1399,8 @@ def test_manager_chat_context_authorization_and_draft_retry(client, monkeypatch)
             if kwargs["messages"][-1]["content"] == "Find the product":
                 runner.call_tool("products", {"search": "Pikachu"})
                 return "Pikachu box", []
-            assert "Pikachu box" in kwargs["messages"][-2]["content"]
+            assert "Pikachu" in kwargs["messages"][-2]["content"]
+            assert "No matching products" in kwargs["messages"][-2]["content"]
             assert "Prior shop tool observations" in kwargs["messages"][-2]["content"]
             runner.call_tool("prepare_draft", {"product_name": "Pikachu box"})
             return "Draft ready", []

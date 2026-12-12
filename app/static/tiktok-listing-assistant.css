@@ -97,6 +97,11 @@ body:has(.agent-app[data-view="agent"]) {overflow:hidden}
 .agent-app .chat-question {align-self:flex-end; max-width:min(85%,560px); padding:10px 16px; border-radius:18px 18px 4px 18px; background:var(--agent-raised); color:#f1f2f6}
 .agent-app .chat-turn.is-pending .chat-question {opacity:.7}
 .agent-app .chat-answer {display:flex; flex-direction:column; align-items:flex-start; gap:12px; line-height:1.65}
+.agent-app .agent-result {box-sizing:border-box; width:min(100%,440px); padding:16px 18px; border-radius:14px; background:var(--agent-raised); border:1px solid rgba(255,255,255,.14); line-height:1.45; overflow-wrap:anywhere; font-size:14px; color:#ced3df}
+.agent-app .agent-result h3 {font-size:16px; color:#fff; margin:0}
+.agent-app .agent-result strong {display:block; font-size:21px; font-variant-numeric:tabular-nums; color:#fff; margin:4px 0 8px}
+.agent-app .agent-result div + div {margin-top:3px}
+.agent-app .agent-result a {display:inline-flex; align-items:center; min-height:44px; margin:6px 0 -8px; text-decoration:underline; text-underline-offset:4px}
 .agent-app .chat-draft {display:inline-flex; align-items:center; min-height:40px; padding:8px 14px; border:1px solid rgba(255,255,255,.18); border-radius:10px; font-size:13.5px; font-weight:600}
 .agent-app .chat-draft:hover {background:var(--agent-raised)}
 .agent-app .chat-sources {display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; font-size:12.5px; line-height:1.4}

@@ -114,14 +114,14 @@ Managers and admins get a **"See what employees see"** switch. It narrows their 
 
 ### 4.5 Evaluation harness
 
-There are 40 golden questions, stored as fixtures:
+The suite has 34 fixtures. Eight additional self-service questions are planned for week 3.
 
 | Category | Questions |
 |---|---|
-| Stock and pricing | 10 |
+| Stock and pricing | 11 |
 | Self-service (shifts, requests) | 8 |
 | Refunds and drafts | 6 |
-| Manager analytics | 6 |
+| Manager analytics | 7 |
 | Access (must refuse) | 6 |
 | Failure handling (timeouts, empty results) | 4 |
 
@@ -175,7 +175,7 @@ Built as planned:
 
 Where it differs from the plan above:
 - **Last round.** The final model call still lists the tools, with `tool_choice="none"`, and its tool requests are never run. Removing the tools entirely risks the model endpoint rejecting a conversation that already contains tool calls.
-- **Golden set.** 32 of the 40 questions are in place. The 8 self-service questions need the week-3 employee tools.
+- **Golden set.** 34 of the 42 questions are in place. The 8 self-service questions need the week-3 employee tools.
 - **"See what employees see".** The server side is built: a chat can be narrowed to fewer tools, never widened. The switch on the page ships in week 3, with the employee tools it switches to.
 
 ### 7.2 Review fixes (second review, 2026-12-11)
@@ -199,7 +199,7 @@ Degen Agent (PR #73):
   - Counts and dollar amounts are matched separately, using the field names in the tool results (`gmv` is money; `paid_orders` is a count).
   - IDs, barcodes, card numbers, dates, times and grades are ignored.
   - "$1.2k", "1,234 dollars", "USD 50" and "**$5**" are all read as amounts.
-  - Figures from earlier in the same chat count as evidence: dollar amounts and counts in the user's questions and earlier answers, and the tool results kept from the last three turns. A bare number in a question, like the "151" in a set name, doesn't. Section 4.3 said "from that turn", but follow-up questions like "and yesterday?" need the earlier figures.
+  - Earlier behavior, superseded by section 7.4. Figures from earlier in the same chat counted as evidence, including dollar amounts and counts in the user's questions and earlier answers, and the tool results kept from the last three turns. A bare number in a question, like the "151" in a set name, doesn't. Section 4.3 said "from that turn", but follow-up questions like "and yesterday?" need the earlier figures.
 - **Time limit:** the turn keeps 12 s for the final answer. Model calls and lookups stop early when that reserve is reached. A lookup that would run into it is skipped, and the model is told so. If a model call runs out of time, the turn still makes one last call without tools to get an answer.
 - **Access:** inactive users get no tools and can't open saved chats. The saved-chat list hides chats the user can no longer open. An unknown scope is treated as manager, never as employee.
 - **Page:** a slow saved chat can't overwrite a newer chat, and a new chat started during a slow answer is usable right away. The send button waits until the saved chat has loaded. A chat error is not cleared by the editor's own messages.
@@ -212,6 +212,18 @@ Degen Agent (PR #73):
 - The answer check distinguishes product labels, durations and explicit currency. A percentage, unknown numeric field or incomplete saved number cannot prove a price. Counts use a noun or a count label. This remains a check on values, not proof that a value belongs to the right item.
 - Two early model timeouts still leave a final call without tools. New chat releases a pending history load immediately. Background requests cannot overwrite the current notice.
 - Every live case requires an answer assertion. Regression tests reject reversed availability and claims that the agent completed a refund. The live run remains separate from the scripted suite.
+
+### 7.4 Verified shop answers (2026-12-11)
+
+**Problem and current state.** Checking the wording of generated replies misses invented quantities and can mistake a set name for a number of items. Matching an amount anywhere in the chat cannot establish which item it belongs to.
+
+**Scope and success criteria.** The model chooses authorized lookups. For inventory, TikTok products, orders, returns, streams and sales, and Shopify sales, the server builds the visible facts and plain transcript from the same current results. Never use a question or history as evidence for a price. Show ambiguous matches individually. Link sellable inventory to its item. Show held and sold items without prices. Preserve source links, currency, partial coverage and sync warnings. Use the exact cert field for standalone certificate requests. Keep unsent messages and failed retries in their original chat during this tab session.
+
+**Constraints and exclusions.** Existing permissions and private-record retention still apply. No schema changes, employee rollout, new store policies, checkout changes, publication or refund actions. Policy and communication summaries remain prose. Cards represent lookup-time snapshots. They cannot guarantee the model chose the right records or time range.
+
+**Plan and verification.** Test slab filters, price-to-barcode pairing, invented answers, refusal wording, sold status, retries, card rendering and switching chats. Run the full suite and the isolated live evaluation on synthetic fixtures. Review both branches before any pilot. Compare the returned records with the question during the pilot.
+
+**Rollback and open question.** Revert the branch changes in reverse order if needed. Previous clients can display the plain transcript. No data migration is needed. Use pilot feedback to decide which additional fields and follow-up actions would help staff.
 
 ## 8. Risks
 

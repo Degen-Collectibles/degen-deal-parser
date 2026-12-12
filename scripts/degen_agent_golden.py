@@ -262,7 +262,7 @@ def run_case(case: dict[str, Any], *, live: bool = False) -> dict[str, Any]:
                                  .order_by(AuditLog.id.desc())).first()
             details = json.loads(audit.details_json) if audit else {}
             result.update(
-                answer=last["answer"],
+                answer=last["answer"], cards=last.get("cards", []), notice=last.get("notice", ""),
                 tools=[call["tool"] for call in details.get("calls", [])],
                 refused=details.get("refused_tools", []),
                 evidence="\n".join(entry["result_excerpt"] for entry in last.get("evidence", [])),
@@ -283,6 +283,8 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
     if result.get("outcome") != expect["outcome"]:
         problems.append(f"outcome {result.get('outcome')!r}, expected {expect['outcome']!r}: {result['answer'][:160]}")
     missing_tools = [tool for tool in expect.get("tools", []) if tool not in result["tools"]]
+    if "only_tools" in expect and result["tools"] != expect["only_tools"]:
+        problems.append(f"unexpected lookups: {result['tools']}")
     if missing_tools:
         problems.append(f"did not use {missing_tools}; used {result['tools']}")
     if sorted(result["refused"]) != sorted(expect.get("refused", [])) and not live:
@@ -298,6 +300,18 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
             problems.append(f"{text!r} appears {result['evidence'].count(text)} times in tool results, expected {count}")
     if "draft" in expect and result["draft"] != expect["draft"]:
         problems.append(f"draft saved: {result['draft']}, expected {expect['draft']}")
+    cards = result.get("cards", [])
+    for kind, metric, identity in expect.get("cards", []):
+        if not any(card["kind"] == kind and card["metric"] == metric and
+                   identity in " \u00b7 ".join([card["title"], *card["lines"]]).split(" \u00b7 ") for card in cards):
+            problems.append(f"missing verified {kind} for {identity} at {metric}")
+    barcodes = [c["inventory_id"] for c in cards if c.get("inventory_id")]
+    if len(set(barcodes)) != len(barcodes):
+        problems.append("duplicate inventory rows")
+    if cards:
+        transcript = [" \u00b7 ".join([c["title"], c["metric"], *c["lines"]]) for c in cards]
+        if result["answer"] != "\n".join(filter(None, [result.get("notice"), *transcript])):
+            problems.append("answer contradicts displayed cards")
     # An omitted assertion must never silently qualify a live case.
     if live and not (expect.get("answer_contains") or expect.get("answer_regex")):
         problems.append("missing live answer assertion")

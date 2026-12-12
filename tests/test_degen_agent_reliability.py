@@ -90,7 +90,7 @@ def test_labels_and_list_positions_are_not_counts():
 def test_earlier_results_count_even_when_their_saved_copy_was_cut_off():
     cut_off = '{"items": [{"sticker_price": 189.99, "quantity": 2, "location": "Case 3"}, {"sticker_pr'
     seen = collect_evidence(excerpts=[cut_off], texts=["Is it under $200?", "It's $189.99 and 2 are left."])
-    assert unsupported_claims("Yes: $189.99, under $200, and 2 left.", seen) == []
+    assert unsupported_claims("Yes: $189.99, under $200, and 2 left.", seen) == ["$200"]
     assert unsupported_claims("It's $3.", seen) == ["$3"]
 
 
@@ -338,3 +338,21 @@ def test_grounding_separates_labels_durations_and_amounts():
     for text in ("Orders: 42.", "USD 2000", "for 2000 dollars", "2000 dollars", "Price: 500", "$33", "$18",
                  "$77", "$151", "151 copies", "42 orders."):
         assert unsupported_claims(text, seen), text
+
+
+def test_question_cannot_establish_current_stock_or_price():
+    evidence = collect_evidence(results=[{"name": "Scarlet & Violet 151 Booster Box", "quantity": 3}],
+                                texts=["Price check on Scarlet & Violet 151 Booster Box", "I think it is $999."])
+    assert unsupported_claims("We have 151 copies.", evidence)
+    assert unsupported_claims("It costs $999.", evidence)
+
+
+def test_verified_cards_exclude_prices_on_unavailable_items():
+    from app.agent_cards import verified_reply
+    rows = {"items": [], "more": True,
+            "on_hold": [{"name": "Mew", "barcode": "DGN-H", "sticker_price": 987}],
+            "sold_out": [{"name": "Gengar", "last_sold_pacific": "2026-12-01", "sticker_price": 654}]}
+    result = verified_reply([{"tool": "inventory", "arguments": {}}], [rows])
+    assert "Partial results" in result["notice"]
+    assert "987" not in result["answer"] and "654" not in result["answer"]
+    assert [row["kind"] for row in result["cards"]] == ["on_hold", "sold_out"]

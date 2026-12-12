@@ -103,6 +103,14 @@
   // while it is, so a slow answer never leaves the page stuck. While a saved
   // chat is loading, nothing can be sent into the wrong conversation.
   const pendingChats = new Set();
+  const chatInputs = new Map(), failedSends = new Map();
+  function restoreFailure() {
+    const failure = failedSends.get(conversation);
+    if (!failure) return;
+    retryTurn = failure.turn.version === chatVersion ? failure.turn : null;
+    $('chat-retry-row').hidden = false;
+    notice(failure.error, true, 'chat');
+  }
   let chatLoading = false, activeChatTask = 0;
   const chatBusy = () => chatLoading || pendingChats.has(conversation);
   function syncChatControls() {
@@ -119,9 +127,12 @@
     syncChatControls(); notice('Working…', false, 'chat');
     try {
       await fn();
-      if (taskId === activeChatTask) clearNotice('chat');
+      if (taskId === activeChatTask) {
+        clearNotice('chat');
+        restoreFailure();
+      }
     } catch (error) {
-      if (taskId === activeChatTask) notice(error.message, true, 'chat');
+      if (load ? taskId === activeChatTask : asked === conversation) notice(error.message, true, 'chat');
     } finally {
       if (!load) pendingChats.delete(asked);
       else if (taskId === activeChatTask) chatLoading = false;
@@ -625,6 +636,13 @@
   }
   // The server keeps each conversation. This tab only remembers which one is open.
   function openConversation(id) {
+    const input = $('assistant-message');
+    if (conversation) {
+      if (input.value) chatInputs.set(conversation, input.value);
+      else chatInputs.delete(conversation);
+    }
+    input.value = chatInputs.get(id) || '';
+    fitComposer();
     conversation = id;
     chatGeneration += 1;  // Loads started for the previous conversation are now stale.
     sessionStorage.setItem(conversationKey, id);
@@ -649,7 +667,11 @@
     try { listed = (await api('/chat')).conversations || []; }
     catch (error) { return listed; }  // The list is a convenience; the chat still works without it.
     if (request !== recentRequest) return listed;  // A newer list is on its way.
-    const buttons = listed.filter(item => item.conversation !== conversation).slice(0, 5).map(item => {
+    // Unsent drafts and failed first sends have no server history yet.
+    const local = [...new Set([...failedSends.keys(), ...chatInputs.keys()])]
+      .filter(id => !listed.some(item => item.conversation === id))
+      .map(id => ({conversation: id, title: failedSends.has(id) ? 'Send failed' : 'Unsent message'}));
+    const buttons = [...local, ...listed].filter(item => item.conversation !== conversation).slice(0, 5).map(item => {
       const button = document.createElement('button');
       button.type = 'button';
       button.dataset.chat = '';
@@ -671,19 +693,48 @@
     syncChatControls();
     return listed;
   }
+  function resultCard(card) {
+    const panel = document.createElement('section');
+    panel.className = 'agent-result';
+    const title = document.createElement('h3'), metric = document.createElement('strong');
+    title.textContent = card.title;
+    metric.textContent = card.metric;
+    panel.append(title, metric);
+    for (const line of card.lines) {
+      const detail = document.createElement('div');
+      detail.textContent = line;
+      panel.append(detail);
+    }
+    if (card.kind === 'inventory' && Number.isSafeInteger(card.inventory_id) && card.inventory_id > 0) {
+      const link = document.createElement('a');
+      link.href = '/inventory/' + card.inventory_id;
+      link.textContent = 'View inventory';
+      panel.append(link);
+    }
+    return panel;
+  }
   function renderChat(state) {
+    const failure = failedSends.get(conversation);
+    if (failure && state.last_request === failure.turn.request_id) {
+      failedSends.delete(conversation);
+      if ($('assistant-message').value === failure.turn.message) $('assistant-message').value = '';
+      $('chat-retry-row').hidden = true;
+      retryTurn = null;
+    }
     $('chat-empty').hidden = state.turns.length > 0;
     $('assistant-log').replaceChildren();
     for (const turn of state.turns) {
       const answer = document.createElement('div'), text = document.createElement('p');
       answer.className = 'chat-answer';
-      text.append(spoken('Degen Agent: '), ...turn.answer.split(/(\*\*[^*]+\*\*)/g).map(part => {
+      const prose = turn.cards?.length ? turn.notice || '' : turn.answer;
+      text.append(spoken('Degen Agent: '), ...prose.split(/(\*\*[^*]+\*\*)/g).map(part => {
         if (!part.startsWith('**') || !part.endsWith('**')) return part;
         const strong = document.createElement('strong');
         strong.textContent = part.slice(2, -2);
         return strong;
       }));
-      answer.append(text);
+      if (prose) answer.append(text);
+      for (const card of turn.cards || []) answer.append(resultCard(card));
       if (turn.draft_id) {
         // The href stays a real deep link; a plain click opens the draft in place.
         const link = document.createElement('a');
@@ -719,6 +770,12 @@
       retryTurn = {conversation: asked, version: chatVersion, request_id: crypto.randomUUID(), message};
     }
     const turn = retryTurn;
+    if (failedSends.get(asked)?.turn.message === input.value) {
+      input.value = '';
+      fitComposer();
+    }
+    failedSends.delete(asked);
+    chatInputs.delete(asked);
     $('chat-retry-row').hidden = true;
     $('chat-empty').hidden = true;
     $('assistant-log').querySelector('.is-pending')?.remove();
@@ -729,11 +786,15 @@
     try {
       state = await api('/chat', turn);
     } catch (error) {
-      if (conversation !== asked) return;  // Another chat is open now; leave it alone.
+      // Check for a committed response even if another conversation is open.
       // Show the saved conversation again. If that also fails, keep the first error.
       let saved = null;
       try { saved = await api('/chat/' + asked); } catch (recoveryError) { saved = null; }
-      if (conversation !== asked) return;
+      if (saved?.last_request !== turn.request_id) {
+        failedSends.set(asked, {turn, error: error.message});
+        chatInputs.set(asked, message);
+      }
+      if (conversation !== asked) { loadRecentChats(); return; }
       if (saved) {
         renderChat(saved);
         if (saved.last_request === turn.request_id) {
@@ -749,7 +810,8 @@
         pending.remove();
         $('chat-empty').hidden = $('assistant-log').childElementCount > 0;
       }
-      input.value = message;
+      if (!input.value) input.value = message;
+      retryTurn = saved && saved.version !== turn.version ? null : turn;
       fitComposer();
       $('chat-retry-row').hidden = false;
       throw error;
@@ -761,7 +823,11 @@
   if (config.managerChat) {
     const plainClick = event => !(event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
     $('chat-new').onclick = () => { newConversation(); showView('agent'); loadRecentChats(); focusChat(); };
-    $('chat-retry').onclick = () => { if ($('assistant-message').value.trim()) assistantForm.requestSubmit(); };
+    $('chat-retry').onclick = () => {
+      const failure = failedSends.get(conversation);
+      if (failure && !chatBusy()) chatTask(() => askManager(failure.turn.message));
+      else if ($('assistant-message').value.trim()) assistantForm.requestSubmit();
+    };
     for (const link of document.querySelectorAll('.agent-views a')) {
       link.onclick = event => { if (plainClick(event)) { event.preventDefault(); showView(link.dataset.view); } };
     }
@@ -816,7 +882,7 @@
     const generation = chatGeneration;
     const recent = (await loadRecentChats())[0];
     if (generation !== chatGeneration) return;
-    if (resumeRecent && recent
+    if (resumeRecent && !$('assistant-message').value && recent
         && Date.now() - Date.parse(recent.updated) < RESUME_WINDOW_MS) {
       openConversation(recent.conversation);
       loadRecentChats();

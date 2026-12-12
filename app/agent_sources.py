@@ -27,6 +27,10 @@ from .models import (
 )
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
+CERT_QUERY = re.compile(
+    r"\s*(?:look\s*up\s+)?(?:(psa|bgs|cgc|sgc)\s+)?cert(?:ificate)?(?:\s+number)?[\s:#-]+(\d{5,20})[?. ]*",
+    re.I,
+)
 INVENTORY_RESULT_LIMIT = 20
 SOLD_OUT_LIMIT = 5
 PRICE_SOURCE_LABELS = {"list_price": "list price", "auto_price": "automatic price"}
@@ -109,7 +113,15 @@ class OperationsSources:
         # Exact barcode, UPC, cert or SKU first; otherwise every query word (with
         # plurals and ETB/booster box style shorthand) must match a name, set,
         # number, condition or grade. Sellable stock sorts ahead of sold rows.
-        rows = _search_inventory_items(self.db, query, limit=INVENTORY_RESULT_LIMIT + 1)
+        cert = CERT_QUERY.fullmatch(query)
+        if cert:
+            lookup = select(InventoryItem).where(InventoryItem.archived_at.is_(None),
+                InventoryItem.item_type == "slab", InventoryItem.cert_number == cert[2])
+            if cert[1]:
+                lookup = lookup.where(func.lower(func.trim(InventoryItem.grading_company)) == cert[1].lower())
+            rows = self.db.exec(lookup.order_by(InventoryItem.id).limit(INVENTORY_RESULT_LIMIT + 1)).all()
+        else:
+            rows = _search_inventory_items(self.db, query, limit=INVENTORY_RESULT_LIMIT + 1)
         self.sources["Degen inventory"] = "/inventory"
         listed = rows[:INVENTORY_RESULT_LIMIT]
         sellable = [row for row in listed if _sellable(row)]
@@ -133,12 +145,18 @@ class OperationsSources:
                 InventoryItem.archived_at.is_(None), matching,
                 InventoryItem.status.in_(SELLABLE_STATUSES), InventoryItem.quantity > 0,
             ).order_by(InventoryItem.id).execution_options(yield_per=100)
-            for copy in self.db.exec(copies):
-                in_stock.add(_identity_key(copy))
-                if len(sellable) < INVENTORY_RESULT_LIMIT:
-                    sellable.append(copy)
-                else:
-                    more = True
+            cursor = self.db.exec(copies)
+            try:
+                for copy in cursor:
+                    in_stock.add(_identity_key(copy))
+                    if len(sellable) < INVENTORY_RESULT_LIMIT:
+                        sellable.append(copy)
+                    else:
+                        more = True
+                        if gone_items.keys() <= in_stock:
+                            break
+            finally:
+                cursor.close()
             if gone_items.keys() - in_stock:
                 columns = [getattr(InventoryItem, name) for name in (*IDENTITY_COLUMNS, "condition")]
                 sales = select(*columns, func.max(InventoryItem.sold_at)).where(
@@ -155,6 +173,7 @@ class OperationsSources:
             item.update({
                 "quantity": row.quantity,
                 "location": (row.location or "").strip() or "Ungrouped",
+                "inventory_id": row.id,
                 "sticker_price": price,
                 "price_source": PRICE_SOURCE_LABELS.get(price_source, "no price set"),
             })
