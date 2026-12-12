@@ -17,7 +17,8 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -209,6 +210,61 @@ def build_router(engine, settings):
             except LevelEvidenceError:
                 pass
         return result
+
+    def mobile(request: Request, *, closing=False):
+        def denied(status):
+            return JSONResponse({}, status_code=status, headers=HEADERS)
+
+        if not settings.loyalty_native_app_enabled or not settings.loyalty_pilot_enabled or cipher() is None:
+            return denied(503)
+        if not allow_anon(request):
+            return denied(429)
+        auth = request.headers.getlist('authorization')
+        if request.url.query or len(auth) != 1 or not re.fullmatch(r'Bearer [!-~]{1,8192}', auth[0]):
+            return denied(401)
+        try:
+            with httpx.Client(timeout=8) as client:
+                customer = identify(client, auth[0][7:])
+        except httpx.HTTPStatusError as exc:
+            return denied(401 if exc.response.status_code in (401, 403) else 503)
+        except httpx.HTTPError:
+            return denied(503)
+        except (KeyError, TypeError, ValueError):
+            return denied(401)
+        if not pilot_allows(settings, customer):
+            return denied(403)
+        if not allow_member(customer):
+            return denied(429)
+        if not schema_ready(engine, include_customer=True):
+            return denied(503)
+        shop = settings.loyalty_shop_domain
+        try:
+            if customer_account.is_closed(engine, shop, customer):
+                return denied(410)
+            if closing:
+                customer_account.close_account(engine, shop, customer)
+                return JSONResponse({}, headers=HEADERS)
+            data = dashboard(customer)
+            data.update(capabilities(redemption_ready=data.pop('redemption_ready')))
+            data['push_available'] = False
+            if data['scan_available']:
+                code = customer_account.issue_member_code_if_open(engine, settings, shop, customer)
+                if code is None:
+                    return denied(410)
+                data['native_card'] = base64.b64encode(qr_png(code)).decode('ascii')
+            return JSONResponse(jsonable_encoder(data), headers=HEADERS)
+        except (OSError, SQLAlchemyError, ValueError):
+            return denied(503)
+
+    @router.get('/mobile')
+    def mobile_dashboard(request: Request):
+        return mobile(request)
+
+    @router.post('/mobile/delete')
+    def mobile_close(request: Request):
+        if request.headers.get('x-confirm-closure') != 'close-rewards-account':
+            return JSONResponse({}, status_code=400, headers=HEADERS)
+        return mobile(request, closing=True)
 
     @router.get('/')
     def home(request: Request):

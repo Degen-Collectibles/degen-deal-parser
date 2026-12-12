@@ -279,6 +279,7 @@ class Settings(BaseSettings):
     loyalty_redemption_all_staff_enabled: bool = Field(default=False, alias="LOYALTY_REDEMPTION_ALL_STAFF_ENABLED")
     loyalty_redemption_provider_verified: bool = Field(default=False, alias="LOYALTY_REDEMPTION_PROVIDER_VERIFIED")
     # Configure both on every web/worker process. Partial configuration denies benefits.
+    loyalty_native_app_enabled: bool = Field(default=False, alias="LOYALTY_NATIVE_APP_ENABLED")
     loyalty_pilot_enabled: bool = Field(default=False, alias="LOYALTY_PILOT_ENABLED")
     loyalty_pilot_customer_ids: str | None = Field(default=None, repr=False, alias="LOYALTY_PILOT_CUSTOMER_IDS")
     loyalty_pos_read_enabled: bool = Field(default=False, alias="LOYALTY_POS_READ_ENABLED")
