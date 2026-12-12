@@ -755,49 +755,84 @@ def _inventory_query_text(item: InventoryItem) -> str:
 
 
 _GRADER = r"(?:psa|cgc|bgs|sgc)"
-_GRADE = r"\d{1,2}(?:\.\d+)?"
-_GRADE_QUERY = re.compile(
-    rf"\b({_GRADER})\s*({_GRADE})\b(?:\s+or\s+(?:({_GRADER})\s*)?({_GRADE})\b)?", re.I)
-_REVERSED_GRADE = re.compile(rf"\b({_GRADE})\s*({_GRADER})\b", re.I)
+_GRADE = r"0*(?:10(?:\.0+)?|[0-9](?:\.\d+)?)(?!\.\d)"
+_GRADE_QUERY = re.compile(rf"\b({_GRADER})\s*({_GRADE})\b", re.I)
+_REVERSED_GRADE = re.compile(rf"(?<![\w.])({_GRADE})\s*({_GRADER})\b", re.I)
+_NEXT_GRADE = re.compile(rf"\s+or\s+(?:({_GRADER})\s*({_GRADE})|({_GRADE})(?:\s*({_GRADER}))?)\b", re.I)
 _CARD_NUMBER = re.compile(
-    r"(?:#\s*|\bcard\s+(?:number|no\.?)\s+)([a-z]*\d+[a-z]*(?:\s*/\s*[a-z]*\d+)?)\b"
-    r"|\b([a-z]*\d+[a-z]*\s*/\s*[a-z]*\d+)\b", re.I)
-_NUMBERED_SET = re.compile(r"\bset\s+(\d+)\b", re.I)
+    r"(?:#\s*|\bcard\s+(?:number|no\.?)\s+)([a-z]*\d+[a-z]*(?:-[a-z]*\d+[a-z]*)*(?:\s*/\s*[a-z]*\d+)?)\b"
+    r"|\b(?![12]\d{3}/\d{2,4}\b)([a-z]*\d+[a-z]*\s*/\s*[a-z]*\d+)\b", re.I)
+_NUMBERED_SET = re.compile(r"\bbase\s+set\s+(2)\b", re.I)
+_SET_CARD = re.compile(r"(\bbase\s+set)\s+(\d+)\b(?!\.\d)", re.I)
+_LARGE_CARD = re.compile(rf"\b({_GRADER})\s+(\d{{2,}})\b(?!\.\d)|(?<![\w.])(\d{{2,}})\s+({_GRADER})\b(?!\s+{_GRADE}\b)", re.I)
+
+
+def _grade_number(value):
+    integer, _, fraction = value.partition(".")
+    return (integer.lstrip("0") or "0") + ("." + fraction.rstrip("0")).rstrip(".")
+
+
+def _ascii_dashes(text):
+    return "".join("-" if unicodedata.category(c) == "Pd" or c == "\u2212" else c for c in text)
 
 
 def _card_parts(value):
     return tuple(re.sub(r"(?<!\d)0+(?=\d)", "", part.strip().lower())
-                 for part in (value or "").split("/"))
+                 for part in _ascii_dashes(value or "").split("/"))
 
 
 def _inventory_search_terms(query: str):
-    # Reserve card identifiers and numbered sets before matching reversed grades.
-    text = "".join(" " if unicodedata.category(c) == "Pd" or c == "\u2212" else c for c in query)
+    # Extract hyphenated identifiers before splitting grade separators.
+    text = _ascii_dashes(query)
     numbers = [_card_parts(m[1] or m[2]) for m in _CARD_NUMBER.finditer(text)]
-    text = _CARD_NUMBER.sub(" ", text)
+    text = _CARD_NUMBER.sub(" ", text).replace("-", " ")
     sets = _NUMBERED_SET.findall(text)
-    text = _NUMBERED_SET.sub(" ", text)
+    text = _NUMBERED_SET.sub("base ", text)
+
+    def reserve_number(match):
+        label, number = (match[1], match[2]) if match[1] else (match[4], match[3])
+        if match.re is _LARGE_CARD and (len(number.lstrip("0")) < 2 or number.lstrip("0") == "10"):
+            return match[0]
+        numbers.append(_card_parts(number))
+        return " " + label + " "
+
+    if _GRADE_QUERY.search(text) or not _REVERSED_GRADE.search(text):
+        text = _SET_CARD.sub(reserve_number, text)
+    text = _LARGE_CARD.sub(reserve_number, text)
     grades = []
-    match = _GRADE_QUERY.search(text)
+    match = _GRADE_QUERY.search(text) or _REVERSED_GRADE.search(text)
     if match:
-        grades.append((match[1].lower(), match[2].removesuffix(".0")))
-        if match[4]:
-            grades.append(((match[3] or match[1]).lower(), match[4].removesuffix(".0")))
-    else:
-        match = _REVERSED_GRADE.search(text)
-        if match:
-            grades.append((match[2].lower(), match[1].removesuffix(".0")))
-    if match:
-        text = text[:match.start()] + " " + text[match.end():]
+        company, grade = match.groups() if match.re is _GRADE_QUERY else match.groups()[::-1]
+        grades.append((company.lower(), _grade_number(grade)))
+        end = match.end()
+        while alternative := _NEXT_GRADE.match(text, end):
+            company = alternative[1] or alternative[4] or company
+            grades.append((company.lower(), _grade_number(alternative[2] or alternative[3])))
+            end = alternative.end()
+        text = text[:match.start()] + " " + text[end:]
     return _query_term_groups(text), grades, numbers, sets
+
+
+def _primary_card_grade(value):
+    # A labelled card grade takes precedence over a separate autograph grade.
+    text = str(value or "").strip()
+    labelled = re.findall(rf"\bcard(?:\s+grade)?[\s:=]+({_GRADE})\b", text, re.I)
+    if labelled:
+        return labelled[0] if len(labelled) == 1 else None
+    # Accept numeric subgrades in parentheses, but fail closed on other ambiguous grades.
+    text = re.sub(r"\s*\([\d./,\s]+\)$", "", text)
+    if re.search(r"\bauto(?:graph)?\b", text, re.I):
+        return None
+    values = re.findall(rf"\b{_GRADE}\b", text)
+    return values[0] if len(values) == 1 else None
 
 
 def _matches_inventory_terms(item, groups, grades, numbers, sets):
     if grades:
         # Only the primary grade counts. Subgrades and auto grades are separate.
-        primary = re.search(r"\d+(?:\.\d+)?", str(item.grade or ""))
+        primary = _primary_card_grade(item.grade)
         company = (item.grading_company or "").strip().lower()
-        if not primary or (company, primary[0].removesuffix(".0")) not in grades:
+        if not primary or (company, _grade_number(primary)) not in grades:
             return False
     if numbers:
         actual = _card_parts(item.card_number)
@@ -836,17 +871,19 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
                 InventoryItem.id.desc())
     # Degen barcodes are stored uppercase. Keep the indexed columns bare.
     keys = {clean, clean.upper(), clean.lower()}
-    exact_filters = [getattr(InventoryItem, column).in_(keys) for column in INVENTORY_EXACT_ID_COLUMNS]
+    barcode = re.fullmatch(r"DGN-[\w-]+", clean, re.I)
+    identifiers = ("barcode",) if barcode else INVENTORY_EXACT_ID_COLUMNS
+    exact_filters = [getattr(InventoryItem, column).in_(keys) for column in identifiers]
     exact = session.exec(base.where(or_(*exact_filters)).order_by(*ordering).limit(limit)).all()
     if exact:
         return list(exact)
     # Legacy mixed-case identifiers still require a case-insensitive fallback.
     if not clean.isdigit() and not re.search(r"\s", clean):
-        folded = [func.lower(getattr(InventoryItem, col)) == clean.lower() for col in INVENTORY_EXACT_ID_COLUMNS]
+        folded = [func.lower(getattr(InventoryItem, col)) == clean.lower() for col in identifiers]
         exact = session.exec(base.where(or_(*folded)).order_by(*ordering).limit(limit)).all()
         if exact:
             return list(exact)
-    if re.fullmatch(r"DGN-[\w-]+", clean, re.I):
+    if barcode:
         return []  # An unavailable barcode must never fall through to a name search.
     statement = base
     if grades:
