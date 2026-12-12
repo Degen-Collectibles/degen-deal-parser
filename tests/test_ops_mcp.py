@@ -2222,7 +2222,34 @@ def test_inventory_binds_grade_to_grader_before_word_matching():
         for query in ("Blastoise #4 PSA 10", "Blastoise 4 PSA 10", "Blastoise 10 PSA"):
             assert [r.barcode for r in _search_inventory_items(session, query, limit=5)] == ["DGN-FOUR"], query
         for query in ("PSA10", "PSA-10", "PSA\u201310", "PSA\u201110", "PSA\u221210",
-                      "Charizard 10 PSA", "psa 10.0 charizard"):
+                      "10 PSA", "psa 10.0"):
             assert [r.barcode for r in _search_inventory_items(session, query + " Charizard", limit=5)] == ["DGN-1"], query
         for query, expected in (("cgc 10", "DGN-2"), ("9.5 psa", "DGN-3"), ("PSA 9.0", "DGN-0")):
             assert [r.barcode for r in _search_inventory_items(session, query, limit=5)] == [expected]
+
+
+def test_explicit_card_and_set_numbers_are_not_grades():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        for code, number, grade, name in [
+            ("A", "004/102", "GEM MT 10", "Base Set"),
+            ("B", "010/180", "10", "Other"), ("C", "004/130", "9", "Base Set 2"),
+            ("D", "005/102", "2", "Base Set"), ("E", "008/102", "9", "Base Set"),
+            ("F", "009/102", "9.5 (9/9.5/10/10)", "Base Set"),
+        ]:
+            session.add(InventoryItem(barcode="DGN-"+code, game="Pokemon", item_type="slab",
+                card_name="Charizard", set_name=name, card_number=number, grading_company="PSA", grade=grade))
+        session.commit()
+        def codes(query):
+            return sorted(i.barcode[-1] for i in _search_inventory_items(session, query, limit=20))
+        assert codes("Charizard #10 PSA 10") == ["B"]
+        assert codes("Charizard # 4 PSA") == ["A", "C"]
+        assert codes("Charizard PSA 4/102") == ["A"]
+        assert codes("Charizard Base Set 2 PSA") == ["C"]
+        assert codes("Charizard PSA 9.8") == []
+        assert codes("Charizard PSA 9.5") == ["F"]
+        assert codes("Charizard PSA 9 or 10") == ["A", "B", "C", "E"]
+        assert codes("Charizard PSA 10 or CGC 10") == ["A", "B"]
+        assert codes("Charizard #102 PSA 10") == []
+        assert codes("DGN-004") == []
