@@ -105,6 +105,9 @@ def ui(browser, request):
                 result['turns'].append({'question': posted['message'], **state['chat_reply']})
                 result.update(version=result['version'] + 1, last_request=posted['request_id'],
                               updated=datetime.now(timezone.utc).isoformat())
+                if state.get("lost_response"):
+                    state["chat_release"] = lambda: route.fulfill(status=503, json={"detail": RETRY_TEXT})
+                    return
                 if state['chat_hold']:
                     # Leave the request pending until the test releases it.
                     state['chat_release'] = lambda body=copy.deepcopy(result): route.fulfill(json=body)
@@ -858,6 +861,7 @@ def test_agent_failed_background_send_can_be_recovered(ui, return_first):
     if return_first:
         page.get_by_role("button", name="First chat").click()
         expect(page.locator(".chat-answer")).to_have_count(1)
+        expect(page.locator(".is-pending")).to_contain_text("Recover me")
     release_chat(page, state)
     if not return_first:
         expect(page.locator("#notice")).to_be_hidden()
@@ -868,3 +872,50 @@ def test_agent_failed_background_send_can_be_recovered(ui, return_first):
     page.locator("#chat-retry").click()
     expect(page.locator(".chat-answer")).to_have_count(2)
     assert state["chat_requests"][-1] == state["chat_requests"][-2]
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_background_failure_preserves_newer_message_and_retry_uses_edit(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    expect(send).to_be_enabled()
+    question.fill("Saved chat")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    state["fail_later"] = True
+    question.fill("Original request")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    question.fill("Newer draft")
+    page.get_by_role("button", name="New chat").click()
+    release_chat(page, state)
+    page.get_by_role("button", name="Saved chat", exact=True).click()
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    expect(question).to_have_value("Newer draft")
+    state["fail_later"] = False
+    question.fill("Edited request")
+    page.locator("#chat-retry").click()
+    expect(page.locator(".chat-answer")).to_have_count(2)
+    original, retry = state["chat_requests"][-2:]
+    assert retry["request_id"] != original["request_id"]
+    assert retry["message"] == "Edited request"
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_recovered_committed_request_keeps_newer_text(ui):
+    page, state = ui
+    state["lost_response"] = True
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    expect(send).to_be_enabled()
+    question.fill("First question")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    question.fill("Still composing")
+    release_chat(page, state)
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    expect(question).to_have_value("Still composing")
+    expect(page.locator("#chat-retry-row")).to_be_hidden()

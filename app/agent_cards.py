@@ -42,9 +42,12 @@ def _inventory(data):
             identity = " · ".join(str(row[k]) for k in (
                 "game", "set", "number", "sealed_product_kind", "variant", "grade",
                 "condition", "language") if row.get(k))
+            if row.get("cert_number"):
+                identity += f" · Cert {row['cert_number']}"
             if group == "sold_out":
                 date = row.get("last_sold_pacific")
-                yield _card(group, row["name"], "Sold out", identity,
+                yield _card(group, row["name"], row.get("copy_status", "Sold out"), identity,
+                            row["barcode"] if row.get("copy_status") else None,
                             f"Last sold {date} Pacific" if date else "Last sale unavailable")
             elif group == "on_hold":
                 yield _card(group, row["name"], "On hold · Not for sale", identity, row["barcode"])
@@ -70,17 +73,18 @@ def _sales(tool, data, args):
         title = "TikTok Shop · Paid GMV"
         if args.get("stream_id"):
             title += " during stream " + args["stream_id"] + " · Whole shop"
+        counts = data["order_counts"]
+        breakdown = " · ".join(f"{n} {status}" for status, n in counts.items() if status != "paid")
         yield _card(tool, title, _money(data["gmv"]), window,
-                    f"{paid} · {data['not_paid_orders']} unpaid · {_count(data['total_items'], 'item')}",
-                    f"Average order {_money(data['aov'])}" if count else None,
-                    f"{_count(data['refund_count'], 'refund')} · {data['refund_rate']}%")
+                    f"{paid} · {_count(data['total_items'], 'item')}", breakdown,
+                    f"Average order {_money(data['aov'])}" if count else None)
         ranking = data["top_sellers"]
     channel = "Shopify" if tool == "shopify_sales" else "TikTok"
     for row in ranking[:5]:
         units = row.get("qty", row.get("quantity"))
         yield _card("seller", row["title"], _money(row["revenue"]),
                     f"{_count(units, 'unit')} · {channel}",
-                    row.get("variant"))
+                    row.get("variant"), window)
 
 
 def _records(tool, data, args):
@@ -121,35 +125,77 @@ def _records(tool, data, args):
                         row["id"], row.get("category"))
 
 
-def verified_reply(calls, results):
-    """Return the plain transcript and the same facts for visual rendering."""
-    cards, notes, empty = [], [], {}
-    streams = {call["arguments"].get("stream_id") for call in calls if call["tool"] == "sales"} - {None, ""}
-    for call, data in zip(calls, results, strict=True):
+def _scope(args):
+    return ", ".join(str(args[key]) for key in (
+        "query", "search", "stream_id", "order_id", "status", "kind", "ids", "start", "end"
+    ) if args.get(key))
+
+
+def _source_notes(tool, data):
+    if tool == "policy":
+        yield "Seller Academy guidance as of " + data["verified_on"] + ":"
+        for doc in data["sources"]:
+            yield doc["guidance"]
+    elif tool == "recheck_shared_records":
+        for key in ("discord", "email"):
+            if key in data:
+                yield from _source_notes(key + "_search", data[key])
+    elif tool in ("discord_search", "email_search"):
+        label = "Discord" if tool == "discord_search" else "Email"
+        messages = data.get("messages", [])
+        if not messages:
+            yield f"No matching shared {label} records."
+        for message in messages[:3]:
+            title = message.get("channel") or message.get("subject") or label
+            yield f"{label} ({title}): {message.get('text') or message.get('excerpt', '')}"
+        if len(messages) > 3 or data.get("more") or data.get("more_candidates"):
+            yield f"Showing partial {label} results."
+
+
+def verified_reply(calls, results, failures=()):
+    """Render each lookup separately. Only a successful identical retry resolves an error."""
+    cards, notes = [], []
+    pairs = list(zip(calls, results, strict=True))
+    shop = {"orders", "refunds", "products", "inventory", "sales", "shopify_sales", "streams"}
+    mixed = any(call["tool"] in shop for call in calls)
+    multiple = sum(call["tool"] == "inventory" for call in calls) > 1
+    for index, (call, data) in enumerate(pairs):
         tool, args = call["tool"], call["arguments"]
-        if tool not in {"orders", "refunds", "products", "inventory", "sales", "shopify_sales", "streams"}:
-            continue
+        scope = _scope(args)
+        suffix = f" ({scope})" if scope else ""
         if data.get("error"):
-            notes.append(f"Could not verify {tool.replace('_', ' ')}. Check the source page.")
+            if not any(c["tool"] == tool and c["arguments"] == args and not r.get("error")
+                       for c, r in pairs[index + 1:]):
+                notes.append(f"Could not verify {tool.replace('_', ' ')}{suffix}. Check the source page.")
             continue
-        if tool == "streams" and streams:
-            data = {**data, "streams": [r for r in data["streams"] if str(r.get("id")) in streams], "more": False}
+        if tool not in shop:
+            if mixed:
+                notes.extend(_source_notes(tool, data))
+            continue
         rows = list(_records(tool, data, args))
         if not rows:
-            empty[tool] = ("No match in inventory. Check the barcode or ask a manager." if tool == "inventory"
-                           else f"No matching {tool} in the available records.")
-        # Aliases often resolve to the same barcode on separate model calls.
-        if tool == "inventory":
-            rows = [row for row in rows if row not in cards]
-        if data.get("more") or len(rows) + len(cards) > 40:
-            notes.append("Partial results. Narrow the search to see more.")
-        cards.extend(rows[:40 - len(cards)])
+            label = "No match in inventory" if tool == "inventory" else f"No matching {tool}"
+            notes.append(f"{label}{suffix}. Check the search details.")
+        for row in rows:
+            if tool == "inventory" and multiple:
+                match = next((c for c in cards if c["kind"] == row["kind"] and
+                              c["lines"][:-1] == row["lines"] and c["metric"] == row["metric"]
+                              and c["title"] == row["title"]), None)
+                if match:
+                    continue
+                row["lines"].append("Search: " + scope)
+            if row not in cards:
+                if len(cards) >= 40:
+                    notes.append(f"Partial results{suffix}. Narrow the search to see more.")
+                    break
+                cards.append(row)
+        if data.get("more"):
+            notes.append(f"Partial results{suffix}. Narrow the search to see more.")
+    if cards or notes:
+        notes.extend(f"{name.replace('_', ' ').capitalize()} lookup failed. Try again." for name in failures)
     inventory = [row for row in cards if row["kind"] in {"inventory", "sold_out", "on_hold"}]
     if len(inventory) > 1:
         notes.append("Several matches. Check the set and barcode before quoting a price.")
-    for tool, message in empty.items():
-        if not (inventory if tool == "inventory" else any(row["kind"] == tool for row in cards)):
-            notes.append(message)
     if not cards and not notes:
         return None
     lead = " ".join(dict.fromkeys(notes))

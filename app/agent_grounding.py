@@ -39,24 +39,24 @@ _DOLLAR_WORD = re.compile(r"(?<![\w.,$])" + _NUM + _SCALE + r"\s?(?:dollars?|buc
 _USD_FIRST = re.compile(r"\bUSD\s?" + _NUM + _SCALE, re.IGNORECASE)
 
 _LABELED_PRICE = re.compile(
-    r"\b(?:price|cost|gmv|revenue|subtotal|amount|sticker)\s*(?:[:=]|is\b|was\b)\s*"
-    + _NUM + _SCALE + r"(?!\w|[.,]\d)", re.IGNORECASE,
+    r"\b(?:(?:price|cost|gmv|revenue|subtotal|amount|sticker)\s*(?:[:=]|is\b|was\b|of\b)|priced at|sells for)\s*"
+    + _NUM + _SCALE + r"(?!\w|[.,]\d|\s*%|[/-]\d)", re.IGNORECASE,
 )
 
 _COUNT_NOUNS = (
     r"orders?|items?|units?|copies|copy|cards?|sales?|products?|refunds?|returns?|cancellations?|cases?|"
     r"boxes|box|packs?|streams?|messages?|emails?|listings?|slabs?|singles?|pieces?|deals?|transactions?|"
-    r"bundles?|left|in\s+stock|available|sold|buyers?|customers?|drafts?"
+    r"etbs?|bundles?|left|in\s+stock|available|sold|buyers?|customers?|drafts?"
 )
 # 3 orders, 12 left, 2 sealed boxes, 999 Elite Trainer Boxes, 1,204 items in stock
 _COUNT = re.compile(
-    r"(?<![\w$.,/#-])" + r"(\d{1,3}(?:,\d{3})+|\d+)" + r"(?![\w.,/%:-])\s+(?:(?:sealed|open|paid|unpaid|cancelled|total|pending|active|new|remaining|elite trainer|booster)\s+)?(?:"
+    r"(?<![\w$.,/#-])" + r"(\d{1,3}(?:,\d{3})+|\d+)" + r"(?![\w.,/%:-])\s+(?:(?:sealed|open|paid|unpaid|cancelled|total|pending|active|new|remaining|elite trainer|booster|tiktok|shopify|pokemon|completed|repeat|unfulfilled|are)\s+){0,3}(?:"
     + _COUNT_NOUNS + r")\b",
     re.IGNORECASE,
 )
 # Orders: 42, Sold = 3
 _LABELED_COUNT = re.compile(
-    r"\b(?:" + _COUNT_NOUNS + r")\s*[:=]\s*(\d{1,3}(?:,\d{3})+|\d+)(?![\w/%:-]|[.,]\d|\s+(?:days?|hours?|minutes?|weeks?|months?|years?)\b)", re.IGNORECASE
+    r"\b(?:qty|quantity|stock|total|" + _COUNT_NOUNS + r")\s*[:=]\s*(\d{1,3}(?:,\d{3})+|\d+)(?![\w/%:-]|[.,]\d|\s+(?:days?|hours?|minutes?|weeks?|months?|years?)\b)", re.IGNORECASE
 )
 # "the top 5 products" or "the last 3 orders" describe a list, not a count.
 _LIST_WORD_BEFORE = re.compile(r"\b(?:top|first|last|latest|newest|recent|next|past|previous)\s+$", re.IGNORECASE)
@@ -108,6 +108,9 @@ class Evidence:
         """Dollar amounts and counted phrases written in text the agent saw."""
         for _text, value, _tolerance in _money_claims(text):
             self.money.add(value)
+        # A product name embedded in a shared message cannot prove a stock count.
+        self.labels.update(m[0].lower() for m in re.finditer(
+            r"\b151 (?:booster (?:box(?:es)?|bundles?|packs?)|elite trainer box(?:es)?)\b", text, re.I))
         for _text, value in _count_claims(text, self.labels):
             self.counts.add(value)
 
@@ -226,11 +229,13 @@ def _count_claims(answer: str, labels: Iterable[str] = ()) -> Iterable[tuple[str
         # A product name can itself end in "151 Booster Box". Never
         # suppress a different claim just because its digits occur in a name.
         phrase = match.group().lower()
-        if re.search(r"\b(?:booster box|elite trainer box|pack|box)$", phrase) and any(
+        if re.search(r"\b(?:booster bundles?|packs?|box(?:es)?)$", phrase) and any(
                 phrase in label for label in labels):
             continue
         yield match.group(0).strip(), float(match.group(1).replace(",", ""))
     for match in _LABELED_COUNT.finditer(text):
+        if re.match(r"(?:order|case|stream|product)\b", match[0], re.I) and match[1] in labels:
+            continue
         yield match.group(0).strip(), float(match.group(1).replace(",", ""))
 
 

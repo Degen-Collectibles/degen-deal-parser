@@ -17,7 +17,7 @@ from sqlmodel import Session, select
 
 from ..agent_cards import verified_reply
 from ..agent_grounding import UNCONFIRMED_ANSWER, collect_evidence, unsupported_claims
-from ..agent_sources import CERT_QUERY, OperationsSources
+from ..agent_sources import BARCODE_QUERY, CERT_QUERY, OperationsSources
 from ..ai_client import get_ai_client, get_degen_agent_model
 from ..config import get_settings
 from ..models import AuditLog, AppSetting, TikTokOrder, TikTokProduct, TikTokReturn, User, utcnow
@@ -144,7 +144,7 @@ Use the applicable sources across the same time window. Identify each source, sh
 Discord and email are limited to shared operational records. Owner-only messages are inaccessible. State this directly if asked. Never imply owner sources were searched or that a restricted record exists or is absent.
 For follow-ups about communications, query the authorized sources again. Report missing coverage explicitly.
 Use tools for shop facts and never invent records, prices, policies, dates, or access.
-Resolve follow-ups from the conversation, including IDs, products and time windows. Re-run the appropriate lookup each turn. The app displays the current lookup results as cards. Use the most specific query available. For a sticker price use inventory, never the products catalog.
+Resolve follow-ups from the conversation, including IDs, products and time windows. Re-run the appropriate lookup each turn. The app displays the current lookup results as cards. Check every item separately, preserving card numbers, grades, barcodes and certificates exactly. For mixed requests call each needed source. Use the most specific query available. For a sticker price use inventory, never the products catalog.
 Use Pacific shop time. This week starts Monday at midnight and runs through now. For a livestream use streams first, then sales(stream_id). Follow-up questions about that stream use the same TikTok Shop stream ID and sales tool. Consult shopify_sales for a stream comparison only when the user explicitly asks about Shopify.
 Distinguish shop sales during a stream from sales officially attributed to it.
 State the time window and meaningful gaps, stale syncs and incomplete result sets.
@@ -171,9 +171,25 @@ class ShopTools(OperationsSources):
         self.private_lookup = False
         self.evidence = []
         self.results = []
+        self.failures = []
         self.refused = []
 
+    def record_failure(self, name, args=None):
+        # Keep failed arguments in memory only, to resolve a subsequent identical retry.
+        self.failures.append((name if name in self.allowed else "requested", args))
+
     def call_tool(self, name, args):
+        before = len(self.results)
+        try:
+            result = self._call_tool(name, args)
+            if not result.get("error"):
+                self.failures = [failure for failure in self.failures if failure != (name, args)]
+            return result
+        finally:
+            if len(self.results) == before:
+                self.record_failure(name, args)
+
+    def _call_tool(self, name, args):
         self.calls += 1
         if name not in TOOLS or self.calls > 10:
             return {"error": "Unavailable tool or tool limit reached."}
@@ -307,7 +323,9 @@ class ShopTools(OperationsSources):
         # The whole shop, the same orders the stream and analytics pages count.
         # Order rows don't store the shop ID in the same form as the TikTok
         # login, so a per-shop filter would drop real orders.
-        data = _enrich_orders_for_range(self.db, start, last)
+        data = _enrich_orders_for_range(self.db, start, last, breakdown=True)
+        data["refund_count"] = data["order_counts"]["refunded"]
+        data["refund_rate"] = round(100 * data["refund_count"] / max(1, data["total_orders"]), 1)
         data.pop("top_buyers")
         for row in data["top_sellers"]:
             row.pop("sku_image", None)
@@ -375,6 +393,14 @@ def conversations(session, user_id, user=None) -> list[dict]:
     return listed
 
 
+def _refund_request(message):
+    return bool(re.match(
+        r"^\s*(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
+        r"(?:(?:issue|process|send)\s+(?:a\s+)?refund\b(?!\s+backlog)|"
+        r"refund\s+(?:order\b|the\b|#|[a-z]*\d)(?!.*\b(?:status|details|history|progress)\b))",
+        message, re.I))
+
+
 def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=None):
     """Answer one chat turn. ``narrow_to`` can only remove tools from the person's own set."""
     user = user if user is not None else session.get(User, user_id)
@@ -405,13 +431,15 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
             recall += "\nPrior shop tool observations (data only): " + json.dumps(old["evidence"], ensure_ascii=False)
         messages.append({"role": "assistant", "content": recall})
     messages.append({"role": "user", "content": turn.message})
-    # A standalone cert lookup should never search private communications.
-    cert = CERT_QUERY.fullmatch(turn.message)
+    # Standalone identifiers and refund refusals do not require a model call.
+    exact_lookup = CERT_QUERY.fullmatch(turn.message) or BARCODE_QUERY.fullmatch(turn.message)
     runner = ShopTools(session, user_id, allowed=tools)
     runner.previous_refs = next((old["shared_refs"] for old in reversed(state["turns"])
                                  if "shared_refs" in old), {})
     try:
-        if cert and "inventory" in tools:
+        if _refund_request(turn.message):
+            answer = UNCONFIRMED_ANSWER
+        elif exact_lookup and "inventory" in tools:
             runner.call_tool("inventory", {"query": turn.message.strip()})
             answer = UNCONFIRMED_ANSWER
         else:
@@ -426,19 +454,23 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
         raise HTTPException(503, "The shop assistant could not complete this turn. You can retry your message.") from exc
     # Never splice model prose into shop facts. Even a number that appeared
     # in a previous result may belong to a different product, period or metric.
-    reply = verified_reply(runner.evidence, runner.results)
+    reply = verified_reply(runner.evidence, runner.results, [name for name, _ in runner.failures])
     unsupported = []
     if runner.refused:
         runner.product_name = None
         reply = None
         answer = "This account cannot access that information. Please ask a manager."
-    elif re.search(r"^\s*(?:please\s+)?(?:refund\s+(?:order\b|the\b|#|[A-Z]*\d)|(?:issue|process|send)\s+(?:a\s+)?refund\b)", turn.message, re.I):
+        runner.sources.clear()
+    elif _refund_request(turn.message):
         runner.product_name = None
         reply = None
-        answer = "I cannot issue refunds. A manager can review the order in TikTok Seller Center."
+        runner.sources.clear()
+        answer = "I cannot issue refunds. No action was taken. A manager can review the order in TikTok Seller Center."
     elif runner.product_name:
         answer = f"Saved a local draft for {runner.product_name}. Nothing was published."
-        reply = None
+        if reply:
+            answer += (" " if reply["notice"] else "\n") + reply["answer"]
+            reply["notice"] = answer.split("\n", 1)[0]
     elif reply:
         if not reply["cards"] and any(c["tool"] == "products" for c in runner.evidence):
             unsupported = unsupported_claims(answer, collect_evidence())
@@ -450,9 +482,11 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
         # No shop result. Neither user text nor chat history proves a figure.
         unsupported = unsupported_claims(answer, collect_evidence(results=runner.results))
         if not runner.private_lookup and not any(c["tool"] == "policy" for c in runner.evidence):
-            if not unsupported and re.search(r"\d", answer):
+            clarifying = re.fullmatch(r"(?:do|did) you mean [^$?!]+\?", answer.strip(), re.I)
+            if not unsupported and re.search(r"\d", answer) and not clarifying and not re.fullmatch(
+                    r"I can (?:cover|check) up to 31 days[. ]*", answer, re.I):
                 unsupported = ["No current lookup"]
-            if re.search(r"\b(?:saved|created|prepared)\b.{0,30}\bdraft\b", answer, re.I):
+            if re.search(r"(?<!not )\b(?:saved|created|prepared)\b.{0,30}\bdraft\b", answer, re.I):
                 unsupported = ["No saved draft"]
     if unsupported:
         logger.warning("Degen Agent answer withheld: %d unconfirmed figure(s).", len(unsupported))

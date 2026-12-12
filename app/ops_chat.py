@@ -813,6 +813,8 @@ def run_chat_turn(
             if reserving and deadline - time.monotonic() < FINAL_ROUND_RESERVE_SECONDS:
                 # Slow lookups must not eat the time saved for the answer.
                 out_of_time = True
+                if hasattr(runner, "record_failure"):
+                    runner.record_failure(tool_name)
                 tool_result = {
                     "error": f"The {tool_name} lookup was not run: out of time. Answer with what you have "
                              "and say what you couldn't check.",

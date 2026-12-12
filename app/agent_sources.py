@@ -27,10 +27,11 @@ from .models import (
 )
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
+_LOOKUP = r"\s*(?:(?:look\s*up|check|price(?:\s+check)?(?:\s+(?:on|for))?|what(?:'s| is)(?: the price (?:of|on))?)\s+)?"
 CERT_QUERY = re.compile(
-    r"\s*(?:look\s*up\s+)?(?:(psa|bgs|cgc|sgc)\s+)?cert(?:ificate)?(?:\s+number)?[\s:#-]+(\d{5,20})[?. ]*",
-    re.I,
-)
+    _LOOKUP + r"(?:(psa|bgs|cgc|sgc)\s+)?(?(1)(?:cert(?:ificate)?(?:\s+number)?[\s:#-]+|#?)|cert(?:ificate)?(?:\s+number)?[\s:#-]+)"
+    r"(\d{5,20}(?:-\d{1,6})?)(?:\s+(psa|bgs|cgc|sgc))?[?. ]*", re.I)
+BARCODE_QUERY = re.compile(_LOOKUP + r"(?:barcode[\s:#]+)?(DGN-[a-z0-9-]+)[?. ]*", re.I)
 INVENTORY_RESULT_LIMIT = 20
 SOLD_OUT_LIMIT = 5
 PRICE_SOURCE_LABELS = {"list_price": "list price", "auto_price": "automatic price"}
@@ -54,13 +55,15 @@ def _identity_key(row):
 def _inventory_identity(row):
     """What a person needs to tell matching items apart at the counter."""
     graded = " ".join(part for part in (row.grading_company, row.grade) if part)
-    item = {"name": row.card_name, "set": row.set_name, "number": row.card_number,
+    item = {"name": row.card_name or "Unnamed item", "set": row.set_name, "number": row.card_number,
             "type": row.item_type, "language": row.language, "barcode": row.barcode}
     item["game"] = row.game
     if row.sealed_product_kind:
         item["sealed_product_kind"] = row.sealed_product_kind
     if row.variant:
         item["variant"] = row.variant
+    if row.cert_number:
+        item["cert_number"] = row.cert_number
     if graded:
         item["grade"] = graded
     elif row.condition:
@@ -114,12 +117,20 @@ class OperationsSources:
         # plurals and ETB/booster box style shorthand) must match a name, set,
         # number, condition or grade. Sellable stock sorts ahead of sold rows.
         cert = CERT_QUERY.fullmatch(query)
+        barcode = BARCODE_QUERY.fullmatch(query)
         if cert:
             lookup = select(InventoryItem).where(InventoryItem.archived_at.is_(None),
                 InventoryItem.item_type == "slab", InventoryItem.cert_number == cert[2])
-            if cert[1]:
-                lookup = lookup.where(func.lower(func.trim(InventoryItem.grading_company)) == cert[1].lower())
+            for grader in filter(None, (cert[1], cert[3])):
+                lookup = lookup.where(func.lower(func.trim(InventoryItem.grading_company)) == grader.lower())
             rows = self.db.exec(lookup.order_by(InventoryItem.id).limit(INVENTORY_RESULT_LIMIT + 1)).all()
+        elif barcode:
+            rows = self.db.exec(select(InventoryItem).where(InventoryItem.archived_at.is_(None),
+                InventoryItem.barcode.in_({barcode[1], barcode[1].upper(), barcode[1].lower()})
+            ).limit(INVENTORY_RESULT_LIMIT + 1)).all()
+            if not rows:
+                rows = [r for r in _search_inventory_items(self.db, barcode[1], limit=INVENTORY_RESULT_LIMIT + 1)
+                        if (r.barcode or "").casefold() == barcode[1].casefold()]
         else:
             rows = _search_inventory_items(self.db, query, limit=INVENTORY_RESULT_LIMIT + 1)
         self.sources["Degen inventory"] = "/inventory"
@@ -127,17 +138,20 @@ class OperationsSources:
         sellable = [row for row in listed if _sellable(row)]
         on_hold = [row for row in listed if row.status == INVENTORY_HELD]
         gone = [row for row in listed if not _sellable(row) and row.status != INVENTORY_HELD]
-        # A sold copy (say, looked up by its own barcode) doesn't make the item
-        # sold out when another copy of the same item is still for sale.
+        # A barcode or certificate identifies a particular copy, even after it sells.
+        exact = bool(cert or barcode or any(query.strip().casefold() in {
+            (r.cert_number or "").casefold(), (r.barcode or "").casefold()} for r in listed))
         in_stock = {_identity_key(row) for row in sellable}
         gone_items = {}
         for row in gone:
             identity = _identity_key(row)
-            if identity not in in_stock:
+            if exact:
+                gone_items[row.id] = row
+            elif identity not in in_stock:
                 gone_items.setdefault(identity, row)
         more = len(rows) > INVENTORY_RESULT_LIMIT
         sold_dates = {}
-        if gone_items:
+        if gone_items and not exact:
             # One query for all alternative copies and one for sale dates,
             # independent of the number of distinct products on this page.
             matching = or_(*(and_(*_same_item(row)) for row in gone_items.values()))
@@ -189,8 +203,12 @@ class OperationsSources:
         for identity, row in gone_items.items():
             if identity in in_stock:
                 continue
-            last_sold = sold_dates.get(identity)
             item = _inventory_identity(row)
+            if exact:
+                item["copy_status"] = "This copy sold" if row.status == INVENTORY_SOLD else "This copy is unavailable"
+                last_sold = row.sold_at if row.status == INVENTORY_SOLD else None
+            else:
+                last_sold = sold_dates.get(identity)
             item["last_sold_pacific"] = (_aware(last_sold).astimezone(PACIFIC).date().isoformat()
                                          if last_sold else None)
             sold_out.append(item)

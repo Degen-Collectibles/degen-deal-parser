@@ -356,3 +356,23 @@ def test_verified_cards_exclude_prices_on_unavailable_items():
     assert "Partial results" in result["notice"]
     assert "987" not in result["answer"] and "654" not in result["answer"]
     assert [row["kind"] for row in result["cards"]] == ["on_hold", "sold_out"]
+
+
+def test_text_product_number_is_never_a_count_and_percentages_are_not_prices():
+    seen = collect_evidence(results=[{"text": "Restocked 151 Booster Boxes", "order_id": "123456789"}])
+    assert 151 not in seen.counts
+    assert not unsupported_claims("Order: 123456789. Revenue was 20% higher.", seen)
+    for text in ("151 copies", "42 total paid orders", "999 sealed booster boxes", "999 ETBs",
+                 "Priced at 999.99", "Stock: 999", "999 unfulfilled orders"):
+        assert unsupported_claims(text, seen)
+
+
+def test_mixed_sources_and_retried_lookups():
+    from app.agent_cards import verified_reply
+    call = {"tool": "inventory", "arguments": {"query": "Mew"}}
+    for name, key in (("discord_search", "text"), ("email_search", "excerpt")):
+        result = verified_reply([call, call, {"tool": name, "arguments": {}}],
+                                [{"error": "retry"}, {"items": [], "on_hold": [], "sold_out": []},
+                                 {"messages": [{key: "Restock Friday"}]}])
+        assert "Restock Friday" in result["answer"] and "Mew" in result["answer"]
+        assert "Could not verify" not in result["answer"]

@@ -102,7 +102,7 @@
   // Each conversation can have one answer on the way. "New chat" stays usable
   // while it is, so a slow answer never leaves the page stuck. While a saved
   // chat is loading, nothing can be sent into the wrong conversation.
-  const pendingChats = new Set();
+  const pendingChats = new Map();
   const chatInputs = new Map(), failedSends = new Map();
   function restoreFailure() {
     const failure = failedSends.get(conversation);
@@ -123,7 +123,7 @@
     if (load ? chatLoading : chatBusy()) return;
     const taskId = ++activeChatTask;
     const asked = conversation;
-    if (load) chatLoading = true; else pendingChats.add(asked);
+    if (load) chatLoading = true; else pendingChats.set(asked, null);
     syncChatControls(); notice('Working…', false, 'chat');
     try {
       await fn();
@@ -638,7 +638,7 @@
   function openConversation(id) {
     const input = $('assistant-message');
     if (conversation) {
-      if (input.value) chatInputs.set(conversation, input.value);
+      if (input.value.trim()) chatInputs.set(conversation, input.value);
       else chatInputs.delete(conversation);
     }
     input.value = chatInputs.get(id) || '';
@@ -668,10 +668,10 @@
     catch (error) { return listed; }  // The list is a convenience; the chat still works without it.
     if (request !== recentRequest) return listed;  // A newer list is on its way.
     // Unsent drafts and failed first sends have no server history yet.
-    const local = [...new Set([...failedSends.keys(), ...chatInputs.keys()])]
+    const local = [...new Set([...failedSends.keys(), ...pendingChats.keys(), ...chatInputs.keys()])]
       .filter(id => !listed.some(item => item.conversation === id))
-      .map(id => ({conversation: id, title: failedSends.has(id) ? 'Send failed' : 'Unsent message'}));
-    const buttons = [...local, ...listed].filter(item => item.conversation !== conversation).slice(0, 5).map(item => {
+      .map(id => ({conversation: id, title: pendingChats.has(id) ? 'Sending message' : failedSends.has(id) ? 'Send failed' : 'Unsent message'}));
+    const buttons = [...local, ...listed.slice(0, 6)].filter(item => item.conversation !== conversation).map(item => {
       const button = document.createElement('button');
       button.type = 'button';
       button.dataset.chat = '';
@@ -761,6 +761,11 @@
       }
       addTurn(turn.question).append(answer);
     }
+    const sending = pendingChats.get(conversation);
+    if (sending && sending.request_id !== state.last_request) {
+      $('chat-empty').hidden = true;
+      addTurn(sending.message).classList.add('is-pending');
+    }
     chatVersion = state.version;
     scrollToTurn($('assistant-log').lastElementChild);
   }
@@ -770,6 +775,7 @@
       retryTurn = {conversation: asked, version: chatVersion, request_id: crypto.randomUUID(), message};
     }
     const turn = retryTurn;
+    pendingChats.set(asked, turn);
     if (failedSends.get(asked)?.turn.message === input.value) {
       input.value = '';
       fitComposer();
@@ -790,16 +796,17 @@
       // Show the saved conversation again. If that also fails, keep the first error.
       let saved = null;
       try { saved = await api('/chat/' + asked); } catch (recoveryError) { saved = null; }
+      pendingChats.set(asked, null);
       if (saved?.last_request !== turn.request_id) {
         failedSends.set(asked, {turn, error: error.message});
-        chatInputs.set(asked, message);
+        if (!chatInputs.has(asked)) chatInputs.set(asked, message);
       }
       if (conversation !== asked) { loadRecentChats(); return; }
       if (saved) {
         renderChat(saved);
         if (saved.last_request === turn.request_id) {
           // The answer finished after all.
-          input.value = '';
+          if (input.value === message) input.value = '';
           fitComposer();
           retryTurn = null;
           loadRecentChats();
@@ -825,8 +832,8 @@
     $('chat-new').onclick = () => { newConversation(); showView('agent'); loadRecentChats(); focusChat(); };
     $('chat-retry').onclick = () => {
       const failure = failedSends.get(conversation);
-      if (failure && !chatBusy()) chatTask(() => askManager(failure.turn.message));
-      else if ($('assistant-message').value.trim()) assistantForm.requestSubmit();
+      if ($('assistant-message').value.trim()) assistantForm.requestSubmit();
+      else if (failure && !chatBusy()) chatTask(() => askManager(failure.turn.message));
     };
     for (const link of document.querySelectorAll('.agent-views a')) {
       link.onclick = event => { if (plainClick(event)) { event.preventDefault(); showView(link.dataset.view); } };

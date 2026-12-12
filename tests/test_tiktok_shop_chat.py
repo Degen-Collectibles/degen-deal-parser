@@ -61,3 +61,19 @@ def test_agent_model_override_is_scoped_to_agent(monkeypatch):
     settings.ai_provider = "openai"
     settings.degen_agent_model = ""
     assert ai_client.get_degen_agent_model() == ai_client.get_fast_model()
+
+
+def test_order_breakdown_assigns_one_status_per_order():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[TikTokOrder.__table__])
+    now = utcnow()
+    with Session(engine) as db:
+        for i, (payment, status) in enumerate([
+                ("paid", "completed"), ("unpaid", ""), ("refunded", "cancelled"),
+                ("paid", "cancelled"), ("paid", "refund_requested"), ("", "unknown")]):
+            db.add(TikTokOrder(tiktok_order_id=f"T{i}", order_number=f"N{i}", created_at=now, updated_at=now,
+                               financial_status=payment, order_status=status, subtotal_price=10))
+        db.commit()
+        result = shop_chat.ShopTools(db).sales(now - timedelta(hours=1), now + timedelta(hours=1), "")
+        assert result["order_counts"] == dict(paid=1, unpaid=1, cancelled=1, refunded=1, pending=1, other=1)
+        assert result["total_orders"] == 6 and result["gmv"] == 10 and result["refund_count"] == 1

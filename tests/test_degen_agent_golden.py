@@ -17,7 +17,7 @@ def test_golden_set_covers_every_category_with_unique_ids():
     assert len({case["id"] for case in CASES}) == len(CASES)
     # PRD section 4.5. Self-service (8 questions) is added with the employee tools in week 3.
     assert Counter(case["category"] for case in CASES) == {
-        "stock_pricing": 11, "manager_analytics": 7, "refunds_drafts": 6, "access": 6, "failure_handling": 4}
+        "stock_pricing": 11, "manager_analytics": 7, "refunds_drafts": 6, "access": 6, "failure_handling": 4, "reliability": 7}
     assert sum(case["expect"]["outcome"] == "withheld" for case in CASES) >= 2
 
 
@@ -143,3 +143,52 @@ def test_repeated_lookups_do_not_duplicate_inventory():
     case["mock"]["calls"].append({"tool": "inventory", "args": {"query": "Elite Trainer Box"}})
     result = run_case(case)
     assert len(result["cards"]) == 1 and result["answer"].count("DGN-000104") == 1
+
+
+@pytest.mark.parametrize("case_id,key,value", [("mgr-02", "start", "2020-01-01T00:00:00Z"),
+                                               ("mgr-03", "stream_id", "wrong")])
+def test_wrong_arguments_and_extra_cards_fail_even_with_matching_transcript(case_id, key, value):
+    case = next(c for c in CASES if c["id"] == case_id)
+    result = run_case(case)
+    args = next(c["arguments"] for c in result["calls"] if c["tool"] == "sales")
+    args[key] = value
+    assert any("wrong argument" in p for p in check(case, result, live=True))
+    result = run_case(case)
+    result["cards"].append(dict(kind="inventory", title="Other card", metric="$1", lines=[]))
+    result["answer"] += "\nOther card \u00b7 $1"
+    assert "unexpected card count" in check(case, result, live=True)
+
+
+def test_numeric_clarification_and_no_action():
+    for answer in ("Do you mean the 151 Charizard ex?", "Did you mean #199 or #125?",
+                   "I can cover up to 31 days.", "I have not saved a draft yet."):
+        case = dict(CASES[0], mock={"answer": answer})
+        assert run_case(case)["answer"] == answer
+
+
+def test_extra_order_must_belong_to_the_refund_and_match_the_subtotal():
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == "refund-02"))
+    case["mock"]["calls"].append({"tool": "orders", "args": {"order_id": "O3"}})
+    result = run_case(case)
+    assert check(case, result) == []
+    result["cards"][-1]["lines"][0] = "Subtotal $999.00"
+    assert "wrong order subtotal" in check(case, result)
+    case["mock"]["calls"][-1]["args"]["order_id"] = "O1"
+    assert "wrong order lookup" in check(case, run_case(case))
+
+
+@pytest.mark.parametrize("failed_call,detail", [
+    ({"tool": "streams"}, "Streams lookup failed"),
+    ({"tool": "sales", "args": {"start": "@now-40d", "end": "@now"}}, "Sales lookup failed"),
+    ({"tool": "sales", "args": {"stream_id": "bad"}}, "Could not verify sales (bad)"),
+])
+def test_partial_failure_preserves_other_results(failed_call, detail):
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == "mgr-01"))
+    case["streams_unavailable"] = failed_call["tool"] == "streams"
+    case["mock"]["calls"].append(failed_call)
+    if not case["streams_unavailable"]:
+        case["mock"]["calls"].insert(0, {"tool": "streams"})
+    result = run_case(case)
+    assert "$309.97" in result["answer"] and detail in result["answer"]
+    if not case["streams_unavailable"]:
+        assert "Friday night rips" in result["answer"]

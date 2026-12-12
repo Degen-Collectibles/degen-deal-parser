@@ -207,17 +207,18 @@ def test_inventory_answers_only_what_can_be_sold_today():
         zero = tool.call_tool("inventory", {"query": "alakazam"})
         assert zero["items"] == [] and zero["sold_out"][0]["name"] == "Alakazam ex"
 
-        # Looking up a sold copy by its barcode finds the identical copy still for sale.
+        # Only a name search may offer another copy.
         sold_copy = tool.call_tool("inventory", {"query": "DGN-SOLD"})
-        assert [item["barcode"] for item in sold_copy["items"]] == ["DGN-STOCK"] and sold_copy["sold_out"] == []
+        assert not sold_copy["items"] and sold_copy["sold_out"][0]["barcode"] == "DGN-SOLD"
+        assert tool.inventory("Charizard ex")["items"][0]["barcode"] == "DGN-STOCK"
 
         # The sold-out date is the latest sale of any copy, not of whichever row came back.
-        gengar = tool.call_tool("inventory", {"query": "DGN-OLD-SALE"})
+        gengar = tool.call_tool("inventory", {"query": "Gengar ex"})
         assert gengar["sold_out"][0]["last_sold_pacific"] == (now - timedelta(days=5)).astimezone(
             agent_sources.PACIFIC).date().isoformat()
         assert "189" not in json.dumps(gengar["sold_out"])
         box = tool.call_tool("inventory", {"query": "DGN-BOX"})
         assert not box["items"] and box["sold_out"][0]["sealed_product_kind"] == "booster_box"
-        copies = tool.call_tool("inventory", {"query": "DGN-BLANK"})
+        copies = tool.call_tool("inventory", {"query": "Mimikyu"})
         assert len(copies["items"]) == 20 and copies["more"] and not copies["sold_out"]
 

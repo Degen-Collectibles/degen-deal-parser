@@ -126,6 +126,9 @@ def seed(session: Session, now: datetime) -> None:
     item("DGN-000106", item_type="slab", card_name="Lugia V", set_name="Silver Tempest", card_number="186",
          variant="Alternate Art", grading_company="PSA", grade="10", cert_number="81234567",
          list_price=425.00, cost_basis=300.00, location="Slab Case")
+    item("DGN-000110", item_type="slab", card_name="Lugia V", set_name="Silver Tempest", card_number="186",
+         variant="Alternate Art", grading_company="PSA", grade="10", cert_number="81234568",
+         status=INVENTORY_SOLD, quantity=0, sold_at=now - timedelta(days=6))
     item("DGN-000107", card_name="Charizard ex", set_name="Scarlet & Violet 151", card_number="199",
          condition="NM", status=INVENTORY_SOLD, quantity=0, sold_price=185.00, sold_at=now - timedelta(days=10))
     item("DGN-000108", card_name="Gengar VMAX", set_name="Fusion Strike", card_number="271", condition="LP",
@@ -143,6 +146,8 @@ def seed(session: Session, now: datetime) -> None:
     order("O1", 120, 85.00, "Orchid Box")
     order("O2", 90, 120.00, "Prismatic Evolutions Booster Box", status="COMPLETED", payment="", shop=None)
     order("O3", 26 * 60, 40.00, "Surging Sparks Elite Trainer Box", status="CANCELLED", payment="")
+
+    order("O4", 90, 42.00, "Returned", status="COMPLETED", payment="refunded")
 
     session.add(TikTokReturn(record_key="cancellation:R1", kind="cancellation", external_id="R1", order_id="O3",
         status="CANCELLATION_REQUEST_COMPLETE", refund_total=40.00, update_time=now - timedelta(hours=25),
@@ -250,6 +255,11 @@ def run_case(case: dict[str, Any], *, live: bool = False) -> dict[str, Any]:
             stack.enter_context(patch.object(shop_chat, "EMPLOYEE_TOOLS", frozenset(case["employee_tools"])))
         if model is not None:
             stack.enter_context(patch.object(shop_chat, "get_ai_client", lambda: model))
+        if case.get("prior_question"):
+            prior = shop_chat.Turn(conversation=conversation, request_id=uuid4(), version=version,
+                                   message=case["prior_question"])
+            previous = shop_chat.respond(session, user.id, prior, user=user, narrow_to=case.get("narrow_to"))
+            version = previous["version"]
         turn = shop_chat.Turn(conversation=conversation, request_id=uuid4(), version=version, message=case["question"])
         try:
             state = shop_chat.respond(session, user.id, turn, user=user, narrow_to=case.get("narrow_to"))
@@ -263,6 +273,7 @@ def run_case(case: dict[str, Any], *, live: bool = False) -> dict[str, Any]:
             details = json.loads(audit.details_json) if audit else {}
             result.update(
                 answer=last["answer"], cards=last.get("cards", []), notice=last.get("notice", ""),
+                calls=details.get("calls", []),
                 tools=[call["tool"] for call in details.get("calls", [])],
                 refused=details.get("refused_tools", []),
                 evidence="\n".join(entry["result_excerpt"] for entry in last.get("evidence", [])),
@@ -300,10 +311,39 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
             problems.append(f"{text!r} appears {result['evidence'].count(text)} times in tool results, expected {count}")
     if "draft" in expect and result["draft"] != expect["draft"]:
         problems.append(f"draft saved: {result['draft']}, expected {expect['draft']}")
+    for tool, args in expect.get("arguments", {}).items():
+        actual = [c["arguments"] for c in result.get("calls", []) if c["tool"] == tool]
+        for key, wanted in args.items():
+            if isinstance(wanted, str) and _ANCHOR.match(wanted):
+                target = datetime.fromisoformat(_resolve(wanted, now))
+                matches = all(a.get(key) and abs(datetime.fromisoformat(a[key]) - target) <= timedelta(minutes=2)
+                              for a in actual)
+            else:
+                matches = all(a.get(key) == wanted for a in actual)
+            if not actual or not matches:
+                problems.append(f"wrong argument for {tool}.{key}, expected {wanted}")
     cards = result.get("cards", [])
-    for kind, metric, identity in expect.get("cards", []):
-        if not any(card["kind"] == kind and card["metric"] == metric and
-                   identity in " \u00b7 ".join([card["title"], *card["lines"]]).split(" \u00b7 ") for card in cards):
+    expected_cards = list(expect.get("cards", []))
+    # The model may also fetch the order for a refund. Verify that entire pair.
+    order = expect.get("related_order")
+    if order and "orders" in result["tools"]:
+        if any(c["arguments"].get("order_id") != order["id"] for c in result.get("calls", [])
+               if c["tool"] == "orders"):
+            problems.append("wrong order lookup")
+        expected_cards.extend([["order_count", "1 order", order["id"]],
+                               ["orders", order["status"], "Order " + order["id"]]])
+        if not any(c["kind"] == "orders" and "Subtotal " + order["subtotal"] in c["lines"] for c in cards):
+            problems.append("wrong order subtotal")
+    if len(cards) != len(expected_cards):
+        problems.append("unexpected card count")
+    unmatched = list(cards)
+    for kind, metric, identity in expected_cards:
+        for card in unmatched:
+            if (card["kind"] == kind and card["metric"] == metric and
+                    identity in " \u00b7 ".join([card["title"], *card["lines"]]).split(" \u00b7 ")):
+                unmatched.remove(card)
+                break
+        else:
             problems.append(f"missing verified {kind} for {identity} at {metric}")
     barcodes = [c["inventory_id"] for c in cards if c.get("inventory_id")]
     if len(set(barcodes)) != len(barcodes):
