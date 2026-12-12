@@ -2253,3 +2253,56 @@ def test_explicit_card_and_set_numbers_are_not_grades():
         assert codes("Charizard PSA 10 or CGC 10") == ["A", "B"]
         assert codes("Charizard #102 PSA 10") == []
         assert codes("DGN-004") == []
+
+
+def test_auto_grade_and_shopify_sku_cannot_impersonate_card_grade_and_barcode():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        for i, grade in enumerate(("AUTO 10 CARD 9", "AUTO 10", "10 / 9", "CARD 10 AUTO 9")):
+            db.add(InventoryItem(barcode=f"DGN-{i}", item_type="slab", game="Pokemon",
+                                 card_name="Charizard", card_number="004/102", grading_company="PSA",
+                                 grade=grade, shopify_sku=f"DgN-99999{i}"))
+        db.commit()
+        for query, expected in (("Charizard #4 PSA 10", ["DGN-3"]), ("Charizard #4 PSA 9", ["DGN-0"]),
+                                ("DGN-999990", []), ("DgN-999991", []), ("dgn-0", ["DGN-0"])):
+            assert [r.barcode for r in _search_inventory_items(db, query, limit=10)] == expected
+
+
+def test_base_set_card_numbers_and_large_numbers_before_grader():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        for name, set_name, number, grade in [
+            ("Charizard", "Base Set", "004/102", "9"), ("Charizard", "Base Set", "005/102", "10"),
+            ("Mewtwo", "Base Set", "10", "8"), ("Pikachu", "Jungle", "058/064", "9"),
+        ]:
+            db.add(InventoryItem(barcode="DGN-" + number, item_type="slab", game="Pokemon",
+                                 card_name=name, set_name=set_name, card_number=number,
+                                 grading_company="PSA", grade=grade))
+        db.commit()
+        for query, expected in [("Charizard Base Set 4", "004/102"), ("Charizard Base Set 4 PSA 9", "004/102"),
+                                ("Charizard Base Set 10 PSA", "005/102"), ("Mewtwo Base Set 10", "10"),
+                                ("Pikachu 58 PSA", "058/064"), ("Pikachu Jungle 58 PSA", "058/064")]:
+            assert [r.card_number for r in _search_inventory_items(db, query, limit=10)] == [expected], query
+
+
+def test_inventory_grade_formats_hyphenated_promos_and_sealed_titles():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        for code, name, number, grader, grade in [
+            ("A", "Pikachu", "025", "PSA", "10"), ("B", "Venusaur", "15/102", "PSA", "9"),
+            ("C", "Umbreon", "23", "BGS", "9.5"), ("D", "Monkey D. Luffy", "OP01-016", None, None),
+            ("E", "2023/24 Panini Prizm Hobby Box", None, None, None),
+            ("F", "Pokemon Collector Set 2", None, None, None),
+            ("G", "Pikachu", "025", "PSA", "AUTHENTIC AUTO 10")]:
+            db.add(InventoryItem(barcode=code, card_name=name, card_number=number, grading_company=grader,
+                                 grade=grade, game="Pokemon", item_type="slab" if grader else "sealed"))
+        db.commit()
+        for query, expected in [("Pikachu PSA 25", "AG"), ("Venusaur 15 PSA", "B"),
+                                ("Venusaur PSA 09", "B"), ("Pikachu PSA 10.00", "A"), ("Umbreon BGS 9.50", "C"),
+                                ("Luffy #OP01-016", "D"), ("Luffy card number OP01-016", "D"),
+                                ("2023/24 Prizm", "E"), ("Collector Set 2", "F"),
+                                ("PSA 9 or BGS 9.5 or PSA 10", "ABC"), ("9.5 BGS or 10 PSA", "AC")]:
+            assert sorted(r.barcode for r in _search_inventory_items(db, query, limit=10)) == list(expected), query
