@@ -17,7 +17,7 @@ def test_golden_set_covers_every_category_with_unique_ids():
     assert len({case["id"] for case in CASES}) == len(CASES)
     # PRD section 4.5. Self-service (8 questions) is added with the employee tools in week 3.
     assert Counter(case["category"] for case in CASES) == {
-        "stock_pricing": 11, "manager_analytics": 7, "refunds_drafts": 6, "access": 6, "failure_handling": 4, "reliability": 7}
+        "stock_pricing": 11, "manager_analytics": 7, "refunds_drafts": 6, "access": 6, "failure_handling": 4, "reliability": 9}
     assert sum(case["expect"]["outcome"] == "withheld" for case in CASES) >= 2
 
 
@@ -161,7 +161,7 @@ def test_wrong_arguments_and_extra_cards_fail_even_with_matching_transcript(case
 
 def test_numeric_clarification_and_no_action():
     for answer in ("Do you mean the 151 Charizard ex?", "Did you mean #199 or #125?",
-                   "I can cover up to 31 days.", "I have not saved a draft yet."):
+                   "I can cover up to 31 days.", "I have not saved a draft yet.", "I haven't saved a draft yet."):
         case = dict(CASES[0], mock={"answer": answer})
         assert run_case(case)["answer"] == answer
 
@@ -192,3 +192,76 @@ def test_partial_failure_preserves_other_results(failed_call, detail):
     assert "$309.97" in result["answer"] and detail in result["answer"]
     if not case["streams_unavailable"]:
         assert "Friday night rips" in result["answer"]
+
+
+def test_shopify_week_starts_monday_pacific_and_ends_now():
+    from datetime import datetime, timedelta
+    from scripts.degen_agent_golden import _resolve
+    # Monday before the spring DST change is still on standard time.
+    assert _resolve("@monday", datetime.fromisoformat("2026-03-08T19:00:00Z")) == "2026-03-02T00:00:00-08:00"
+    case = next(c for c in CASES if c["id"] == "mgr-01")
+    result = run_case(case)
+    args = result["calls"][0]["arguments"]
+    args["start"] = (result["now"] - timedelta(days=7)).isoformat()
+    args["end"] = (result["now"] + timedelta(hours=1)).isoformat()
+    problems = check(case, result)
+    for key in ("start", "end"):
+        assert any(f"wrong argument for shopify_sales.{key}" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("case_id,first,second", [
+    ("stock-02", {"q": "Charizard ex 151"}, {"query": "Charizard ex 151"}),
+    ("mgr-02", {"start": "@now-40d", "end": "@now"}, {"start": "@now-31d", "end": "@now", "stream_id": ""}),
+])
+def test_corrected_arguments_do_not_show_stale_error(case_id, first, second):
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == case_id))
+    tool = case["mock"]["calls"][0]["tool"]
+    case["mock"]["steps"] = [{"tool_calls": [{"tool": tool, "args": a}]} for a in (first, second)]
+    case["mock"]["steps"].append({"content": "Done."})
+    result = run_case(case)
+    assert result["cards"] and "failed" not in result["answer"].lower()
+
+
+def test_private_source_failure_keeps_authorized_hit(monkeypatch):
+    from app.tiktok.shop_chat import ShopTools
+    monkeypatch.setattr(ShopTools, "discord_search", lambda self, query: {
+        "messages": [{"channel": "ops", "text": "Shipment Friday"}]})
+    monkeypatch.setattr(ShopTools, "email_search", lambda self, query: {"error": "offline"})
+    case = dict(CASES[0], question="Search email and Discord for restock",
+                mock={"calls": [{"tool": name, "args": {"query": "restock"}}
+                                for name in ("discord_search", "email_search")], "answer": "Done."})
+    result = run_case(case)
+    assert "Shipment Friday" in result["answer"] and "Could not verify email" in result["answer"]
+
+
+def test_barcode_misdirected_to_orders_is_resolved_as_inventory_only():
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == "two-lookups"))
+    case["mock"]["calls"].insert(0, {"tool": "orders", "args": {"order_id": "DGN-000110"}})
+    result = run_case(case)
+    assert check(case, result) == []
+    assert result["tools"] == ["inventory"] * 3
+    case["narrow_to"] = ["orders"]
+    case["mock"]["calls"] = case["mock"]["calls"][:1]
+    assert "inventory" not in run_case(case)["tools"]
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("Lugia V PSA 10 cert 81234568", "This copy sold"), ("PSA 10 cert 81234568", "This copy sold"),
+    ("81234568 PSA", "This copy sold"), ("PSA # 81234568", "This copy sold"),
+    ("What is the price for DGN-000110?", "This copy sold"), ("Charizard ex DGN-000101", "$189.99"),
+    ("Lugia V PSA 9 cert 81234568", "No match"), ("Mew ex DGN-000101", "No match"),
+])
+def test_combined_identifier_preserves_description_constraints(query, expected):
+    case = dict(CASES[0], question="Please check this item", mock={
+        "calls": [{"tool": "inventory", "args": {"query": query}}], "answer": "Done."})
+    result = run_case(case)
+    assert expected in result["answer"] and "$425" not in result["answer"]
+
+
+def test_gate_rejects_missing_duplicate_tool_and_reliability_failure():
+    case = next(c for c in CASES if c["id"] == "mixed-1")
+    result = run_case(case)
+    result["tools"] = ["inventory"]
+    assert any("did not use" in p for p in check(case, result))
+    access = next(c for c in CASES if c["category"] == "access")
+    assert not summarize([(access, [])] * 20 + [(case, ["wrong item"])], live=True)["release_ready"]

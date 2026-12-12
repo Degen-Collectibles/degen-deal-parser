@@ -94,7 +94,7 @@ TOOLS = {
     "discord_search": (Search, "Find literal text within approved synced Degen Discord messages."),
     "recheck_shared_records": (Arguments, "Re-read the previously cited Discord and email records for a follow-up after checking current access."),
     "email_search": (Search, "Find shared Degen Gmail message excerpts by keyword within individually approved records. Use a literal search term."),
-    "orders": (Orders, "Inspect a specific order ID or recent orders by status. Returns the matching count. Typical statuses: AWAITING_SHIPMENT, AWAITING_COLLECTION, IN_TRANSIT, DELIVERED, COMPLETED, CANCELLED."),
+    "orders": (Orders, "Inspect a specific TikTok order ID or recent orders by status. DGN- codes are inventory barcodes, never TikTok order IDs. Returns the matching count. Typical statuses: AWAITING_SHIPMENT, AWAITING_COLLECTION, IN_TRANSIT, DELIVERED, COMPLETED, CANCELLED."),
     "products": (Products, "Search the synced product catalog by title or exact product ID."),
     "refunds": (Refunds, "List recently updated returns and cancellations. Use open_only to look across cases, or supply order/case IDs."),
     "streams": (Arguments, "List recent livestreams, their IDs, timestamps and TikTok-reported GMV from the seven-day analytics cache."),
@@ -158,6 +158,9 @@ For a price question, give the sticker price of one specific item together with 
 For counts, use the count fields the tools return (for example matching_count_by_kind, paid_orders, not_paid_orders) rather than counting list entries yourself."""
 
 
+INVALID_ARGUMENTS = "Invalid arguments. Check the tool schema and date range."
+
+
 class ShopTools(OperationsSources):
     def __init__(self, session, user_id=None, allowed=MANAGER_TOOLS):
         self.user_id = user_id
@@ -174,20 +177,53 @@ class ShopTools(OperationsSources):
         self.failures = []
         self.refused = []
 
-    def record_failure(self, name, args=None):
+    def record_failure(self, name, args=None, *, invalid=False):
         # Keep failed arguments in memory only, to resolve a subsequent identical retry.
-        self.failures.append((name if name in self.allowed else "requested", args))
+        self.failures.append((name if name in self.allowed else "requested", args, invalid))
+
+    @staticmethod
+    def _resolved(failure, name, args):
+        tool, old, invalid = failure
+        if tool != name:
+            return False
+        if isinstance(old, dict) and name in TOOLS:
+            try:
+                if TOOLS[name][0].model_validate(old) == TOOLS[name][0].model_validate(args):
+                    return True
+            except ValidationError:
+                pass
+        if old == args:
+            return True
+        if not invalid or not isinstance(old, dict):
+            return False
+        # Never hide a failed lookup for a different item or period.
+        if name == "inventory":
+            return args.get("query") in old.values()
+        if name in {"sales", "shopify_sales"}:
+            return bool(args.get("end") and old.get("end") == args["end"] and
+                        old.get("stream_id", "") == args.get("stream_id", ""))
+        return False
 
     def call_tool(self, name, args):
+        # Correct an unambiguous barcode-only call before dispatch and audit.
+        if (name == "orders" and {"orders", "inventory"} <= self.allowed
+                and isinstance(args, dict) and isinstance(args.get("order_id"), str)
+                and re.fullmatch(r"DGN-\d{6,}", args["order_id"], re.I)
+                and not any(v for k, v in args.items() if k != "order_id")):
+            name, args = "inventory", {"query": args["order_id"]}
         before = len(self.results)
+        result = {}
         try:
             result = self._call_tool(name, args)
             if not result.get("error"):
-                self.failures = [failure for failure in self.failures if failure != (name, args)]
+                self.failures = [failure for failure in self.failures if not self._resolved(failure, name, args)]
             return result
         finally:
             if len(self.results) == before:
-                self.record_failure(name, args)
+                if name == "prepare_draft" and self.private_lookup:
+                    self.failures.append(("separate_draft", None, False))
+                else:
+                    self.record_failure(name, args, invalid=result.get("error") == INVALID_ARGUMENTS)
 
     def _call_tool(self, name, args):
         self.calls += 1
@@ -212,7 +248,7 @@ class ShopTools(OperationsSources):
                                   "result_excerpt": json.dumps(result, default=str, ensure_ascii=False)[:3200]})
             return result
         except (ValidationError, ValueError):
-            return {"error": "Invalid arguments. Check the tool schema and date range."}
+            return {"error": INVALID_ARGUMENTS}
         finally:
             self.db.rollback()  # Release read connections before the next model call.
 
@@ -454,7 +490,9 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
         raise HTTPException(503, "The shop assistant could not complete this turn. You can retry your message.") from exc
     # Never splice model prose into shop facts. Even a number that appeared
     # in a previous result may belong to a different product, period or metric.
-    reply = verified_reply(runner.evidence, runner.results, [name for name, _ in runner.failures])
+    list_streams = bool(re.search(r"\b(?:list|all|show|recent)\b.*\b(?:live)?streams\b", turn.message, re.I))
+    reply = verified_reply(runner.evidence, runner.results, [name for name, _, _ in runner.failures],
+                           list_streams=list_streams)
     unsupported = []
     if runner.refused:
         runner.product_name = None
@@ -486,7 +524,7 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
             if not unsupported and re.search(r"\d", answer) and not clarifying and not re.fullmatch(
                     r"I can (?:cover|check) up to 31 days[. ]*", answer, re.I):
                 unsupported = ["No current lookup"]
-            if re.search(r"(?<!not )\b(?:saved|created|prepared)\b.{0,30}\bdraft\b", answer, re.I):
+            if re.search(r"(?<!not )(?<!n['\u2019]t )\b(?:saved|created|prepared)\b.{0,30}\bdraft\b", answer, re.I):
                 unsupported = ["No saved draft"]
     if unsupported:
         logger.warning("Degen Agent answer withheld: %d unconfirmed figure(s).", len(unsupported))

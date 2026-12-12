@@ -104,11 +104,22 @@
   // chat is loading, nothing can be sent into the wrong conversation.
   const pendingChats = new Map();
   const chatInputs = new Map(), failedSends = new Map();
+  function showRetry(failure) {
+    const row = $('chat-retry-row');
+    row.hidden = false;
+    $('chat-retry').textContent = failure.separateDraft ? 'Retry failed message' : 'Try again';
+    let original = row.querySelector('span');
+    if (!original) {
+      original = document.createElement('span');
+      row.prepend(original);
+    }
+    original.textContent = failure.separateDraft ? 'Failed: ' + failure.turn.message + ' ' : '';
+  }
   function restoreFailure() {
     const failure = failedSends.get(conversation);
     if (!failure) return;
     retryTurn = failure.turn.version === chatVersion ? failure.turn : null;
-    $('chat-retry-row').hidden = false;
+    showRetry(failure);
     notice(failure.error, true, 'chat');
   }
   let chatLoading = false, activeChatTask = 0;
@@ -798,7 +809,8 @@
       try { saved = await api('/chat/' + asked); } catch (recoveryError) { saved = null; }
       pendingChats.set(asked, null);
       if (saved?.last_request !== turn.request_id) {
-        failedSends.set(asked, {turn, error: error.message});
+        const draft = conversation === asked ? input.value : chatInputs.get(asked);
+        failedSends.set(asked, {turn, error: error.message, separateDraft: !!draft && draft !== message});
         if (!chatInputs.has(asked)) chatInputs.set(asked, message);
       }
       if (conversation !== asked) { loadRecentChats(); return; }
@@ -814,13 +826,13 @@
         }
         if (saved.version !== turn.version) retryTurn = null;
       } else {
-        pending.remove();
+        $('assistant-log').querySelector('.is-pending')?.remove();
         $('chat-empty').hidden = $('assistant-log').childElementCount > 0;
       }
       if (!input.value) input.value = message;
       retryTurn = saved && saved.version !== turn.version ? null : turn;
       fitComposer();
-      $('chat-retry-row').hidden = false;
+      showRetry(failedSends.get(asked));
       throw error;
     }
     if (retryTurn === turn) retryTurn = null;
@@ -832,7 +844,7 @@
     $('chat-new').onclick = () => { newConversation(); showView('agent'); loadRecentChats(); focusChat(); };
     $('chat-retry').onclick = () => {
       const failure = failedSends.get(conversation);
-      if ($('assistant-message').value.trim()) assistantForm.requestSubmit();
+      if (!failure?.separateDraft && $('assistant-message').value.trim()) assistantForm.requestSubmit();
       else if (failure && !chatBusy()) chatTask(() => askManager(failure.turn.message));
     };
     for (const link of document.querySelectorAll('.agent-views a')) {

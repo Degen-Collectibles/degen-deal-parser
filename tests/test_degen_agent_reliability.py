@@ -360,6 +360,7 @@ def test_verified_cards_exclude_prices_on_unavailable_items():
 
 def test_text_product_number_is_never_a_count_and_percentages_are_not_prices():
     seen = collect_evidence(results=[{"text": "Restocked 151 Booster Boxes", "order_id": "123456789"}])
+    assert 151 not in collect_evidence(results=[{"text": "Restocked 151 ETBs"}]).counts
     assert 151 not in seen.counts
     assert not unsupported_claims("Order: 123456789. Revenue was 20% higher.", seen)
     for text in ("151 copies", "42 total paid orders", "999 sealed booster boxes", "999 ETBs",
@@ -376,3 +377,41 @@ def test_mixed_sources_and_retried_lookups():
                                  {"messages": [{key: "Restock Friday"}]}])
         assert "Restock Friday" in result["answer"] and "Mew" in result["answer"]
         assert "Could not verify" not in result["answer"]
+
+
+def test_separate_refund_misses_and_shared_outage_stay_distinct():
+    from app.agent_cards import verified_reply
+    calls = [dict(tool="refunds", arguments=dict(open_only=False, ids=[order])) for order in ("O1", "O2")]
+    empty = dict(matching_count_by_kind=dict(returns=0, cancellations=0),
+                 sync=dict(state="unknown", last_success=None), cases=[])
+    calls.append(dict(tool="recheck_shared_records", arguments={}))
+    result = verified_reply(calls, [empty, empty, {"email": {"error": "offline"}}])
+    assert len(result["cards"]) == 2
+    assert "O1" in result["answer"] and "O2" in result["answer"]
+    assert "Could not check shared Email" in result["notice"] and "No matching" not in result["notice"]
+
+
+def test_sales_for_two_streams_take_priority_over_cached_sessions():
+    from app.agent_cards import verified_reply
+    window = "2026-12-01T12:00:00Z"
+    streams = [{"id": f"S{i}", "title": f"Stream {i}", "start_time": window, "gmv": 1} for i in range(30)]
+    calls = [dict(tool="streams", arguments={})]
+    results = [dict(streams=streams)]
+    for i in (1, 2):
+        calls.append(dict(tool="sales", arguments=dict(stream_id=f"S{i}")))
+        results.append(dict(start=window, end_exclusive=window, paid_orders=1, gmv=1, total_items=1, aov=1,
+                            order_counts={"paid": 1}, top_sellers=[
+                                dict(title=f"Seller {i}-{j}", qty=1, revenue=1) for j in range(5)]))
+    reply = verified_reply(calls, results)
+    assert len(reply["cards"]) == 14 and not reply["notice"]
+    assert "Stream 29" not in reply["answer"] and "Seller 2-4" in reply["answer"]
+    listed = verified_reply(calls, results, list_streams=True)
+    assert "Partial results" in listed["notice"] and "Seller 2-4" in listed["answer"]
+
+
+def test_missing_shared_refs_and_separate_listing_request_are_explained():
+    from app.agent_cards import verified_reply
+    reply = verified_reply([dict(tool="recheck_shared_records", arguments={}), dict(tool="inventory", arguments={})],
+                           [{}, dict(items=[], sold_out=[], on_hold=[])], ["separate_draft"])
+    assert "No prior shared records" in reply["notice"]
+    assert "No draft was saved" in reply["notice"] and "lookup failed" not in reply["notice"]

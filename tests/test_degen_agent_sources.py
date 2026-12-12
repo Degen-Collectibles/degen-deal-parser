@@ -184,6 +184,9 @@ def test_inventory_answers_only_what_can_be_sold_today():
                             updated_at=now)
             db.add(InventoryItem(barcode=barcode, card_name=name, **{**defaults, **fields}))
 
+        for i, age in enumerate((3, 10)):
+            card(f"DGN-SLAB-{i}", "Lugia V", item_type="slab", grading_company="PSA", grade="10",
+                 cert_number=f"8888888{i}", status="sold", quantity=0, sold_at=now - timedelta(days=age))
         card("DGN-HOLD", "Mew ex", status="held")
         card("DGN-ZERO", "Alakazam ex", quantity=0)
         card("DGN-OLD-SALE", "Gengar ex", status="sold", quantity=0, sold_at=now - timedelta(days=20))
@@ -200,6 +203,10 @@ def test_inventory_answers_only_what_can_be_sold_today():
         db.commit()
         tool = ShopTools(db, user_id=7)
 
+        group = tool.inventory("Lugia V")["sold_out"][0]
+        assert "cert_number" not in group and "barcode" not in group
+        assert group["last_sold_pacific"] == tool.inventory("cert 88888880")["sold_out"][0]["last_sold_pacific"]
+        assert group["last_sold_pacific"] != tool.inventory("cert 88888881")["sold_out"][0]["last_sold_pacific"]
         held = tool.call_tool("inventory", {"query": "mew ex"})
         assert held["items"] == [] and held["on_hold"][0]["barcode"] == "DGN-HOLD"
         assert "sticker_price" not in held["on_hold"][0]

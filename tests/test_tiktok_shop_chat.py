@@ -70,10 +70,10 @@ def test_order_breakdown_assigns_one_status_per_order():
     with Session(engine) as db:
         for i, (payment, status) in enumerate([
                 ("paid", "completed"), ("unpaid", ""), ("refunded", "cancelled"),
-                ("paid", "cancelled"), ("paid", "refund_requested"), ("", "unknown")]):
+                ("paid", "cancelled"), ("paid", "refund_requested"), ("", "unknown"), ("", "reverse")]):
             db.add(TikTokOrder(tiktok_order_id=f"T{i}", order_number=f"N{i}", created_at=now, updated_at=now,
                                financial_status=payment, order_status=status, subtotal_price=10))
         db.commit()
         result = shop_chat.ShopTools(db).sales(now - timedelta(hours=1), now + timedelta(hours=1), "")
-        assert result["order_counts"] == dict(paid=1, unpaid=1, cancelled=1, refunded=1, pending=1, other=1)
-        assert result["total_orders"] == 6 and result["gmv"] == 10 and result["refund_count"] == 1
+        assert result["order_counts"] == dict(paid=1, unpaid=1, cancelled=1, refunded=2, pending=1, other=1)
+        assert result["total_orders"] == 7 and result["gmv"] == 10 and result["refund_count"] == 2

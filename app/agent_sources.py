@@ -27,11 +27,14 @@ from .models import (
 )
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
-_LOOKUP = r"\s*(?:(?:look\s*up|check|price(?:\s+check)?(?:\s+(?:on|for))?|what(?:'s| is)(?: the price (?:of|on))?)\s+)?"
+_LOOKUP = r"\s*(?:(?:look\s*up|check|price(?:\s+check)?(?:\s+(?:on|for))?|what(?:'s| is)(?: the price (?:of|on|for))?)\s+)?"
 CERT_QUERY = re.compile(
-    _LOOKUP + r"(?:(psa|bgs|cgc|sgc)\s+)?(?(1)(?:cert(?:ificate)?(?:\s+number)?[\s:#-]+|#?)|cert(?:ificate)?(?:\s+number)?[\s:#-]+)"
+    _LOOKUP + r"(?:(psa|bgs|cgc|sgc)\s+)?(?(1)(?:cert(?:ificate)?(?:\s+number)?[\s:#-]+|#?\s*)|cert(?:ificate)?(?:\s+number)?[\s:#-]+)"
     r"(\d{5,20}(?:-\d{1,6})?)(?:\s+(psa|bgs|cgc|sgc))?[?. ]*", re.I)
 BARCODE_QUERY = re.compile(_LOOKUP + r"(?:barcode[\s:#]+)?(DGN-[a-z0-9-]+)[?. ]*", re.I)
+_EMBEDDED_ID = re.compile(
+    r"\b(?:cert(?:ificate)?(?:\s+number)?[\s:#-]+\d{5,20}(?:-\d{1,6})?|DGN-[a-z0-9-]+)\b", re.I)
+_REVERSED_CERT = re.compile(r"\s*(\d{5,20}(?:-\d{1,6})?)\s+(psa|bgs|cgc|sgc)[?. ]*", re.I)
 INVENTORY_RESULT_LIMIT = 20
 SOLD_OUT_LIMIT = 5
 PRICE_SOURCE_LABELS = {"list_price": "list price", "auto_price": "automatic price"}
@@ -118,6 +121,14 @@ class OperationsSources:
         # number, condition or grade. Sellable stock sorts ahead of sold rows.
         cert = CERT_QUERY.fullmatch(query)
         barcode = BARCODE_QUERY.fullmatch(query)
+        description = ""
+        if not cert and not barcode:
+            if reverse := _REVERSED_CERT.fullmatch(query):
+                cert = CERT_QUERY.fullmatch(f"{reverse[2]} cert {reverse[1]}")
+            elif identifier := _EMBEDDED_ID.search(query):
+                cert = CERT_QUERY.fullmatch(identifier[0])
+                barcode = BARCODE_QUERY.fullmatch(identifier[0])
+                description = (query[:identifier.start()] + " " + query[identifier.end():]).strip(" ,.?")
         if cert:
             lookup = select(InventoryItem).where(InventoryItem.archived_at.is_(None),
                 InventoryItem.item_type == "slab", InventoryItem.cert_number == cert[2])
@@ -133,6 +144,9 @@ class OperationsSources:
                         if (r.barcode or "").casefold() == barcode[1].casefold()]
         else:
             rows = _search_inventory_items(self.db, query, limit=INVENTORY_RESULT_LIMIT + 1)
+        if description:
+            from .ops_mcp import _inventory_item_matches_query
+            rows = [row for row in rows if _inventory_item_matches_query(row, description)]
         self.sources["Degen inventory"] = "/inventory"
         listed = rows[:INVENTORY_RESULT_LIMIT]
         sellable = [row for row in listed if _sellable(row)]
@@ -208,6 +222,9 @@ class OperationsSources:
                 item["copy_status"] = "This copy sold" if row.status == INVENTORY_SOLD else "This copy is unavailable"
                 last_sold = row.sold_at if row.status == INVENTORY_SOLD else None
             else:
+                # The latest sale belongs to the group, not necessarily this row.
+                item.pop("cert_number", None)
+                item.pop("barcode", None)
                 last_sold = sold_dates.get(identity)
             item["last_sold_pacific"] = (_aware(last_sold).astimezone(PACIFIC).date().isoformat()
                                          if last_sold else None)

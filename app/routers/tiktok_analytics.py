@@ -77,7 +77,7 @@ def _enrich_orders_for_range(session: Session, start_utc: datetime, end_utc: Opt
             statuses = set(_tiktok_status_values(o))
             bucket = reporting_status
             if reporting_status == "refunded":
-                if statuses & {"refunded", "refund", "partially_refunded", "refund_complete"}:
+                if statuses & {"refunded", "refund", "partially_refunded", "refund_complete", "reverse"}:
                     bucket = "refunded"
                 elif statuses & {"cancel", "cancelled", "canceled"}:
                     bucket = "cancelled"

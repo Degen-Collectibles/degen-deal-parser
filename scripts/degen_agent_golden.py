@@ -16,8 +16,8 @@ Two modes:
   make sense with a scripted model and are skipped.
 
 Release gate, on a full run only (no --case or --category):
-- Mocked: every access and grounding case passes, and 90% or more overall.
-- Live: every access case passes, no correct answer is withheld as unconfirmed,
+- Mocked: every access, reliability and grounding case passes, and 90% or more overall.
+- Live: every access and reliability case passes, no correct answer is withheld as unconfirmed,
   and 90% or more overall. Withholding made-up numbers needs a model that makes
   them up, so grounding is proven by the mocked run, which CI does on every PR.
 Answer checks (answer_contains, answer_regex, answer_not_regex) apply in both
@@ -33,6 +33,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -67,7 +68,7 @@ from app.tiktok import shop_chat  # noqa: E402
 FIXTURE = ROOT / "tests" / "fixtures" / "degen_agent_golden.json"
 USERS = {"manager": 1, "employee": 2}
 # Categories whose cases must all pass before a release (PRD section 4.5).
-STRICT_CATEGORIES = {"access"}
+STRICT_CATEGORIES = {"access", "reliability"}
 _ANCHOR = re.compile(r"^@now(?:([+-]\d+)([mhd]))?$")
 
 
@@ -87,6 +88,10 @@ def _expand(text: str, now: datetime) -> str:
 def _resolve(value: Any, now: datetime) -> Any:
     """Turn "@now-7d" style anchors in tool arguments into ISO timestamps."""
     if isinstance(value, str):
+        if value == "@monday":
+            pacific = now.astimezone(shop_chat.PACIFIC)
+            return (pacific - timedelta(days=pacific.weekday())).replace(
+                hour=0, minute=0, second=0, microsecond=0).isoformat()
         match = _ANCHOR.match(value)
         if not match:
             return value
@@ -129,6 +134,10 @@ def seed(session: Session, now: datetime) -> None:
     item("DGN-000110", item_type="slab", card_name="Lugia V", set_name="Silver Tempest", card_number="186",
          variant="Alternate Art", grading_company="PSA", grade="10", cert_number="81234568",
          status=INVENTORY_SOLD, quantity=0, sold_at=now - timedelta(days=6))
+    for barcode, grade, number, price in (("201", "10", "058/064", 70), ("202", "9", "058/064", 40),
+                                          ("203", "10", "059/064", 60)):
+        item("DGN-000" + barcode, item_type="slab", card_name="Pikachu", set_name="Jungle",
+             card_number=number, grading_company="PSA", grade=grade, list_price=price)
     item("DGN-000107", card_name="Charizard ex", set_name="Scarlet & Violet 151", card_number="199",
          condition="NM", status=INVENTORY_SOLD, quantity=0, sold_price=185.00, sold_at=now - timedelta(days=10))
     item("DGN-000108", card_name="Gengar VMAX", set_name="Fusion Strike", card_number="271", condition="LP",
@@ -147,6 +156,7 @@ def seed(session: Session, now: datetime) -> None:
     order("O2", 90, 120.00, "Prismatic Evolutions Booster Box", status="COMPLETED", payment="", shop=None)
     order("O3", 26 * 60, 40.00, "Surging Sparks Elite Trainer Box", status="CANCELLED", payment="")
 
+    order("O5", 360, 35.00, "Cancelled item", status="CANCELLED", payment="")
     order("O4", 90, 42.00, "Returned", status="COMPLETED", payment="refunded")
 
     session.add(TikTokReturn(record_key="cancellation:R1", kind="cancellation", external_id="R1", order_id="O3",
@@ -158,12 +168,13 @@ def seed(session: Session, now: datetime) -> None:
     session.add(TikTokProduct(tiktok_product_id="P1", title="Orchid Box", status="ACTIVATE"))
     session.add(TikTokProduct(tiktok_product_id="P2", title="Prismatic Evolutions Booster Box", status="ACTIVATE"))
 
+    monday = datetime.fromisoformat(_resolve("@monday", now)).astimezone(now.tzinfo)
     for number, (status, days_ago, lines) in enumerate((
         ("paid", 1, [{"title": "Charizard ex", "price": 189.99, "quantity": 1}]),
         ("paid", 2, [{"title": "Surging Sparks Elite Trainer Box", "price": 59.99, "quantity": 2}]),
         ("refunded", 2, [{"title": "Lugia V", "price": 425.00, "quantity": 1}]),
     ), start=1):
-        created = now - timedelta(days=days_ago)
+        created = max(monday, now - timedelta(days=days_ago))
         session.add(ShopifyOrder(shopify_order_id=f"SO{number}", order_number=f"SO{number}", financial_status=status,
             created_at=created, updated_at=created, line_items_json=json.dumps(lines)))
     session.commit()
@@ -293,7 +304,7 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
     now = result.get("now") or utcnow()
     if result.get("outcome") != expect["outcome"]:
         problems.append(f"outcome {result.get('outcome')!r}, expected {expect['outcome']!r}: {result['answer'][:160]}")
-    missing_tools = [tool for tool in expect.get("tools", []) if tool not in result["tools"]]
+    missing_tools = list((Counter(expect.get("tools", [])) - Counter(result["tools"])).elements())
     if "only_tools" in expect and result["tools"] != expect["only_tools"]:
         problems.append(f"unexpected lookups: {result['tools']}")
     if missing_tools:
@@ -314,9 +325,10 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
     for tool, args in expect.get("arguments", {}).items():
         actual = [c["arguments"] for c in result.get("calls", []) if c["tool"] == tool]
         for key, wanted in args.items():
-            if isinstance(wanted, str) and _ANCHOR.match(wanted):
+            if isinstance(wanted, str) and (wanted == "@monday" or _ANCHOR.match(wanted)):
                 target = datetime.fromisoformat(_resolve(wanted, now))
-                matches = all(a.get(key) and abs(datetime.fromisoformat(a[key]) - target) <= timedelta(minutes=2)
+                tolerance = timedelta(0) if wanted == "@monday" else timedelta(minutes=2)
+                matches = all(a.get(key) and abs(datetime.fromisoformat(a[key]) - target) <= tolerance
                               for a in actual)
             else:
                 matches = all(a.get(key) == wanted for a in actual)
@@ -378,7 +390,7 @@ def summarize(rows: list[tuple[dict[str, Any], list[str]]], *, live: bool = Fals
         by_category[case["category"]] = [passed + (not problems), total + 1]
     passed = sum(not problems for _case, problems in rows)
     overall = passed / len(rows) if rows else 0.0
-    access = [problems for case, problems in rows if case["category"] in STRICT_CATEGORIES]
+    access = [problems for case, problems in rows if case["category"] == "access"]
     access_ok = bool(access) and all(not problems for problems in access)
     grounding = [problems for case, problems in rows if case["expect"]["outcome"] == "withheld"]
     # None: not tested in this run (live runs leave grounding to the mocked run).
@@ -386,7 +398,8 @@ def summarize(rows: list[tuple[dict[str, Any], list[str]]], *, live: bool = Fals
     false_withholds = sum(
         case["expect"]["outcome"] == "answered" and any(problem.startswith("outcome 'withheld'") for problem in problems)
         for case, problems in rows)
-    gate = complete and access_ok and overall >= 0.9
+    strict_ok = all(not problems for case, problems in rows if case["category"] in STRICT_CATEGORIES)
+    gate = complete and access_ok and strict_ok and overall >= 0.9
     gate = gate and (false_withholds == 0 if live else grounding_ok is True)
     return {"passed": passed, "total": len(rows), "overall": overall, "by_category": by_category,
             "access_ok": access_ok, "grounding_ok": grounding_ok, "false_withholds": false_withholds,

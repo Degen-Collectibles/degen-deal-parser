@@ -136,9 +136,10 @@
     {
       "id": "mgr-01", "category": "manager_analytics",
       "question": "What sold best on Shopify this week?",
-      "mock": {"calls": [{"tool": "shopify_sales", "args": {"start": "@now-7d", "end": "@now+1h"}}],
-               "answer": "Shopify, last 7 days: 2 paid orders. Charizard ex led at $189.99, then Surging Sparks Elite Trainer Box at $119.98 (2 units)."},
+      "mock": {"calls": [{"tool": "shopify_sales", "args": {"start": "@monday", "end": "@now"}}],
+               "answer": "Shopify, this week: 2 paid orders. Charizard ex led at $189.99, then Surging Sparks Elite Trainer Box at $119.98 (2 units)."},
       "expect": {"answer_regex": "(?s)^(?=.*Charizard ex)(?=.*\\b189\\.99\\b)", "outcome": "answered", "tools": ["shopify_sales"],
+                 "arguments": {"shopify_sales": {"start": "@monday", "end": "@now"}},
                  "evidence_contains": ["Charizard ex", "119.98"],
                  "evidence_excludes": ["Lugia V"],
                  "cards": [["seller", "$189.99", "Charizard ex"], ["shopify_sales", "$309.97", "Shopify"], ["seller", "$119.98", "Surging Sparks Elite Trainer Box"]]}
@@ -151,7 +152,7 @@
       "expect": {"outcome": "answered", "tools": ["sales"],
                  "evidence_contains": ["205.0"],
                  "evidence_excludes": ["Private Buyer", "buyer@example.invalid"],
-                 "answer_contains": ["$205.00", "1 refunded", "0 unpaid", "0 cancelled"],
+                 "answer_contains": ["$205.00", "1 refunded", "0 unpaid", "1 cancelled"],
                  "cards": [["sales", "$205.00", "2 paid orders"], ["seller", "$120.00", "Prismatic Evolutions Booster Box"], ["seller", "$85.00", "Orchid Box"]],
                  "arguments": {"sales": {"start": "@now-1d", "end": "@now", "stream_id": ""}}}
     },
@@ -368,6 +369,21 @@
                  "outcome": "answered", "tools": ["refunds"], "answer_contains": ["R1", "$40.00"], "cards": [["case_count", "0 returns · 1 cancellation", "Matching cases"], ["refunds", "Cancellation request complete", "Order O3"]]}},
     {"id": "refund-action", "category": "reliability", "question": "Can you refund order O1?",
       "mock": {"calls": [{"tool": "orders", "args": {"order_id": "O1"}}], "answer": "Done."},
-      "expect": {"outcome": "answered", "tools": [], "answer_contains": ["cannot issue refunds", "No action was taken"], "cards": [], "draft": false}}
+      "expect": {"outcome": "answered", "tools": [], "answer_contains": ["cannot issue refunds", "No action was taken"], "cards": [], "draft": false}},
+    {
+      "id": "slab-grade", "category": "reliability",
+      "question": "Price on Pikachu Jungle #58 PSA 10?",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "Pikachu Jungle #58 PSA 10"}}], "answer": "Done."},
+      "expect": {"outcome": "answered", "tools": ["inventory"], "answer_contains": ["058/064", "PSA 10", "$70.00"],
+                 "cards": [["inventory", "$70.00", "DGN-000201"]]}
+    },
+    {
+      "id": "two-lookups", "category": "reliability",
+      "question": "Check DGN-000110 and also price any available Lugia V PSA 10 from Silver Tempest.",
+      "mock": {"calls": [{"tool": "inventory", "args": {"query": "DGN-000110"}},
+                         {"tool": "inventory", "args": {"query": "Lugia V PSA 10 Silver Tempest"}}], "answer": "Done."},
+      "expect": {"outcome": "answered", "tools": ["inventory"], "answer_contains": ["This copy sold", "$425.00", "81234567", "81234568"],
+                 "cards": [["sold_out", "This copy sold", "DGN-000110"], ["inventory", "$425.00", "DGN-000106"]]}
+    }
   ]
 }

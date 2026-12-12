@@ -862,12 +862,15 @@ def test_agent_failed_background_send_can_be_recovered(ui, return_first):
         page.get_by_role("button", name="First chat").click()
         expect(page.locator(".chat-answer")).to_have_count(1)
         expect(page.locator(".is-pending")).to_contain_text("Recover me")
+        state["history_error"] = "History unavailable"
     release_chat(page, state)
     if not return_first:
         expect(page.locator("#notice")).to_be_hidden()
         page.get_by_role("button", name="First chat").click()
     expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
     expect(question).to_have_value("Recover me")
+    expect(page.locator(".is-pending")).to_have_count(0)
+    state["history_error"] = ""
     state["fail_later"] = False
     page.locator("#chat-retry").click()
     expect(page.locator(".chat-answer")).to_have_count(2)
@@ -875,7 +878,7 @@ def test_agent_failed_background_send_can_be_recovered(ui, return_first):
 
 
 @pytest.mark.parametrize("ui", ["agent"], indirect=True)
-def test_background_failure_preserves_newer_message_and_retry_uses_edit(ui):
+def test_background_failure_preserves_newer_message_while_retrying_original(ui):
     page, state = ui
     page.goto(AGENT)
     question = page.get_by_label("Message Degen Agent")
@@ -895,10 +898,29 @@ def test_background_failure_preserves_newer_message_and_retry_uses_edit(ui):
     expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
     expect(question).to_have_value("Newer draft")
     state["fail_later"] = False
-    question.fill("Edited request")
+    expect(page.locator("#chat-retry-row")).to_contain_text("Original request")
     page.locator("#chat-retry").click()
     expect(page.locator(".chat-answer")).to_have_count(2)
     original, retry = state["chat_requests"][-2:]
+    assert retry == original
+    expect(question).to_have_value("Newer draft")
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_editing_restored_failure_retries_the_edit(ui):
+    page, state = ui
+    state["chat_error"] = RETRY_TEXT
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    question.fill("Original request")
+    question.press("Enter")
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    state["chat_error"] = ""
+    question.fill("Edited request")
+    page.locator("#chat-retry").click()
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    original, retry = state["chat_requests"]
     assert retry["request_id"] != original["request_id"]
     assert retry["message"] == "Edited request"
 

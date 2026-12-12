@@ -112,6 +112,8 @@ def _records(tool, data, args):
         sync = data["sync"]
         yield _card("case_count", "Open cases" if args["open_only"] else "Matching cases",
                     f"{_count(kinds['returns'], 'return')} · {_count(kinds['cancellations'], 'cancellation')}",
+                    "Order or case: " + ", ".join(args["ids"]) if args.get("ids") else None,
+                    args.get("kind", "").capitalize(),
                     f"Sync {sync['state']} · Last success {_time(sync['last_success'])}",
                     "Check Seller Center before taking action.")
         for row in data["cases"]:
@@ -137,11 +139,16 @@ def _source_notes(tool, data):
         for doc in data["sources"]:
             yield doc["guidance"]
     elif tool == "recheck_shared_records":
+        if not {"discord", "email"}.intersection(data):
+            yield "No prior shared records available to recheck."
         for key in ("discord", "email"):
             if key in data:
                 yield from _source_notes(key + "_search", data[key])
     elif tool in ("discord_search", "email_search"):
         label = "Discord" if tool == "discord_search" else "Email"
+        if data.get("error"):
+            yield f"Could not check shared {label} records. Try again."
+            return
         messages = data.get("messages", [])
         if not messages:
             yield f"No matching shared {label} records."
@@ -152,12 +159,23 @@ def _source_notes(tool, data):
             yield f"Showing partial {label} results."
 
 
-def verified_reply(calls, results, failures=()):
+def verified_reply(calls, results, failures=(), *, list_streams=False):
     """Render each lookup separately. Only a successful identical retry resolves an error."""
     cards, notes = [], []
     pairs = list(zip(calls, results, strict=True))
     shop = {"orders", "refunds", "products", "inventory", "sales", "shopify_sales", "streams"}
-    mixed = any(call["tool"] in shop for call in calls)
+    # If one source is down, retain the other authorized excerpts alongside the error.
+    shared = {"email_search", "discord_search", "recheck_shared_records"}
+    mixed = bool(shared.intersection(failures)) or any(
+        call["tool"] in shop or data.get("error") or
+        (call["tool"] == "recheck_shared_records" and
+         any(data.get(key, {}).get("error") for key in ("discord", "email")))
+        for call, data in pairs)
+    stream_ids = {call["arguments"]["stream_id"] for call, data in pairs
+                  if call["tool"] == "sales" and call["arguments"].get("stream_id") and not data.get("error")}
+    if list_streams and stream_ids:
+        # Reserve space for the requested sales before the cached session list.
+        pairs.sort(key=lambda pair: pair[0]["tool"] == "streams")
     multiple = sum(call["tool"] == "inventory" for call in calls) > 1
     for index, (call, data) in enumerate(pairs):
         tool, args = call["tool"], call["arguments"]
@@ -172,6 +190,10 @@ def verified_reply(calls, results, failures=()):
             if mixed:
                 notes.extend(_source_notes(tool, data))
             continue
+        if tool == "streams" and stream_ids and not list_streams:
+            selected = [r for r in data["streams"] if str(r.get("id")) in stream_ids]
+            if selected:
+                data = {**data, "streams": selected, "more": False}
         rows = list(_records(tool, data, args))
         if not rows:
             label = "No match in inventory" if tool == "inventory" else f"No matching {tool}"
@@ -192,7 +214,9 @@ def verified_reply(calls, results, failures=()):
         if data.get("more"):
             notes.append(f"Partial results{suffix}. Narrow the search to see more.")
     if cards or notes:
-        notes.extend(f"{name.replace('_', ' ').capitalize()} lookup failed. Try again." for name in failures)
+        if "separate_draft" in failures:
+            notes.append("No draft was saved. Start a separate listing request after searching shared records.")
+        notes.extend(f"{name.replace('_', ' ').capitalize()} lookup failed. Try again." for name in failures if name != "separate_draft")
     inventory = [row for row in cards if row["kind"] in {"inventory", "sold_out", "on_hold"}]
     if len(inventory) > 1:
         notes.append("Several matches. Check the set and barcode before quoting a price.")

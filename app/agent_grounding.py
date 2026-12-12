@@ -110,7 +110,7 @@ class Evidence:
             self.money.add(value)
         # A product name embedded in a shared message cannot prove a stock count.
         self.labels.update(m[0].lower() for m in re.finditer(
-            r"\b151 (?:booster (?:box(?:es)?|bundles?|packs?)|elite trainer box(?:es)?)\b", text, re.I))
+            r"\b151 (?:etbs?|booster (?:box(?:es)?|bundles?|packs?)|elite trainer box(?:es)?)\b", text, re.I))
         for _text, value in _count_claims(text, self.labels):
             self.counts.add(value)
 
@@ -229,7 +229,7 @@ def _count_claims(answer: str, labels: Iterable[str] = ()) -> Iterable[tuple[str
         # A product name can itself end in "151 Booster Box". Never
         # suppress a different claim just because its digits occur in a name.
         phrase = match.group().lower()
-        if re.search(r"\b(?:booster bundles?|packs?|box(?:es)?)$", phrase) and any(
+        if re.search(r"\b(?:etbs?|booster bundles?|packs?|box(?:es)?)$", phrase) and any(
                 phrase in label for label in labels):
             continue
         yield match.group(0).strip(), float(match.group(1).replace(",", ""))
