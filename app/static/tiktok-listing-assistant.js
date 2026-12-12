@@ -62,7 +62,14 @@
       : !f.price ? 'Enter a custom price' + (market ? ' or choose a market adjustment.' : '.')
       : 'Custom price · kept as entered.' + (market ? ' Choose a percentage to replace it with the current market reference.' : '');
   }
-  function notice(text, failed) { $('notice').textContent = text; $('notice').hidden = !text; $('notice').classList.toggle('is-error', Boolean(failed)); }
+  // The chat and the listing editor share one notice. Each clears only its own
+  // message, so a background editor load can't wipe out a chat error.
+  let noticeOwner = '';
+  function notice(text, failed, owner = 'editor') {
+    $('notice').textContent = text; $('notice').hidden = !text; $('notice').classList.toggle('is-error', Boolean(failed));
+    noticeOwner = text ? owner : '';
+  }
+  function clearNotice(owner) { if (noticeOwner === owner) notice(''); }
   async function api(path, body, method) {
     const upload = body instanceof FormData;
     const response = await fetch(base + path, {method: method || (body ? 'POST' : 'GET'),
@@ -79,14 +86,69 @@
     }
     return result;
   }
+  // Chat controls (data-chat) belong to the chat's own request, so a listing step
+  // never locks the chat and a pending answer never locks the listing editor.
+  const editorButtons = () => document.querySelectorAll('button:not([data-chat])');
   async function task(fn) {
     if (busy) return;
-    busy = true; $('image-recovery').hidden = true; notice('Working…');
+    busy = true; $('image-recovery').hidden = true;
+    if (!(noticeOwner === 'chat' && $('notice').classList.contains('is-error'))) notice('Working…');
     lockState();
-    document.querySelectorAll('button').forEach(b => b.disabled = true);
-    try { await fn(); notice(''); }
+    editorButtons().forEach(b => b.disabled = true);
+    try { await fn(); clearNotice('editor'); }
     catch (error) { notice(error.message, true); }
-    finally { busy = false; document.querySelectorAll('button').forEach(b => b.disabled = false); lockState(); }
+    finally { busy = false; editorButtons().forEach(b => b.disabled = false); lockState(); }
+  }
+  // Each conversation can have one answer on the way. "New chat" stays usable
+  // while it is, so a slow answer never leaves the page stuck. While a saved
+  // chat is loading, nothing can be sent into the wrong conversation.
+  const pendingChats = new Map();
+  const chatInputs = new Map(), failedSends = new Map();
+  function showRetry(failure) {
+    const row = $('chat-retry-row');
+    row.hidden = false;
+    $('chat-retry').textContent = failure.separateDraft ? 'Retry failed message' : 'Try again';
+    let original = row.querySelector('span');
+    if (!original) {
+      original = document.createElement('span');
+      row.prepend(original);
+    }
+    original.textContent = failure.separateDraft ? 'Failed: ' + failure.turn.message + ' ' : '';
+  }
+  function restoreFailure() {
+    const failure = failedSends.get(conversation);
+    if (!failure) return;
+    retryTurn = failure.turn.version === chatVersion ? failure.turn : null;
+    showRetry(failure);
+    notice(failure.error, true, 'chat');
+  }
+  let chatLoading = false, activeChatTask = 0;
+  const chatBusy = () => chatLoading || pendingChats.has(conversation);
+  function syncChatControls() {
+    const busyNow = chatBusy();
+    document.querySelectorAll('#assistant-form [data-chat], #chat-starters [data-chat], #chat-retry')
+      .forEach(b => b.disabled = busyNow);
+    document.querySelectorAll('#chat-recent-list [data-chat]').forEach(b => b.disabled = chatLoading);
+  }
+  async function chatTask(fn, {load = false} = {}) {
+    if (load ? chatLoading : chatBusy()) return;
+    const taskId = ++activeChatTask;
+    const asked = conversation;
+    if (load) chatLoading = true; else pendingChats.set(asked, null);
+    syncChatControls(); notice('Working…', false, 'chat');
+    try {
+      await fn();
+      if (taskId === activeChatTask) {
+        clearNotice('chat');
+        restoreFailure();
+      }
+    } catch (error) {
+      if (load ? taskId === activeChatTask : asked === conversation) notice(error.message, true, 'chat');
+    } finally {
+      if (!load) pendingChats.delete(asked);
+      else if (taskId === activeChatTask) chatLoading = false;
+      syncChatControls();
+    }
   }
   const path = suffix => '/drafts/' + draft.id + suffix;
   function fields() {
@@ -526,7 +588,8 @@
   }
   const conversationKey = 'degen-shop-chat-' + config.userId;
   const app = document.querySelector('.listing-app');
-  let conversation, chatVersion = 0, retryTurn = null;
+  let conversation, chatVersion = 0, retryTurn = null, resumeRecent = false, chatGeneration = 0, recentRequest = 0;
+  const RESUME_WINDOW_MS = 2 * 60 * 60 * 1000;
   function fitComposer() {
     const input = $('assistant-message');
     input.style.height = 'auto';
@@ -582,29 +645,107 @@
     $('assistant-log').append(turn);
     return turn;
   }
-  function newConversation() {
-    conversation = crypto.randomUUID();
-    sessionStorage.setItem(conversationKey, conversation);
+  // The server keeps each conversation. This tab only remembers which one is open.
+  function openConversation(id) {
+    const input = $('assistant-message');
+    if (conversation) {
+      if (input.value.trim()) chatInputs.set(conversation, input.value);
+      else chatInputs.delete(conversation);
+    }
+    input.value = chatInputs.get(id) || '';
+    fitComposer();
+    conversation = id;
+    chatGeneration += 1;  // Loads started for the previous conversation are now stale.
+    sessionStorage.setItem(conversationKey, id);
     chatVersion = 0;
     retryTurn = null;
+    $('chat-retry-row').hidden = true;
+    syncChatControls();
+  }
+  function newConversation() {
+    activeChatTask += 1;
+    chatLoading = false;
+    clearNotice('chat');
+    openConversation(crypto.randomUUID());
     $('chat-empty').hidden = false;
     $('assistant-message').value = '';
     $('assistant-log').replaceChildren();
     fitComposer();
   }
+  async function loadRecentChats() {
+    const request = ++recentRequest;
+    let listed = [];
+    try { listed = (await api('/chat')).conversations || []; }
+    catch (error) { return listed; }  // The list is a convenience; the chat still works without it.
+    if (request !== recentRequest) return listed;  // A newer list is on its way.
+    // Unsent drafts and failed first sends have no server history yet.
+    const local = [...new Set([...failedSends.keys(), ...pendingChats.keys(), ...chatInputs.keys()])]
+      .filter(id => !listed.some(item => item.conversation === id))
+      .map(id => ({conversation: id, title: pendingChats.has(id) ? 'Sending message' : failedSends.has(id) ? 'Send failed' : 'Unsent message'}));
+    const buttons = [...local, ...listed.slice(0, 6)].filter(item => item.conversation !== conversation).map(item => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.chat = '';
+      button.textContent = item.title;
+      button.title = item.title;
+      button.onclick = () => chatTask(async () => {
+        const generation = chatGeneration;
+        const state = await api('/chat/' + encodeURIComponent(item.conversation));
+        if (generation !== chatGeneration) return;  // "New chat" was clicked meanwhile.
+        openConversation(item.conversation);
+        renderChat(state);
+        loadRecentChats();
+        focusChat();
+      }, {load: true});
+      return button;
+    });
+    $('chat-recent-list').replaceChildren(...buttons);
+    $('chat-recent').hidden = !buttons.length;
+    syncChatControls();
+    return listed;
+  }
+  function resultCard(card) {
+    const panel = document.createElement('section');
+    panel.className = 'agent-result';
+    const title = document.createElement('h3'), metric = document.createElement('strong');
+    title.textContent = card.title;
+    metric.textContent = card.metric;
+    panel.append(title, metric);
+    for (const line of card.lines) {
+      const detail = document.createElement('div');
+      detail.textContent = line;
+      panel.append(detail);
+    }
+    if (card.kind === 'inventory' && Number.isSafeInteger(card.inventory_id) && card.inventory_id > 0) {
+      const link = document.createElement('a');
+      link.href = '/inventory/' + card.inventory_id;
+      link.textContent = 'View inventory';
+      panel.append(link);
+    }
+    return panel;
+  }
   function renderChat(state) {
+    const failure = failedSends.get(conversation);
+    if (failure && state.last_request === failure.turn.request_id) {
+      failedSends.delete(conversation);
+      if ($('assistant-message').value === failure.turn.message) $('assistant-message').value = '';
+      $('chat-retry-row').hidden = true;
+      retryTurn = null;
+    }
     $('chat-empty').hidden = state.turns.length > 0;
     $('assistant-log').replaceChildren();
     for (const turn of state.turns) {
       const answer = document.createElement('div'), text = document.createElement('p');
       answer.className = 'chat-answer';
-      text.append(spoken('Degen Agent: '), ...turn.answer.split(/(\*\*[^*]+\*\*)/g).map(part => {
+      const prose = turn.cards?.length ? turn.notice || '' : turn.answer;
+      text.append(spoken('Degen Agent: '), ...prose.split(/(\*\*[^*]+\*\*)/g).map(part => {
         if (!part.startsWith('**') || !part.endsWith('**')) return part;
         const strong = document.createElement('strong');
         strong.textContent = part.slice(2, -2);
         return strong;
       }));
-      answer.append(text);
+      if (prose) answer.append(text);
+      for (const card of turn.cards || []) answer.append(resultCard(card));
       if (turn.draft_id) {
         // The href stays a real deep link; a plain click opens the draft in place.
         const link = document.createElement('a');
@@ -631,40 +772,81 @@
       }
       addTurn(turn.question).append(answer);
     }
+    const sending = pendingChats.get(conversation);
+    if (sending && sending.request_id !== state.last_request) {
+      $('chat-empty').hidden = true;
+      addTurn(sending.message).classList.add('is-pending');
+    }
     chatVersion = state.version;
     scrollToTurn($('assistant-log').lastElementChild);
   }
   async function askManager(message) {
-    const input = $('assistant-message');
-    if (retryTurn?.message !== message) {
-      retryTurn = {conversation, version: chatVersion, request_id: crypto.randomUUID(), message};
+    const input = $('assistant-message'), asked = conversation;
+    if (retryTurn?.message !== message || retryTurn.conversation !== asked) {
+      retryTurn = {conversation: asked, version: chatVersion, request_id: crypto.randomUUID(), message};
     }
+    const turn = retryTurn;
+    pendingChats.set(asked, turn);
+    if (failedSends.get(asked)?.turn.message === input.value) {
+      input.value = '';
+      fitComposer();
+    }
+    failedSends.delete(asked);
+    chatInputs.delete(asked);
+    $('chat-retry-row').hidden = true;
     $('chat-empty').hidden = true;
     $('assistant-log').querySelector('.is-pending')?.remove();
     const pending = addTurn(message);
     pending.classList.add('is-pending');
     scrollToTurn(pending);
+    let state;
     try {
-      renderChat(await api('/chat', retryTurn));
-      retryTurn = null;
+      state = await api('/chat', turn);
     } catch (error) {
-      input.value = message;
-      fitComposer();
-      const state = await api('/chat/' + conversation);
-      renderChat(state);
-      if (state.last_request === retryTurn.request_id) {
-        input.value = '';
-        fitComposer();
-        retryTurn = null;
-        return;
+      // Check for a committed response even if another conversation is open.
+      // Show the saved conversation again. If that also fails, keep the first error.
+      let saved = null;
+      try { saved = await api('/chat/' + asked); } catch (recoveryError) { saved = null; }
+      pendingChats.set(asked, null);
+      if (saved?.last_request !== turn.request_id) {
+        const draft = conversation === asked ? input.value : chatInputs.get(asked);
+        failedSends.set(asked, {turn, error: error.message, separateDraft: !!draft && draft !== message});
+        if (!chatInputs.has(asked)) chatInputs.set(asked, message);
       }
-      if (state.version !== retryTurn.version) retryTurn = null;
+      if (conversation !== asked) { loadRecentChats(); return; }
+      if (saved) {
+        renderChat(saved);
+        if (saved.last_request === turn.request_id) {
+          // The answer finished after all.
+          if (input.value === message) input.value = '';
+          fitComposer();
+          retryTurn = null;
+          loadRecentChats();
+          return;
+        }
+        if (saved.version !== turn.version) retryTurn = null;
+      } else {
+        $('assistant-log').querySelector('.is-pending')?.remove();
+        $('chat-empty').hidden = $('assistant-log').childElementCount > 0;
+      }
+      if (!input.value) input.value = message;
+      retryTurn = saved && saved.version !== turn.version ? null : turn;
+      fitComposer();
+      showRetry(failedSends.get(asked));
       throw error;
     }
+    if (retryTurn === turn) retryTurn = null;
+    if (conversation === asked) renderChat(state);
+    loadRecentChats();
   }
   if (config.managerChat) {
     const plainClick = event => !(event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
-    $('chat-new').onclick = () => { newConversation(); notice(''); showView('agent'); focusChat(); };
+    $('chat-new').onclick = () => { newConversation(); showView('agent'); loadRecentChats(); focusChat(); };
+    $('chat-retry').onclick = () => {
+      const failure = failedSends.get(conversation);
+      if (!failure?.separateDraft && $('assistant-message').value.trim()) assistantForm.requestSubmit();
+      else if (failure && !chatBusy()) chatTask(() => askManager(failure.turn.message));
+    };
     for (const link of document.querySelectorAll('.agent-views a')) {
       link.onclick = event => { if (plainClick(event)) { event.preventDefault(); showView(link.dataset.view); } };
     }
@@ -689,6 +871,7 @@
       fitViewport();
     }
     conversation = sessionStorage.getItem(conversationKey);
+    resumeRecent = !conversation;
     if (!conversation) newConversation();
     const query = new URLSearchParams(location.search);
     showView(query.get('draft') || query.get('view') === 'drafts' ? 'drafts' : 'agent');
@@ -702,28 +885,36 @@
   if (assistantForm) assistantForm.onsubmit = event => {
     event.preventDefault();
     const input = $('assistant-message'), message = input.value.trim();
-    if (!message || busy) return;
+    if (!message || (config.managerChat ? chatBusy() : busy)) return;
     input.value = '';
     if (config.managerChat) {
       fitComposer();
-      task(() => askManager(message));
+      chatTask(() => askManager(message));
       // Clicking Send disables the button; return desktop focus to the composer.
       if (event.submitter && matchMedia('(pointer: fine)').matches) input.focus();
     }
     else { say('You: ' + message); task(() => answer(message)); }
   };
-  task(async () => {
-    let historyError;
-    if (config.managerChat) {
-      try { renderChat(await api('/chat/' + conversation)); }
-      catch (error) { historyError = error; }
+  if (config.managerChat) chatTask(async () => {
+    // Send stays off until the saved chat is on screen. A new tab picks up the
+    // chat from the last couple of hours, unless "New chat" was clicked first.
+    const generation = chatGeneration;
+    const recent = (await loadRecentChats())[0];
+    if (generation !== chatGeneration) return;
+    if (resumeRecent && !$('assistant-message').value && recent
+        && Date.now() - Date.parse(recent.updated) < RESUME_WINDOW_MS) {
+      openConversation(recent.conversation);
+      loadRecentChats();
     }
+    const opened = chatGeneration, state = await api('/chat/' + conversation);
+    if (opened === chatGeneration) renderChat(state);
+  }, {load: true});
+  task(async () => {
     await list(); await loadPresets();
     const id = new URLSearchParams(location.search).get('draft');
     if (id) {
       hydrate(await api('/drafts/' + encodeURIComponent(id)));
       step(draft.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1);
     }
-    if (historyError) throw historyError;
   });
 })();

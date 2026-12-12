@@ -148,3 +148,84 @@ def test_grant_operator_preview_approve_revoke(monkeypatch, capsys):
         audits = db.exec(select(AuditLog).order_by(AuditLog.id)).all()
         assert [a.action for a in audits] == ["agent.share.approve","agent.share.revoke"]
         assert all("synthetic store buy" not in a.details_json for a in audits)
+
+
+def test_inventory_is_shop_data_not_a_private_lookup():
+    from app.models import InventoryItem, RolePermission, User
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[m.__table__ for m in (User, RolePermission, InventoryItem)])
+    with Session(engine) as db:
+        db.add(User(id=7, username="manager", password_hash="x", role="manager"))
+        db.add(RolePermission(role="manager", resource_key="ops.inventory.view", is_allowed=True))
+        db.add(InventoryItem(barcode="DGN-1", item_type="sealed", game="Pokemon", card_name="Prismatic Evolutions Booster Box",
+                             sealed_product_kind="Booster Box", quantity=2, list_price=289.99, cost_basis=200, location=" "))
+        db.commit()
+        tool = ShopTools(db, user_id=7)
+        found = tool.call_tool("inventory", {"query": "booster boxes"})
+        assert found["items"][0]["sticker_price"] == 289.99 and found["items"][0]["location"] == "Ungrouped"
+        assert "200" not in json.dumps(found)
+        # Looking up stock keeps the answer and its arguments, and still allows a draft.
+        assert not tool.private_lookup
+        assert "error" not in tool.call_tool("prepare_draft", {"product_name": "Prismatic Evolutions Booster Box"})
+
+
+def test_inventory_answers_only_what_can_be_sold_today():
+    from app.models import InventoryItem, RolePermission, User
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[m.__table__ for m in (User, RolePermission, InventoryItem)])
+    now = utcnow()
+    with Session(engine) as db:
+        db.add(User(id=7, username="manager", password_hash="x", role="manager"))
+        db.add(RolePermission(role="manager", resource_key="ops.inventory.view", is_allowed=True))
+
+        def card(barcode, name, **fields):
+            defaults = dict(item_type="single", game="Pokemon", set_name="Scarlet & Violet 151", card_number="199",
+                            condition="NM", quantity=1, status="in_stock", list_price=189.99, location="Case A",
+                            updated_at=now)
+            db.add(InventoryItem(barcode=barcode, card_name=name, **{**defaults, **fields}))
+
+        for i, age in enumerate((3, 10)):
+            card(f"DGN-SLAB-{i}", "Lugia V", item_type="slab", grading_company="PSA", grade="10",
+                 cert_number=f"8888888{i}", status="sold", quantity=0, sold_at=now - timedelta(days=age))
+        card("DGN-HOLD", "Mew ex", status="held")
+        card("DGN-ZERO", "Alakazam ex", quantity=0)
+        card("DGN-OLD-SALE", "Gengar ex", status="sold", quantity=0, sold_at=now - timedelta(days=20))
+        card("DGN-NEW-SALE", "Gengar ex", status="sold", quantity=0, sold_at=now - timedelta(days=5),
+             updated_at=now - timedelta(days=30))
+        card("DGN-SOLD", "Charizard ex", status="sold", quantity=0, sold_at=now - timedelta(days=2))
+        card("DGN-STOCK", "Charizard ex")
+        card("DGN-ARCHIVED", "Gengar ex", status="sold", archived_at=now, sold_at=now)
+        card("DGN-BOX", "Eevee", item_type="sealed", sealed_product_kind="booster_box", status="sold")
+        card("DGN-PACK", "Eevee", item_type="sealed", sealed_product_kind="booster_pack")
+        card("DGN-BLANK", "Mimikyu", set_name="", status="sold")
+        for i in range(21):
+            card(f"DGN-MIM-{i}", "Mimikyu", set_name=None)
+        db.commit()
+        tool = ShopTools(db, user_id=7)
+
+        group = tool.inventory("Lugia V")["sold_out"][0]
+        assert "cert_number" not in group and "barcode" not in group
+        assert group["last_sold_pacific"] == tool.inventory("cert 88888880")["sold_out"][0]["last_sold_pacific"]
+        assert group["last_sold_pacific"] != tool.inventory("cert 88888881")["sold_out"][0]["last_sold_pacific"]
+        held = tool.call_tool("inventory", {"query": "mew ex"})
+        assert held["items"] == [] and held["on_hold"][0]["barcode"] == "DGN-HOLD"
+        assert "sticker_price" not in held["on_hold"][0]
+
+        zero = tool.call_tool("inventory", {"query": "alakazam"})
+        assert zero["items"] == [] and zero["sold_out"][0]["name"] == "Alakazam ex"
+
+        # Only a name search may offer another copy.
+        sold_copy = tool.call_tool("inventory", {"query": "DGN-SOLD"})
+        assert not sold_copy["items"] and sold_copy["sold_out"][0]["barcode"] == "DGN-SOLD"
+        assert tool.inventory("Charizard ex")["items"][0]["barcode"] == "DGN-STOCK"
+
+        # The sold-out date is the latest sale of any copy, not of whichever row came back.
+        gengar = tool.call_tool("inventory", {"query": "Gengar ex"})
+        assert gengar["sold_out"][0]["last_sold_pacific"] == (now - timedelta(days=5)).astimezone(
+            agent_sources.PACIFIC).date().isoformat()
+        assert "189" not in json.dumps(gengar["sold_out"])
+        box = tool.call_tool("inventory", {"query": "DGN-BOX"})
+        assert not box["items"] and box["sold_out"][0]["sealed_product_kind"] == "booster_box"
+        copies = tool.call_tool("inventory", {"query": "Mimikyu"})
+        assert len(copies["items"]) == 20 and copies["more"] and not copies["sold_out"]
+

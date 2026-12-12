@@ -27,6 +27,9 @@ def test_shop_tools_use_exact_stream_window_and_minimize_customer_data(monkeypat
         tools = shop_chat.ShopTools(db)
         sales = tools.call_tool("sales", {"stream_id": "S1"})
         assert sales["paid_orders"] == 1 and sales["gmv"] == 85
+        # The whole shop, like the stream page; the breakdown is given, not left to the model.
+        assert sales["source"] == "TikTok Shop orders by creation time"
+        assert sales["not_paid_orders"] == sales["total_orders"] - sales["paid_orders"]
         assert sales["top_sellers"][0]["title"] == "Orchid Box"
         orders = tools.call_tool("orders", {"status":"awaiting_shipment"})
         assert orders["matching_count"] == 2
@@ -35,6 +38,7 @@ def test_shop_tools_use_exact_stream_window_and_minimize_customer_data(monkeypat
         assert tools.call_tool("streams", {})["streams"][0]["gmv"] == 80
         refunds = tools.call_tool("refunds", {"open_only":True})
         assert refunds["matching_count"] == 1 and refunds["cases"][0]["id"] == "R0"
+        assert refunds["matching_count_by_kind"] == {"returns": 1, "cancellations": 0}
         assert refunds["cases"][0]["amount"] is None
         assert refunds["sync"]["state"] == "unknown"
         assert not db.in_transaction()
@@ -57,3 +61,19 @@ def test_agent_model_override_is_scoped_to_agent(monkeypatch):
     settings.ai_provider = "openai"
     settings.degen_agent_model = ""
     assert ai_client.get_degen_agent_model() == ai_client.get_fast_model()
+
+
+def test_order_breakdown_assigns_one_status_per_order():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[TikTokOrder.__table__])
+    now = utcnow()
+    with Session(engine) as db:
+        for i, (payment, status) in enumerate([
+                ("paid", "completed"), ("unpaid", ""), ("refunded", "cancelled"),
+                ("paid", "cancelled"), ("paid", "refund_requested"), ("", "unknown"), ("", "reverse")]):
+            db.add(TikTokOrder(tiktok_order_id=f"T{i}", order_number=f"N{i}", created_at=now, updated_at=now,
+                               financial_status=payment, order_status=status, subtotal_price=10))
+        db.commit()
+        result = shop_chat.ShopTools(db).sales(now - timedelta(hours=1), now + timedelta(hours=1), "")
+        assert result["order_counts"] == dict(paid=1, unpaid=1, cancelled=1, refunded=2, pending=1, other=1)
+        assert result["total_orders"] == 7 and result["gmv"] == 10 and result["refund_count"] == 2

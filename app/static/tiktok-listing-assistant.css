@@ -85,6 +85,11 @@ body:has(.agent-app[data-view="agent"]) {overflow:hidden}
 .agent-app #chat-starters {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px}
 .agent-app #chat-starters button {min-height:64px; padding:14px 16px; border-color:var(--agent-line); border-radius:12px; background:var(--agent-surface); color:#d6d9e0; font-size:14px; font-weight:500; line-height:1.4; text-align:left}
 .agent-app #chat-starters button:hover {border-color:rgba(255,255,255,.18); background:var(--agent-raised)}
+.agent-app .chat-recent {margin-top:28px; text-align:left}
+.agent-app .chat-recent p {margin:0 0 8px}
+.agent-app #chat-recent-list {display:grid; gap:6px}
+.agent-app #chat-recent-list button {display:block; width:100%; min-height:44px; padding:10px 14px; overflow:hidden; border-color:var(--agent-line); border-radius:10px; background:transparent; color:#c8ccd6; font-size:14px; font-weight:500; text-align:left; text-overflow:ellipsis; white-space:nowrap}
+.agent-app #chat-recent-list button:hover {background:var(--agent-raised)}
 
 .agent-app #assistant-log {max-height:none; overflow:visible}
 .agent-app #assistant-log p {margin:0}
@@ -92,6 +97,11 @@ body:has(.agent-app[data-view="agent"]) {overflow:hidden}
 .agent-app .chat-question {align-self:flex-end; max-width:min(85%,560px); padding:10px 16px; border-radius:18px 18px 4px 18px; background:var(--agent-raised); color:#f1f2f6}
 .agent-app .chat-turn.is-pending .chat-question {opacity:.7}
 .agent-app .chat-answer {display:flex; flex-direction:column; align-items:flex-start; gap:12px; line-height:1.65}
+.agent-app .agent-result {box-sizing:border-box; width:min(100%,440px); padding:16px 18px; border-radius:14px; background:var(--agent-raised); border:1px solid rgba(255,255,255,.14); line-height:1.45; overflow-wrap:anywhere; font-size:14px; color:#ced3df}
+.agent-app .agent-result h3 {font-size:16px; color:#fff; margin:0}
+.agent-app .agent-result strong {display:block; font-size:21px; font-variant-numeric:tabular-nums; color:#fff; margin:4px 0 8px}
+.agent-app .agent-result div + div {margin-top:3px}
+.agent-app .agent-result a {display:inline-flex; align-items:center; min-height:44px; margin:6px 0 -8px; text-decoration:underline; text-underline-offset:4px}
 .agent-app .chat-draft {display:inline-flex; align-items:center; min-height:40px; padding:8px 14px; border:1px solid rgba(255,255,255,.18); border-radius:10px; font-size:13.5px; font-weight:600}
 .agent-app .chat-draft:hover {background:var(--agent-raised)}
 .agent-app .chat-sources {display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; font-size:12.5px; line-height:1.4}
@@ -112,6 +122,8 @@ body:has(.agent-app[data-view="agent"]) {overflow:hidden}
 .agent-app #assistant-message:focus {outline:0}
 .agent-app .composer-field button {flex:none; min-height:40px; padding:8px 16px; border-radius:11px}
 .agent-app .composer-hint {max-width:760px; margin:6px auto 0; text-align:center}
+.agent-app .composer-retry {max-width:760px; margin:8px auto 0; text-align:center}
+.agent-app #chat-retry {min-height:44px; padding:8px 18px; border-color:var(--agent-line); border-radius:11px}
 
 /* Listing drafts view: the existing editor in a normal scrolling page. */
 .agent-app .agent-drafts {max-width:1150px; margin:0 auto; padding:24px 28px 90px}
