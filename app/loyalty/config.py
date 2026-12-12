@@ -3,6 +3,29 @@ import re
 from .domain import Policy, Review, gid, timestamp
 
 
+def pilot_customers(settings):
+    """None means unrestricted. Never interpret malformed pilot settings as unrestricted."""
+    enabled = getattr(settings, 'loyalty_pilot_enabled', False)
+    raw = getattr(settings, 'loyalty_pilot_customer_ids', None)
+    if enabled is False and raw is None:
+        return None
+    if enabled is not True or not isinstance(raw, str) or len(raw) > 512:
+        raise Review('invalid_pilot_configuration')
+    ids = [part.strip() for part in raw.split(',')]
+    if len(ids) > 20 or any(not re.fullmatch(r'[1-9][0-9]{0,15}', v)
+                            or int(v) > 9007199254740991 for v in ids):
+        raise Review('invalid_pilot_configuration')
+    return frozenset(gid('Customer', v) for v in ids)
+
+
+def pilot_allows(settings, customer):
+    try:
+        allowed = pilot_customers(settings)
+        return allowed is None or gid('Customer', customer) in allowed
+    except Review:
+        return False
+
+
 def shop_domain(settings):
     value=settings.loyalty_shop_domain
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]*\.myshopify\.com', value or ''):
@@ -20,7 +43,7 @@ def policy_from_settings(settings):
     if not settings.loyalty_launch_at.endswith(('Z','+00:00')):
         raise Review('loyalty_launch_must_be_utc')
     locations=frozenset(gid('Location',s.strip()) for s in settings.loyalty_location_ids.split(','))
-    return Policy(domain,gid('Shop',settings.loyalty_shop_id),locations,launch)
+    return Policy(domain,gid('Shop',settings.loyalty_shop_id),locations,launch,pilot_customers(settings))
 
 
 def receiving_gates(settings):

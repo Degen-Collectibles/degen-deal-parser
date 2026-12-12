@@ -3,6 +3,10 @@
 <title>Degen Rewards · Degen Collectibles</title><link rel="icon" href="/static/icons/icon-192.png"><link rel="stylesheet" href="/static/rewards-customer.css"></head>
 <body><main><header><img src="/static/degen-logo.png" alt="Degen Collectibles"><b>MEMBER REWARDS</b></header>
 {% if error %}<section><h1>Degen Rewards</h1><p role="status">{{ error }}</p>{% if retry %}<a class="button" href="/rewards/app/login">Sign in again</a>{% endif %}{% if closed_account %}<form method="post" action="/rewards/app/reopen"><button>Reopen my rewards web access</button></form><form method="post" action="/rewards/app/logout"><button>Sign out</button></form>{% endif %}</section>
+{% elif pilot and not snapshot %}
+<section class="card"><p class="label">Private pilot</p><h1>Degen Rewards</h1>
+<p>Only invited customers can earn and redeem points during the pilot. Use the email linked to your participating account.</p>
+<a class="button" href="/rewards/app/login">Sign in to see my points</a></section>
 {% else %}
 {% if snapshot %}<section class="card"><p class="label">{% if levels_enabled and level %}{{ level.name }} member{% else %}Degen Collectibles{% endif %}</p><h1>{{ "{:,}".format(snapshot.balance_points|int) }} <small>points</small></h1>
 {% if snapshot.reserved_points %}<p>{{ snapshot.available_points }} points available · {{ snapshot.reserved_points }} reserved at checkout.</p>{% endif %}

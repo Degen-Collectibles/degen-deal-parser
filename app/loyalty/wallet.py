@@ -18,6 +18,7 @@ from sqlalchemy import delete, text, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel import Session, select
 
+from .config import pilot_allows, pilot_customers
 from . import apple_pass, google_pass, member_codes
 from .models import LoyaltyWalletCard as Card, LoyaltyWalletEnrollment as Enrollment, now_utc
 
@@ -93,6 +94,8 @@ def create(engine, settings, shop, customer, session_hash, *, now=None):
     """New link for the customer; any earlier unused link of theirs stops working."""
     _require(settings)
     gid = member_codes._customer(customer)
+    if not pilot_allows(settings, gid):
+        raise WalletError('wallet_enrollment_unavailable')
     now = now or now_utc()
     token = secrets.token_urlsafe(32)
 
@@ -111,9 +114,16 @@ def create(engine, settings, shop, customer, session_hash, *, now=None):
     return token, now + LIFETIME
 
 
-def _live(token, shop, now):
-    return (Enrollment.token_hash == _hash(token), Enrollment.shop == shop,
-            Enrollment.used_at.is_(None), Enrollment.expires_at > now)
+def _live(token, settings, now):
+    conditions = (Enrollment.token_hash == _hash(token), Enrollment.shop == settings.loyalty_shop_domain,
+                  Enrollment.used_at.is_(None), Enrollment.expires_at > now)
+    try:
+        allowed = pilot_customers(settings)
+    except ValueError:
+        return (False,)
+    if allowed is not None:
+        conditions += (Enrollment.customer_id.in_(allowed),)
+    return conditions
 
 
 def valid(engine, settings, token, *, now=None):
@@ -122,7 +132,7 @@ def valid(engine, settings, token, *, now=None):
     if not isinstance(token, str) or not TOKEN.fullmatch(token):
         return False
     with Session(engine) as session:
-        return session.exec(select(Enrollment.id).where(*_live(token, settings.loyalty_shop_domain, now or now_utc()))).first() is not None
+        return session.exec(select(Enrollment.id).where(*_live(token, settings, now or now_utc()))).first() is not None
 
 
 def _claim(session, settings, token, platform, now):
@@ -130,7 +140,7 @@ def _claim(session, settings, token, platform, now):
         raise WalletError('invalid_platform')
     if not isinstance(token, str) or not TOKEN.fullmatch(token):
         return None
-    return session.exec(update(Enrollment).where(*_live(token, settings.loyalty_shop_domain, now))
+    return session.exec(update(Enrollment).where(*_live(token, settings, now))
                         .values(used_at=now, platform=platform).returning(Enrollment.customer_id)).scalar_one_or_none()
 
 

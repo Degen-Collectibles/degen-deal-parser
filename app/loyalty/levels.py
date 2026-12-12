@@ -13,6 +13,7 @@ import json
 from sqlalchemy import case, func, text
 from sqlmodel import Session, select
 
+from .config import pilot_allows
 from .domain import timestamp
 from .models import LoyaltyAccount, LoyaltyEntitlement, LoyaltyLedger, LoyaltyLevelDiscountAudit, now_utc
 from .reward_policy import PROGRAM
@@ -190,6 +191,8 @@ def authorize_level_discount(
     now=None,
 ) -> tuple[int, dict]:
     """Atomically verify eligibility, level match, and record an append-only authorization."""
+    if not pilot_allows(settings, customer):
+        raise LevelDiscountBlocked('account_not_eligible')
     if levels_gates(settings):
         raise ValueError('level_discount_unavailable')
     if not 1 <= int(line_count) <= 100 or not 1 <= int(expected_discount_bps) <= 1000:

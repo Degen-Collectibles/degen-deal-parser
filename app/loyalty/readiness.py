@@ -1,6 +1,6 @@
 """Read-only deployment readiness for the features configured on this web process."""
 from .schema import schema_ready
-from .config import shop_domain, receiving_gates, processing_gates, posting_gates, policy_from_settings
+from .config import pilot_customers, shop_domain, receiving_gates, processing_gates, posting_gates, policy_from_settings
 from .customer_account import gates as customer_app_gates
 from .levels import levels_gates
 from .pos_auth import POSAccess
@@ -10,6 +10,10 @@ from .service import Store
 
 
 def ready(engine, settings, state):
+    try:
+        pilot_customers(settings)
+    except ValueError:
+        return False
     flags = ('loyalty_pos_read_enabled', 'loyalty_receiving_enabled',
              'loyalty_processing_enabled', 'loyalty_posting_enabled', 'loyalty_redemption_enabled',
              'loyalty_customer_app_enabled', 'loyalty_levels_enabled')
