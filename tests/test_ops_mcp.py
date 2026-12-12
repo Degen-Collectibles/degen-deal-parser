@@ -2095,12 +2095,12 @@ def test_inventory_search_matches_whole_words_and_exact_ids_only():
     with Session(engine) as session:
         session.add_all([
             item("DGN-000201", item_type="slab", game="Pokemon", card_name="Charizard",
-                 grading_company="PSA", grade="9", cert_number="81234510"),
+                 grading_company="PSA", grade="9", card_number="010/180", cert_number="81234510"),
             item("DGN-000202", item_type="slab", game="Pokemon", card_name="Charizard",
                  grading_company="PSA", grade="10", cert_number="99887766"),
             item("DGN-000151", item_type="sealed", game="Baseball", card_name="Topps Chrome Hobby Box"),
-            item("DGN-000300", item_type="sealed", game="Pokemon", card_name="Scarlet & Violet 151 Booster Box",
-                 set_name="151", sealed_product_kind="booster_box"),
+            item("DGN-000300", item_type="sealed", game="Pokemon", card_name="Scarlet & Violet\u2014151 Booster Box",
+                 set_name=None, sealed_product_kind="booster_box"),
             item("DGN-000400", item_type="single", game="Pokemon", card_name="Pikachu",
                  set_name="Celebrations", card_number="025/025"),
             item("DGN-000500", item_type="sealed", game="Pokémon", card_name="Pokémon Center Elite Trainer Box"),
@@ -2183,3 +2183,23 @@ def test_employee_scope_cannot_reach_ranked_product_sales():
         result = runner.call_tool(tool, {"product_query": "e", "days": 30})
         assert "not available" in result["error"]
         assert "candidates" not in result
+
+
+def test_inventory_alias_streams_past_false_positives_and_employee_excludes_unavailable():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        def box(code, title, status="in_stock", qty=1):
+            return InventoryItem(barcode=code, card_name=title, item_type="sealed",
+                                 game="Pokemon", status=status, quantity=qty)
+        session.add(box("DGN-OLD", "Booster Box"))
+        session.add(box("DGN-ETB", "Elite Trainer Box"))
+        session.add_all([box(str(i), "Booster Pack Trainer Kit") for i in range(205)])
+        session.add(box("DGN-HELD", "Booster Box", "held"))
+        session.add(box("DGN-ZERO", "Booster Box", qty=0))
+        session.commit()
+        for query, code in (("bb", "DGN-OLD"), ("ETBs", "DGN-ETB")):
+            assert [r.barcode for r in _search_inventory_items(
+                session, query, limit=1, include_sold=False)] == [code]
+        for code in ("DGN-HELD", "DGN-ZERO"):
+            assert not _search_inventory_items(session, code, limit=1, include_sold=False)

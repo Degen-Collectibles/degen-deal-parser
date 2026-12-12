@@ -638,7 +638,8 @@ def _singular_term(term: str) -> str:
 
 def _plain_words(value: str) -> list[str]:
     # "Pokémon" should match "pokemon".
-    folded = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode("ascii")
+    value = "".join(" " if unicodedata.category(c) == "Pd" else c for c in str(value or ""))
+    folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
     return re.findall(r"[a-z0-9]+", folded.lower())
 
 
@@ -757,6 +758,10 @@ def _inventory_item_matches_query(item: InventoryItem, query: str) -> bool:
     groups = _query_term_groups(query)
     if not groups:
         return False
+    grade = re.search(r"\b(psa|cgc|bgs|sgc)[\s-]+(10|[1-9](?:\.5)?)\b", query, re.I)
+    if grade and ((item.grading_company or "").lower() != grade[1].lower()
+                  or (item.grade or "").strip().removesuffix(".0") != grade[2]):
+        return False
     return _haystack_matches_groups(_inventory_query_text(item), groups)
 
 
@@ -776,30 +781,42 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
         return []
     base = select(InventoryItem).where(InventoryItem.archived_at == None)  # noqa: E711
     if not include_sold:
-        base = base.where(InventoryItem.status != "sold")
+        base = base.where(InventoryItem.status.in_(("in_stock", "listed")), InventoryItem.quantity > 0)
     # Sellable stock first, then most recently changed. Postgres sorts NULLs
     # first on DESC and SQLite last, so say where never-edited rows go.
     status_rank = case(INVENTORY_STATUS_RANK, value=InventoryItem.status, else_=len(INVENTORY_STATUS_RANK))
     ordering = (status_rank, InventoryItem.updated_at.desc().nullslast(), InventoryItem.created_at.desc(),
                 InventoryItem.id.desc())
-    lowered = clean.lower()
-    exact_filters = [
-        func.lower(getattr(InventoryItem, column)) == lowered
-        for column in INVENTORY_EXACT_ID_COLUMNS
-        if hasattr(InventoryItem, column)
-    ]
-    if exact_filters:
-        exact = list(session.exec(base.where(or_(*exact_filters)).order_by(*ordering).limit(limit)).all())
+    # Degen barcodes are stored uppercase. Keep the indexed columns bare.
+    keys = {clean, clean.upper(), clean.lower()}
+    exact_filters = [getattr(InventoryItem, column).in_(keys) for column in INVENTORY_EXACT_ID_COLUMNS]
+    exact = session.exec(base.where(or_(*exact_filters)).order_by(*ordering).limit(limit)).all()
+    if exact:
+        return list(exact)
+    # Legacy mixed-case identifiers still require a case-insensitive fallback.
+    if not clean.isdigit():
+        folded = [func.lower(getattr(InventoryItem, col)) == clean.lower() for col in INVENTORY_EXACT_ID_COLUMNS]
+        exact = session.exec(base.where(or_(*folded)).order_by(*ordering).limit(limit)).all()
         if exact:
-            return exact
+            return list(exact)
     statement = base
     columns = [getattr(InventoryItem, column) for column in INVENTORY_SEARCH_COLUMNS if hasattr(InventoryItem, column)]
     for group in groups:
         statement = statement.where(or_(*[
             column.ilike(_sql_prefilter_pattern(alternative)) for alternative in group for column in columns
         ]))
-    candidates = session.exec(statement.order_by(*ordering).limit(max(limit * 10, 200))).all()
-    return [item for item in candidates if _inventory_item_matches_query(item, clean)][:limit]
+    # The loose SQL filter can admit arbitrarily many false positives.
+    matches = []
+    candidates = session.exec(statement.order_by(*ordering).execution_options(yield_per=200))
+    try:
+        for item in candidates:
+            if _inventory_item_matches_query(item, clean):
+                matches.append(item)
+                if len(matches) >= limit:
+                    break
+    finally:
+        candidates.close()
+    return matches
 
 
 def _inventory_effective_price(item: InventoryItem) -> tuple[float | None, str]:
