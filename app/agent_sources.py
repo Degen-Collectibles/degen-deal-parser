@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import load_only
 from sqlmodel import select
 
@@ -32,7 +32,7 @@ SOLD_OUT_LIMIT = 5
 PRICE_SOURCE_LABELS = {"list_price": "list price", "auto_price": "automatic price"}
 SELLABLE_STATUSES = (INVENTORY_IN_STOCK, INVENTORY_LISTED)
 # What makes two inventory rows the same item for a customer.
-IDENTITY_COLUMNS = ("card_name", "set_name", "card_number", "item_type", "language", "variant",
+IDENTITY_COLUMNS = ("game", "sealed_product_kind", "card_name", "set_name", "card_number", "item_type", "language", "variant",
                     "grading_company", "grade")
 
 
@@ -42,8 +42,9 @@ def _aware(value):
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _identity_key(item):
-    return tuple(value for key, value in item.items() if key != "barcode")
+def _identity_key(row):
+    values = tuple(getattr(row, name) or "" for name in IDENTITY_COLUMNS)
+    return values + (("" if row.grading_company or row.grade else row.condition or ""),)
 
 
 def _inventory_identity(row):
@@ -51,6 +52,9 @@ def _inventory_identity(row):
     graded = " ".join(part for part in (row.grading_company, row.grade) if part)
     item = {"name": row.card_name, "set": row.set_name, "number": row.card_number,
             "type": row.item_type, "language": row.language, "barcode": row.barcode}
+    item["game"] = row.game
+    if row.sealed_product_kind:
+        item["sealed_product_kind"] = row.sealed_product_kind
     if row.variant:
         item["variant"] = row.variant
     if graded:
@@ -113,22 +117,37 @@ class OperationsSources:
         gone = [row for row in listed if not _sellable(row) and row.status != INVENTORY_HELD]
         # A sold copy (say, looked up by its own barcode) doesn't make the item
         # sold out when another copy of the same item is still for sale.
-        in_stock = {_identity_key(_inventory_identity(row)) for row in sellable}
+        in_stock = {_identity_key(row) for row in sellable}
         gone_items = {}
         for row in gone:
-            gone_items.setdefault(_identity_key(_inventory_identity(row)), row)
-        shown = {row.id for row in sellable}
-        for identity, row in list(gone_items.items()):
-            if identity in in_stock:
-                continue
-            copies = self.db.exec(select(InventoryItem).where(
-                InventoryItem.archived_at.is_(None), InventoryItem.status.in_(SELLABLE_STATUSES),
-                InventoryItem.quantity > 0, *_same_item(row)).limit(5)).all()
-            for copy in copies:
-                if copy.id not in shown:
+            identity = _identity_key(row)
+            if identity not in in_stock:
+                gone_items.setdefault(identity, row)
+        more = len(rows) > INVENTORY_RESULT_LIMIT
+        sold_dates = {}
+        if gone_items:
+            # One query for all alternative copies and one for sale dates,
+            # independent of the number of distinct products on this page.
+            matching = or_(*(and_(*_same_item(row)) for row in gone_items.values()))
+            copies = select(InventoryItem).where(
+                InventoryItem.archived_at.is_(None), matching,
+                InventoryItem.status.in_(SELLABLE_STATUSES), InventoryItem.quantity > 0,
+            ).order_by(InventoryItem.id).execution_options(yield_per=100)
+            for copy in self.db.exec(copies):
+                in_stock.add(_identity_key(copy))
+                if len(sellable) < INVENTORY_RESULT_LIMIT:
                     sellable.append(copy)
-                    shown.add(copy.id)
-                in_stock.add(_identity_key(_inventory_identity(copy)))
+                else:
+                    more = True
+            if gone_items.keys() - in_stock:
+                columns = [getattr(InventoryItem, name) for name in (*IDENTITY_COLUMNS, "condition")]
+                sales = select(*columns, func.max(InventoryItem.sold_at)).where(
+                    InventoryItem.archived_at.is_(None), matching,
+                    InventoryItem.status == INVENTORY_SOLD).group_by(*columns)
+                for sale in self.db.exec(sales):
+                    key = _identity_key(sale)
+                    if sale[-1] and _aware(sale[-1]) > _aware(sold_dates.get(key)):
+                        sold_dates[key] = sale[-1]
         available = []
         for row in sellable:
             item = _inventory_identity(row)
@@ -151,16 +170,15 @@ class OperationsSources:
         for identity, row in gone_items.items():
             if identity in in_stock:
                 continue
-            last_sold = self.db.exec(select(func.max(InventoryItem.sold_at)).where(
-                InventoryItem.status == INVENTORY_SOLD, *_same_item(row))).one()
+            last_sold = sold_dates.get(identity)
             item = _inventory_identity(row)
             item["last_sold_pacific"] = (_aware(last_sold).astimezone(PACIFIC).date().isoformat()
                                          if last_sold else None)
             sold_out.append(item)
         sold_out.sort(key=lambda item: item["last_sold_pacific"] or "", reverse=True)
         return {"query": query, "items": available, "on_hold": held, "sold_out": sold_out[:SOLD_OUT_LIMIT],
-                "more": len(rows) > INVENTORY_RESULT_LIMIT,
-                "scope": ("items are for sale now. Sticker price is the manual list price, or the automatic price "
+                "more": more or len(sold_out) > SOLD_OUT_LIMIT,
+                "scope": ("items are for sale now. If more is true, results are partial. Sticker price is the manual list price, or the automatic price "
                           "when no list price is set. on_hold items are reserved for a customer and not for sale. "
                           "Sold-out items show only the date the last one sold. Cost and sale prices are not included.")}
 

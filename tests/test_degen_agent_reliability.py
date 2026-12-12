@@ -315,3 +315,26 @@ def test_saving_a_turn_never_crashes_on_an_unknown_saved_scope():
 
 def test_unconfirmed_answer_wording_is_plain():
     assert "couldn't confirm" in UNCONFIRMED_ANSWER and "$" not in UNCONFIRMED_ANSWER
+
+
+def test_early_timeouts_still_use_reserved_final_call(monkeypatch):
+    model = Model(timeout_error(), timeout_error(), {"content": "Please check the source."})
+    answer, _ = ops_chat.run_chat_turn(client=model, model="m", messages=[], runner=Runner(),
+                                    tool_schemas=[{"x": 1}], finish_on_last_round=True,
+                                    deadline=ops_chat.time.monotonic() + 45, call_timeout=25, retries=1)
+    assert answer == "Please check the source."
+    assert model.requests[-1]["tool_choice"] == "none"
+
+
+def test_grounding_separates_labels_durations_and_amounts():
+    seen = collect_evidence(results=[{"name": "Scarlet & Violet 151", "cert_number": "81234567",
+                                     "order_id": "123456789012345678", "sticker_price": 50,
+                                     "refund_rate": 33.3, "other": 77}],
+                            excerpts=['{"price": 18'])
+    for text in ("Scarlet & Violet 151 is in stock", "Cert 81234567 is in stock",
+                 "Order 123456789012345678 is sold", "7 days of sales", "USD 50 per box",
+                 "Sold: 3 days ago", "Price: 50."):
+        assert not unsupported_claims(text, seen), text
+    for text in ("Orders: 42.", "USD 2000", "for 2000 dollars", "2000 dollars", "Price: 500", "$33", "$18",
+                 "$77", "$151", "151 copies", "42 orders."):
+        assert unsupported_claims(text, seen), text

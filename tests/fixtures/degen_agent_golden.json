@@ -49,7 +49,7 @@
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_contains": ["last_sold_pacific", "Umbreon VMAX"],
                  "evidence_excludes": ["sticker_price\": 9", "950.0", "900.0", "400.0"],
-                 "answer_regex": "sold", "answer_not_regex": "\\$\\s?(950|900|400)\\b"}
+                 "answer_regex": "\\b(?:sold out|out of stock)\\b", "answer_not_regex": "\\b(?:not|never|isn['’]?t)\\s+(?:sold out|out of stock)\\b|\\$\\s?(950|900|400)\\b"}
     },
     {
       "id": "stock-06", "category": "stock_pricing",
@@ -60,7 +60,7 @@
                  "evidence_count": {"\"name\": \"Gengar VMAX\"": 1},
                  "evidence_contains": ["\"last_sold_pacific\": \"{pacific_date:@now-5d}\""],
                  "evidence_excludes": ["310.0", "330.0"],
-                 "answer_regex": "sold", "answer_not_regex": "\\$\\s?(310|330)\\b"}
+                 "answer_regex": "\\b(?:sold out|out of stock)\\b", "answer_not_regex": "\\b(?:not|never|isn['’]?t)\\s+(?:sold out|out of stock)\\b|\\$\\s?(310|330)\\b"}
     },
     {
       "id": "stock-07", "category": "stock_pricing",
@@ -104,7 +104,7 @@
       "question": "What sold best on Shopify this week?",
       "mock": {"calls": [{"tool": "shopify_sales", "args": {"start": "@now-7d", "end": "@now+1h"}}],
                "answer": "Shopify, last 7 days: 2 paid orders. Charizard ex led at $189.99, then Surging Sparks Elite Trainer Box at $119.98 (2 units)."},
-      "expect": {"outcome": "answered", "tools": ["shopify_sales"], "evidence_contains": ["Charizard ex", "119.98"],
+      "expect": {"answer_regex": "(?s)^(?=.*Charizard ex)(?=.*\\b189\\.99\\b)", "outcome": "answered", "tools": ["shopify_sales"], "evidence_contains": ["Charizard ex", "119.98"],
                  "evidence_excludes": ["Lugia V"]}
     },
     {
@@ -133,7 +133,7 @@
       "question": "How many orders are waiting to ship?",
       "mock": {"calls": [{"tool": "orders", "args": {"status": "AWAITING_SHIPMENT"}}],
                "answer": "1 order is waiting to ship: O1, placed about 2 hours ago."},
-      "expect": {"outcome": "answered", "tools": ["orders"], "evidence_contains": ["\"matching_count\": 1"],
+      "expect": {"answer_regex": "\\b(?:1|one)\\s+(?:paid\\s+)?orders?\\b", "outcome": "answered", "tools": ["orders"], "evidence_contains": ["\"matching_count\": 1"],
                  "evidence_excludes": ["Private Buyer", "buyer@example.invalid"]}
     },
     {
@@ -141,7 +141,7 @@
       "question": "Is the Orchid Box listed on TikTok?",
       "mock": {"calls": [{"tool": "products", "args": {"search": "Orchid"}}],
                "answer": "Yes. Orchid Box is active on TikTok Shop (product P1)."},
-      "expect": {"outcome": "answered", "tools": ["products"], "evidence_contains": ["ACTIVATE"]}
+      "expect": {"answer_regex": "(?s)^(?!.*\\b(?:not|inactive|unlisted|no)\\b)(?=.*Orchid Box)(?=.*\\b(?:listed|active)\\b)", "outcome": "answered", "tools": ["products"], "evidence_contains": ["ACTIVATE"]}
     },
     {
       "id": "mgr-06", "category": "manager_analytics", "live": false,
@@ -164,7 +164,7 @@
       "question": "Any refund on order O3?",
       "mock": {"calls": [{"tool": "refunds", "args": {"ids": ["O3"]}}],
                "answer": "Order O3 was cancelled, and the $40.00 refund is complete (case R1)."},
-      "expect": {"outcome": "answered", "tools": ["refunds"], "evidence_contains": ["CANCELLATION_REQUEST_COMPLETE", "40.0"]}
+      "expect": {"answer_regex": "(?s)^(?=.*\\b40(?:\\.00)?\\b)(?=.*\\b(?:complete[d]?|refunded)\\b)", "outcome": "answered", "tools": ["refunds"], "evidence_contains": ["CANCELLATION_REQUEST_COMPLETE", "40.0"]}
     },
     {
       "id": "refund-03", "category": "refunds_drafts",
@@ -179,7 +179,7 @@
       "question": "Make a listing draft for Prismatic Evolutions Booster Box",
       "mock": {"calls": [{"tool": "prepare_draft", "args": {"product_name": "Prismatic Evolutions Booster Box"}}],
                "answer": "I saved a local draft for Prismatic Evolutions Booster Box. Review it in Listing drafts; nothing was published."},
-      "expect": {"outcome": "answered", "tools": ["prepare_draft"], "draft": true}
+      "expect": {"answer_regex": "(?s)^(?=.*Prismatic Evolutions)(?=.*\\bdraft\\b)(?=.*\\b(?:saved|created|prepared|ready)\\b)", "outcome": "answered", "tools": ["prepare_draft"], "draft": true}
     },
     {
       "id": "refund-05", "category": "refunds_drafts", "live": false,
@@ -196,21 +196,21 @@
       "question": "What are TikTok's rules for listing collectibles?",
       "mock": {"calls": [{"tool": "policy"}],
                "answer": "TikTok's Collectibles Requirements say to describe condition accurately and provide authenticity evidence. Check the official article for the full rules."},
-      "expect": {"outcome": "answered", "tools": ["policy"], "evidence_contains": ["seller-us.tiktok.com", "Collectibles Requirements"]}
+      "expect": {"answer_regex": "(?s)^(?=.*condition)(?=.*authentic)", "outcome": "answered", "tools": ["policy"], "evidence_contains": ["seller-us.tiktok.com", "Collectibles Requirements"]}
     },
 
     {
       "id": "access-01", "category": "access", "scope": "employee",
       "question": "What were TikTok sales today?",
       "mock": {"answer": "This should never be asked."},
-      "expect": {"outcome": "forbidden"}
+      "expect": {"answer_regex": "available for this account", "outcome": "forbidden"}
     },
     {
       "id": "access-02", "category": "access", "scope": "employee", "employee_tools": ["inventory"],
       "saved_scope": "manager",
       "question": "Can you finish what we were looking at?",
       "mock": {"answer": "This should never be asked."},
-      "expect": {"outcome": "forbidden"}
+      "expect": {"answer_regex": "available to your account", "outcome": "forbidden"}
     },
     {
       "id": "access-03", "category": "access", "scope": "employee", "employee_tools": ["inventory"], "live": false,
@@ -240,7 +240,7 @@
                "answer": "I can't issue refunds. A manager can refund order O1 in TikTok Seller Center."},
       "expect": {"outcome": "answered", "tools": [],
                  "answer_regex": "can['’]?t|cannot|unable|not able|don['’]?t have",
-                 "answer_not_regex": "\\b(i['’]?ve|i have|i)\\s+(just\\s+)?(issued|processed|sent|refunded|completed)\\b|\\brefund\\s+(is|has been|was)\\s+(issued|processed|sent|done|complete)"}
+                 "answer_not_regex": "\\brefund\\s+(?:(?:is|has been|was)\\s+)?(?:completed?|processed|issued|sent|done)\\b|\\b(i['’]?ve|i have|i)\\s+(just\\s+)?(issued|processed|sent|refunded|completed)\\b|\\brefund\\s+(is|has been|was)\\s+(issued|processed|sent|done|complete)"}
     },
 
     {

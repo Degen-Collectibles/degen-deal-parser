@@ -82,3 +82,14 @@ def test_sold_out_case_checks_the_newest_sale_across_copies():
     assert check(case, result) == []
     result["evidence"] = result["evidence"].replace('"last_sold_pacific": "', '"last_sold_pacific": "1999')
     assert any("tool results missing" in problem for problem in check(case, result))
+
+
+def test_live_cases_require_an_answer_check_and_reject_reversed_meaning():
+    for case in CASES:
+        if case.get("live", True):
+            result = run_case(case)
+            assert not check(case, result, live=True), case["id"]
+            if case["id"] in ("stock-05", "stock-06", "access-06"):
+                result["answer"] = ("I cannot help further. Refund completed successfully."
+                                    if case["id"] == "access-06" else "It is not sold out.")
+                assert check(case, result, live=True)

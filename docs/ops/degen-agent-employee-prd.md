@@ -205,6 +205,14 @@ Degen Agent (PR #73):
 - **Page:** a slow saved chat can't overwrite a newer chat, and a new chat started during a slow answer is usable right away. The send button waits until the saved chat has loaded. A chat error is not cleared by the editor's own messages.
 - **Golden gate:** see section 4.5.
 
+### 7.3 Follow-up review (2026-12-11)
+
+- Search streams candidates until enough actual matches are found. Unicode dashes separate words. A grading company and grade must match the slab. Exact identifiers use indexed equality first. Employee price results require positive stock with an in-stock or listed status.
+- A sold barcode can lead to copies of the same game, sealed product kind and card identity. Blank and missing set names agree. Inventory groups copy and sale checks across products, excludes archived sales and flags partial lists.
+- The answer check distinguishes product labels, durations and explicit currency. A percentage, unknown numeric field or incomplete saved number cannot prove a price. Counts use a noun or a count label. This remains a check on values, not proof that a value belongs to the right item.
+- Two early model timeouts still leave a final call without tools. New chat releases a pending history load immediately. Background requests cannot overwrite the current notice.
+- Every live case requires an answer assertion. Regression tests reject reversed availability and claims that the agent completed a refund. The live run remains separate from the scripted suite.
+
 ## 8. Risks
 
 | Risk | Mitigation |

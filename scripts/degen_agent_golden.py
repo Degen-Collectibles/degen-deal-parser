@@ -298,7 +298,9 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
             problems.append(f"{text!r} appears {result['evidence'].count(text)} times in tool results, expected {count}")
     if "draft" in expect and result["draft"] != expect["draft"]:
         problems.append(f"draft saved: {result['draft']}, expected {expect['draft']}")
-    # What the answer says, checked for the real model too.
+    # An omitted assertion must never silently qualify a live case.
+    if live and not (expect.get("answer_contains") or expect.get("answer_regex")):
+        problems.append("missing live answer assertion")
     for text in expect.get("answer_contains", []):
         if text not in result["answer"]:
             problems.append(f"answer missing {text!r}")

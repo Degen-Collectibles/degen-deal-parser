@@ -103,7 +103,7 @@
   // while it is, so a slow answer never leaves the page stuck. While a saved
   // chat is loading, nothing can be sent into the wrong conversation.
   const pendingChats = new Set();
-  let chatLoading = false;
+  let chatLoading = false, activeChatTask = 0;
   const chatBusy = () => chatLoading || pendingChats.has(conversation);
   function syncChatControls() {
     const busyNow = chatBusy();
@@ -113,12 +113,20 @@
   }
   async function chatTask(fn, {load = false} = {}) {
     if (load ? chatLoading : chatBusy()) return;
+    const taskId = ++activeChatTask;
     const asked = conversation;
     if (load) chatLoading = true; else pendingChats.add(asked);
     syncChatControls(); notice('Working…', false, 'chat');
-    try { await fn(); clearNotice('chat'); }
-    catch (error) { notice(error.message, true, 'chat'); }
-    finally { if (load) chatLoading = false; else pendingChats.delete(asked); syncChatControls(); }
+    try {
+      await fn();
+      if (taskId === activeChatTask) clearNotice('chat');
+    } catch (error) {
+      if (taskId === activeChatTask) notice(error.message, true, 'chat');
+    } finally {
+      if (!load) pendingChats.delete(asked);
+      else if (taskId === activeChatTask) chatLoading = false;
+      syncChatControls();
+    }
   }
   const path = suffix => '/drafts/' + draft.id + suffix;
   function fields() {
@@ -626,6 +634,9 @@
     syncChatControls();
   }
   function newConversation() {
+    activeChatTask += 1;
+    chatLoading = false;
+    clearNotice('chat');
     openConversation(crypto.randomUUID());
     $('chat-empty').hidden = false;
     $('assistant-message').value = '';
@@ -749,7 +760,7 @@
   }
   if (config.managerChat) {
     const plainClick = event => !(event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
-    $('chat-new').onclick = () => { newConversation(); notice(''); showView('agent'); loadRecentChats(); focusChat(); };
+    $('chat-new').onclick = () => { newConversation(); showView('agent'); loadRecentChats(); focusChat(); };
     $('chat-retry').onclick = () => { if ($('assistant-message').value.trim()) assistantForm.requestSubmit(); };
     for (const link of document.querySelectorAll('.agent-views a')) {
       link.onclick = event => { if (plainClick(event)) { event.preventDefault(); showView(link.dataset.view); } };
@@ -804,7 +815,8 @@
     // chat from the last couple of hours, unless "New chat" was clicked first.
     const generation = chatGeneration;
     const recent = (await loadRecentChats())[0];
-    if (resumeRecent && generation === chatGeneration && recent
+    if (generation !== chatGeneration) return;
+    if (resumeRecent && recent
         && Date.now() - Date.parse(recent.updated) < RESUME_WINDOW_MS) {
       openConversation(recent.conversation);
       loadRecentChats();

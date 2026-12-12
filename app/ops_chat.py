@@ -787,8 +787,8 @@ def run_chat_turn(
         try:
             response = _create_completion(
                 client, deadline=call_deadline, call_timeout=call_timeout, retries=retries, **request)
-        except TurnDeadlineExceeded:
-            if call_deadline == deadline:
+        except Exception as exc:
+            if call_deadline == deadline or not _model_timeout(exc):
                 raise
             # This tool round used up its share of the time: answer with what we have.
             final_round = True
@@ -852,6 +852,13 @@ MIN_CALL_SECONDS = 2.0
 
 class TurnDeadlineExceeded(TimeoutError):
     """The whole turn ran out of time before the model answered."""
+
+
+def _model_timeout(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    import openai
+    return isinstance(exc, openai.APITimeoutError)
 
 
 def _retryable_model_error(exc: Exception) -> bool:

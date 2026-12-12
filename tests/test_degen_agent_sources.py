@@ -191,6 +191,12 @@ def test_inventory_answers_only_what_can_be_sold_today():
              updated_at=now - timedelta(days=30))
         card("DGN-SOLD", "Charizard ex", status="sold", quantity=0, sold_at=now - timedelta(days=2))
         card("DGN-STOCK", "Charizard ex")
+        card("DGN-ARCHIVED", "Gengar ex", status="sold", archived_at=now, sold_at=now)
+        card("DGN-BOX", "Eevee", item_type="sealed", sealed_product_kind="booster_box", status="sold")
+        card("DGN-PACK", "Eevee", item_type="sealed", sealed_product_kind="booster_pack")
+        card("DGN-BLANK", "Mimikyu", set_name="", status="sold")
+        for i in range(21):
+            card(f"DGN-MIM-{i}", "Mimikyu", set_name=None)
         db.commit()
         tool = ShopTools(db, user_id=7)
 
@@ -210,4 +216,8 @@ def test_inventory_answers_only_what_can_be_sold_today():
         assert gengar["sold_out"][0]["last_sold_pacific"] == (now - timedelta(days=5)).astimezone(
             agent_sources.PACIFIC).date().isoformat()
         assert "189" not in json.dumps(gengar["sold_out"])
+        box = tool.call_tool("inventory", {"query": "DGN-BOX"})
+        assert not box["items"] and box["sold_out"][0]["sealed_product_kind"] == "booster_box"
+        copies = tool.call_tool("inventory", {"query": "DGN-BLANK"})
+        assert len(copies["items"]) == 20 and copies["more"] and not copies["sold_out"]
 

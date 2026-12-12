@@ -91,7 +91,9 @@ def ui(browser, request):
             result = state['chats'].setdefault(conversation, {'version': 0, 'last_request': None, 'turns': []})
             if not posted and state.get('history_hold'):
                 # Leave the saved chat loading until the test releases it.
-                state['history_release'] = lambda body=copy.deepcopy(result): route.fulfill(json=body)
+                state['history_release'] = lambda body=copy.deepcopy(result): (
+                    route.fulfill(status=503, json={'detail': state['late_error']})
+                    if state.get('late_error') else route.fulfill(json=body))
                 return
             if posted:
                 state['chat_requests'].append(posted)
@@ -768,11 +770,38 @@ def test_agent_slow_saved_chat_does_not_replace_a_new_chat(ui):
     new_chat.click()
     state["history_hold"] = True
     page.get_by_role("navigation", name="Recent chats").get_by_role("button", name="First question").click()
-    # review: a saved chat that loaded after New chat replaced the new chat.
+    # New chat must unlock before the old request is released.
+    expect(page.get_by_role("button", name="Send")).to_be_disabled()
     new_chat.click()
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    state["late_error"] = "Old chat failed"
     state["history_hold"] = False
     release_chat(page, state, "history_release")
     expect(page.get_by_role("button", name="Send")).to_be_enabled()
     expect(page.locator(".chat-turn")).to_have_count(0)
     expect(page.locator("#chat-empty")).to_be_visible()
 
+
+    page.wait_for_timeout(200)
+    expect(page.locator("#notice")).to_be_hidden()
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_background_answer_preserves_current_error(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    state["chat_hold"] = True
+    question.fill("First question")
+    question.press("Enter")
+    expect(page.get_by_role("button", name="Send")).to_be_disabled()
+    page.get_by_role("button", name="New chat").click()
+    state["chat_hold"] = False
+    state["chat_error"] = RETRY_TEXT
+    question.fill("Second question")
+    question.press("Enter")
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    release_chat(page, state, "chat_release")
+    page.wait_for_timeout(200)
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
