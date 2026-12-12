@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
+from sqlalchemy import func, or_
 from sqlalchemy.orm import load_only
 from sqlmodel import select
 
@@ -12,12 +13,27 @@ from .agent_sharing import SHARED_MAILBOX, email_excerpt, fingerprint, grant_key
 from .auth import has_permission
 
 from .discord.gmail_financials import GmailAPIError
-from .models import INVENTORY_SOLD, AppSetting, DiscordMessage, ShopifyOrder, User, WatchedChannel
+from .models import (
+    INVENTORY_HELD,
+    INVENTORY_IN_STOCK,
+    INVENTORY_LISTED,
+    INVENTORY_SOLD,
+    AppSetting,
+    DiscordMessage,
+    InventoryItem,
+    ShopifyOrder,
+    User,
+    WatchedChannel,
+)
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
 INVENTORY_RESULT_LIMIT = 20
 SOLD_OUT_LIMIT = 5
 PRICE_SOURCE_LABELS = {"list_price": "list price", "auto_price": "automatic price"}
+SELLABLE_STATUSES = (INVENTORY_IN_STOCK, INVENTORY_LISTED)
+# What makes two inventory rows the same item for a customer.
+IDENTITY_COLUMNS = ("card_name", "set_name", "card_number", "item_type", "language", "variant",
+                    "grading_company", "grade")
 
 
 def _aware(value):
@@ -42,6 +58,22 @@ def _inventory_identity(row):
     elif row.condition:
         item["condition"] = row.condition
     return item
+
+
+def _sellable(row) -> bool:
+    return row.status in SELLABLE_STATUSES and (row.quantity or 0) > 0
+
+
+def _same_item(row) -> list:
+    """SQL conditions matching every copy of ``row``'s item, whatever its barcode."""
+    columns = list(IDENTITY_COLUMNS)
+    if not (row.grading_company or row.grade):
+        columns.append("condition")  # Raw cards differ by condition; slabs by grade.
+    conditions = []
+    for name in columns:
+        column, value = getattr(InventoryItem, name), getattr(row, name)
+        conditions.append(column == value if value not in (None, "") else or_(column.is_(None), column == ""))
+    return conditions
 
 
 class OperationsSources:
@@ -76,38 +108,60 @@ class OperationsSources:
         rows = _search_inventory_items(self.db, query, limit=INVENTORY_RESULT_LIMIT + 1)
         self.sources["Degen inventory"] = "/inventory"
         listed = rows[:INVENTORY_RESULT_LIMIT]
-        available, in_stock = [], set()
-        for row in listed:
-            if row.status == INVENTORY_SOLD:
+        sellable = [row for row in listed if _sellable(row)]
+        on_hold = [row for row in listed if row.status == INVENTORY_HELD]
+        gone = [row for row in listed if not _sellable(row) and row.status != INVENTORY_HELD]
+        # A sold copy (say, looked up by its own barcode) doesn't make the item
+        # sold out when another copy of the same item is still for sale.
+        in_stock = {_identity_key(_inventory_identity(row)) for row in sellable}
+        gone_items = {}
+        for row in gone:
+            gone_items.setdefault(_identity_key(_inventory_identity(row)), row)
+        shown = {row.id for row in sellable}
+        for identity, row in list(gone_items.items()):
+            if identity in in_stock:
                 continue
+            copies = self.db.exec(select(InventoryItem).where(
+                InventoryItem.archived_at.is_(None), InventoryItem.status.in_(SELLABLE_STATUSES),
+                InventoryItem.quantity > 0, *_same_item(row)).limit(5)).all()
+            for copy in copies:
+                if copy.id not in shown:
+                    sellable.append(copy)
+                    shown.add(copy.id)
+                in_stock.add(_identity_key(_inventory_identity(copy)))
+        available = []
+        for row in sellable:
             item = _inventory_identity(row)
-            in_stock.add(_identity_key(item))
             price, price_source = _inventory_effective_price(row)
             item.update({
                 "quantity": row.quantity,
-                "status": row.status,
                 "location": (row.location or "").strip() or "Ungrouped",
                 "sticker_price": price,
                 "price_source": PRICE_SOURCE_LABELS.get(price_source, "no price set"),
             })
             available.append(item)
-        # An item is sold out only when no copy of it is still in stock. Show the
-        # date the last one sold, never a price.
-        sold_out, seen = [], set(in_stock)
-        sold_rows = sorted((row for row in listed if row.status == INVENTORY_SOLD),
-                           key=lambda row: _aware(row.sold_at), reverse=True)
-        for row in sold_rows:
+        held = []
+        for row in on_hold:
             item = _inventory_identity(row)
-            identity = _identity_key(item)
-            if identity in seen or len(sold_out) >= SOLD_OUT_LIMIT:
+            item.update({"quantity": row.quantity, "location": (row.location or "").strip() or "Ungrouped"})
+            held.append(item)
+        # Sold out: no copy left for sale. The date is the latest sale of any
+        # copy of the item, never a price.
+        sold_out = []
+        for identity, row in gone_items.items():
+            if identity in in_stock:
                 continue
-            seen.add(identity)
-            item["last_sold_pacific"] = (_aware(row.sold_at).astimezone(PACIFIC).date().isoformat()
-                                         if row.sold_at else None)
+            last_sold = self.db.exec(select(func.max(InventoryItem.sold_at)).where(
+                InventoryItem.status == INVENTORY_SOLD, *_same_item(row))).one()
+            item = _inventory_identity(row)
+            item["last_sold_pacific"] = (_aware(last_sold).astimezone(PACIFIC).date().isoformat()
+                                         if last_sold else None)
             sold_out.append(item)
-        return {"query": query, "items": available, "sold_out": sold_out,
+        sold_out.sort(key=lambda item: item["last_sold_pacific"] or "", reverse=True)
+        return {"query": query, "items": available, "on_hold": held, "sold_out": sold_out[:SOLD_OUT_LIMIT],
                 "more": len(rows) > INVENTORY_RESULT_LIMIT,
-                "scope": ("Sticker price is the manual list price, or the automatic price when no list price is set. "
+                "scope": ("items are for sale now. Sticker price is the manual list price, or the automatic price "
+                          "when no list price is set. on_hold items are reserved for a customer and not for sale. "
                           "Sold-out items show only the date the last one sold. Cost and sale prices are not included.")}
 
     def discord_search(self, query, *, references=None):

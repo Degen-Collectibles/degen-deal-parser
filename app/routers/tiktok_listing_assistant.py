@@ -189,7 +189,7 @@ def chat_manager(user=Depends(authorized)):
 @router.get("/chat")
 def chat_list(user=Depends(chat_manager), session: Session = Depends(get_session)):
     # Saved on the server, so a refresh, a second tab or another device finds them.
-    return {"conversations": shop_chat.conversations(session, user.id)}
+    return {"conversations": shop_chat.conversations(session, user.id, user)}
 
 
 @router.get("/chat/{conversation}")

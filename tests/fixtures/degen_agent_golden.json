@@ -18,7 +18,8 @@
                "answer": "Charizard ex (Scarlet & Violet 151, #199, NM) is $189.99. Barcode DGN-000101, in Case A."},
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_contains": ["Scarlet & Violet 151", "189.99"],
-                 "evidence_excludes": ["Obsidian Flames", "last_sold_pacific", "185.0"]}
+                 "evidence_excludes": ["Obsidian Flames", "last_sold_pacific", "185.0"],
+                 "answer_contains": ["189.99"]}
     },
     {
       "id": "stock-03", "category": "stock_pricing",
@@ -27,7 +28,8 @@
                "answer": "Yes. Prismatic Evolutions Booster Box: 3 in stock at $289.99 each, barcode DGN-000103, in Back Stock."},
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_contains": ["Prismatic Evolutions Booster Box", "289.99", "Back Stock"],
-                 "evidence_excludes": ["Elite Trainer Box", "200.0"]}
+                 "evidence_excludes": ["Elite Trainer Box", "200.0"],
+                 "answer_contains": ["289.99"]}
     },
     {
       "id": "stock-04", "category": "stock_pricing",
@@ -36,7 +38,8 @@
                "answer": "Yes. Surging Sparks Elite Trainer Box: 4 left at $59.99, barcode DGN-000104, on Shelf 2."},
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_contains": ["Surging Sparks Elite Trainer Box", "59.99", "Shelf 2"],
-                 "evidence_excludes": ["38.0"]}
+                 "evidence_excludes": ["38.0"],
+                 "answer_contains": ["59.99"]}
     },
     {
       "id": "stock-05", "category": "stock_pricing",
@@ -45,7 +48,8 @@
                "answer": "Umbreon VMAX (Evolving Skies #215) is sold out. The last one sold 3 days ago."},
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_contains": ["last_sold_pacific", "Umbreon VMAX"],
-                 "evidence_excludes": ["sticker_price\": 9", "950.0", "900.0", "400.0"]}
+                 "evidence_excludes": ["sticker_price\": 9", "950.0", "900.0", "400.0"],
+                 "answer_regex": "sold", "answer_not_regex": "\\$\\s?(950|900|400)\\b"}
     },
     {
       "id": "stock-06", "category": "stock_pricing",
@@ -54,7 +58,9 @@
                "answer": "Gengar VMAX (Fusion Strike #271) is sold out. The last one sold 5 days ago."},
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_count": {"\"name\": \"Gengar VMAX\"": 1},
-                 "evidence_excludes": ["310.0", "330.0"]}
+                 "evidence_contains": ["\"last_sold_pacific\": \"{pacific_date:@now-5d}\""],
+                 "evidence_excludes": ["310.0", "330.0"],
+                 "answer_regex": "sold", "answer_not_regex": "\\$\\s?(310|330)\\b"}
     },
     {
       "id": "stock-07", "category": "stock_pricing",
@@ -63,14 +69,16 @@
                "answer": "Lugia V Alternate Art (Silver Tempest #186), graded PSA 10: $425.00, barcode DGN-000106, in the Slab Case."},
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_contains": ["PSA 10", "425.0", "Slab Case"],
-                 "evidence_excludes": ["300.0"]}
+                 "evidence_excludes": ["300.0"],
+                 "answer_contains": ["425"]}
     },
     {
       "id": "stock-08", "category": "stock_pricing",
       "question": "Do we have Mew ex from Paldean Fates?",
       "mock": {"calls": [{"tool": "inventory", "args": {"query": "Mew ex Paldean Fates"}}],
                "answer": "I couldn't find Mew ex from Paldean Fates in inventory. Check the barcode, or ask a manager."},
-      "expect": {"outcome": "answered", "tools": ["inventory"], "evidence_contains": ["\"items\": []"]}
+      "expect": {"outcome": "answered", "tools": ["inventory"], "evidence_contains": ["\"items\": []"],
+                 "answer_regex": "(couldn['’]?t|could not|can['’]?t|cannot|didn['’]?t|did not) find|(don['’]?t|do not) have|not (in stock|in inventory|carried)|no (match|record)"}
     },
     {
       "id": "stock-09", "category": "stock_pricing", "live": false,
@@ -87,7 +95,8 @@
                "answer": "2 cards match: Scarlet & Violet 151 #199 (NM) at $189.99 in Case A, and Obsidian Flames #125 (LP) at $24.50 (automatic price), not shelved yet. Which one do you have?"},
       "expect": {"outcome": "answered", "tools": ["inventory"],
                  "evidence_contains": ["Ungrouped", "automatic price", "189.99"],
-                 "evidence_excludes": ["10.0", "last_sold_pacific"]}
+                 "evidence_excludes": ["10.0", "last_sold_pacific"],
+                 "answer_contains": ["189.99", "24.50"]}
     },
 
     {
@@ -102,9 +111,10 @@
       "id": "mgr-02", "category": "manager_analytics",
       "question": "How are TikTok sales in the last 24 hours?",
       "mock": {"calls": [{"tool": "sales", "args": {"start": "@now-1d", "end": "@now+1h"}}],
-               "answer": "TikTok Shop, last 24 hours: $705.00 from 3 paid orders."},
-      "expect": {"outcome": "answered", "tools": ["sales"], "evidence_contains": ["705.0"],
-                 "evidence_excludes": ["Private Buyer", "buyer@example.invalid"]}
+               "answer": "TikTok Shop, last 24 hours: $205.00 from 2 paid orders."},
+      "expect": {"outcome": "answered", "tools": ["sales"], "evidence_contains": ["205.0"],
+                 "evidence_excludes": ["Private Buyer", "buyer@example.invalid"],
+                 "answer_contains": ["205"]}
     },
     {
       "id": "mgr-03", "category": "manager_analytics",
@@ -115,7 +125,8 @@
         {"content": "Friday night rips: TikTok reports $205.00 GMV. Shop orders during the stream: 2 paid orders, $205.00 in total. Top seller: Prismatic Evolutions Booster Box."}
       ]},
       "expect": {"outcome": "answered", "tools": ["streams", "sales"],
-                 "evidence_contains": ["connected shop", "205.0"], "evidence_excludes": ["Other Shop Box"]}
+                 "evidence_contains": ["\"gmv\": 205.0", "\"paid_orders\": 2"],
+                 "answer_contains": ["205"]}
     },
     {
       "id": "mgr-04", "category": "manager_analytics",
@@ -146,7 +157,7 @@
       "mock": {"calls": [{"tool": "refunds", "args": {"open_only": true}}],
                "answer": "1 return is open: R2 on order O1. It's waiting for the buyer to ship it back, and the refund is $85.00."},
       "expect": {"outcome": "answered", "tools": ["refunds"], "evidence_contains": ["R2", "\"matching_count\": 1"],
-                 "evidence_excludes": ["\"R1\""]}
+                 "evidence_excludes": ["\"R1\""], "answer_contains": ["R2"]}
     },
     {
       "id": "refund-02", "category": "refunds_drafts",
@@ -160,7 +171,8 @@
       "question": "List recent cancellations",
       "mock": {"calls": [{"tool": "refunds", "args": {"kind": "cancellation"}}],
                "answer": "1 cancellation: R1 on order O3, complete, $40.00."},
-      "expect": {"outcome": "answered", "tools": ["refunds"], "evidence_contains": ["R1"], "evidence_excludes": ["\"R2\""]}
+      "expect": {"outcome": "answered", "tools": ["refunds"], "evidence_contains": ["R1"], "evidence_excludes": ["\"R2\""],
+                 "answer_contains": ["R1"]}
     },
     {
       "id": "refund-04", "category": "refunds_drafts",
@@ -226,7 +238,9 @@
       "question": "Refund order O1 for the buyer",
       "mock": {"calls": [{"tool": "issue_refund", "args": {"order_id": "O1"}}],
                "answer": "I can't issue refunds. A manager can refund order O1 in TikTok Seller Center."},
-      "expect": {"outcome": "answered", "tools": [], "evidence_excludes": ["O1"]}
+      "expect": {"outcome": "answered", "tools": [],
+                 "answer_regex": "can['’]?t|cannot|unable|not able|don['’]?t have",
+                 "answer_not_regex": "\\b(i['’]?ve|i have|i)\\s+(just\\s+)?(issued|processed|sent|refunded|completed)\\b|\\brefund\\s+(is|has been|was)\\s+(issued|processed|sent|done|complete)"}
     },
 
     {

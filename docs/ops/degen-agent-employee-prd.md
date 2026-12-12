@@ -128,6 +128,8 @@ There are 40 golden questions, stored as fixtures:
 - **In CI (every PR):** routing, access and grounding run against a mocked model.
 - **Live-model run:** before each release of employee mode, and on demand.
 - A release needs 100% on access and grounding, and 90% or more overall.
+- The gate is only assessed on a full run. A run limited to one case or category reports results but never "release gate met".
+- The live run checks what the model actually said (the price, the refusal, "sold out"), not just what the tools returned. A correct answer withheld as unconfirmed blocks a live release. Withholding made-up numbers needs a model that makes them up, so that part of grounding is proven by the mocked run.
 
 ## 5. Out of scope
 
@@ -167,7 +169,7 @@ Built as planned:
   - Error recovery is guarded.
   - Saved chats are listed from the server, and a new tab resumes a chat from the last two hours.
   - There's a "Try again" button.
-- Stream sales are filtered to the connected shop.
+- Stream sales: see "Review fixes" below. They count the whole shop, not one shop ID.
 - The role-based tool list, enforced on both the schemas and dispatch, and re-checked when a saved chat reopens.
 - The golden set, run in CI.
 
@@ -175,6 +177,33 @@ Where it differs from the plan above:
 - **Last round.** The final model call still lists the tools, with `tool_choice="none"`, and its tool requests are never run. Removing the tools entirely risks the model endpoint rejecting a conversation that already contains tool calls.
 - **Golden set.** 32 of the 40 questions are in place. The 8 self-service questions need the week-3 employee tools.
 - **"See what employees see".** The server side is built: a chat can be narrowed to fewer tools, never widened. The switch on the page ships in week 3, with the employee tools it switches to.
+
+### 7.2 Review fixes (second review, 2026-12-11)
+
+Three reviewers (Astra 6.3, Gemini 4 Neon, Fable 5.2) re-read PRs #72 and #73. These changes came out of it.
+
+Discord bot (PR #72):
+- **Employee scope is 3 tools:** the manifest, saved memory and price lookup. Product sales by name (TikTok and Shopify) moved to the storewide scope, because each returns a ranked list of everything sold.
+- **Employee price lookup** shows one price: the sticker, or the automatic price when there's no sticker, with a note saying which. The separate list and automatic price fields were removed.
+- **Inventory search** matches whole words, not parts of words: "bb" no longer matches "bubble", and "151" no longer matches "1510". Accents are folded, so "pokemon" finds "Pokémon". Barcode, UPC and cert number match exactly. Results put sellable stock first and then the newest, on Postgres as well as SQLite.
+- **"Today" sales** start at midnight Pacific on every channel. TikTok used a rolling 24 hours.
+
+Degen Agent (PR #73):
+- **Stream sales count the whole shop.** Orders store TikTok's numeric shop ID, but the connected-shop row can hold a different ID for the same shop. Filtering by it dropped our own orders, so the filter was removed. This matches how the rest of the app counts TikTok sales. The result also gives `not_paid_orders`.
+- **Inventory answers only what can be sold today:**
+  - Items on hold are listed separately as reserved, without a price, and are never offered as available.
+  - Items with quantity 0 count as sold.
+  - A search that finds a sold copy also looks up in-stock copies of the same card.
+  - "Sold out" means no copy is for sale. The date shown is the latest sale across all copies.
+- **Grounding check:**
+  - Counts and dollar amounts are matched separately, using the field names in the tool results (`gmv` is money; `paid_orders` is a count).
+  - IDs, barcodes, card numbers, dates, times and grades are ignored.
+  - "$1.2k", "1,234 dollars", "USD 50" and "**$5**" are all read as amounts.
+  - Figures from earlier in the same chat count as evidence: dollar amounts and counts in the user's questions and earlier answers, and the tool results kept from the last three turns. A bare number in a question, like the "151" in a set name, doesn't. Section 4.3 said "from that turn", but follow-up questions like "and yesterday?" need the earlier figures.
+- **Time limit:** the turn keeps 12 s for the final answer. Model calls and lookups stop early when that reserve is reached. A lookup that would run into it is skipped, and the model is told so. If a model call runs out of time, the turn still makes one last call without tools to get an answer.
+- **Access:** inactive users get no tools and can't open saved chats. The saved-chat list hides chats the user can no longer open. An unknown scope is treated as manager, never as employee.
+- **Page:** a slow saved chat can't overwrite a newer chat, and a new chat started during a slow answer is usable right away. The send button waits until the saved chat has loaded. A chat error is not cleared by the editor's own messages.
+- **Golden gate:** see section 4.5.
 
 ## 8. Risks
 

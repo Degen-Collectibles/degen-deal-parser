@@ -766,22 +766,34 @@ def run_chat_turn(
     if tool_schemas is None:
         tool_schemas = tool_schemas_for_scope(runner.scope)
     working_messages = list(messages)
+    # With a deadline and a forced final answer, every tool round (model call
+    # and lookups) must leave FINAL_ROUND_RESERVE_SECONDS for that answer.
+    reserving = deadline is not None and finish_on_last_round
+    out_of_time = False
     for round_index in range(max_tool_rounds):
         final_round = finish_on_last_round and (
-            round_index == max_tool_rounds - 1
-            or (deadline is not None and deadline - time.monotonic() < FINAL_ROUND_RESERVE_SECONDS)
+            out_of_time
+            or round_index == max_tool_rounds - 1
+            or (reserving and deadline - time.monotonic() - FINAL_ROUND_RESERVE_SECONDS < MIN_CALL_SECONDS)
         )
-        response = _create_completion(
-            client,
-            deadline=deadline,
-            call_timeout=call_timeout,
-            retries=retries,
-            model=model,
-            messages=working_messages,
-            tools=tool_schemas,
-            tool_choice="none" if final_round else "auto",
+        request = {
+            "model": model,
+            "messages": working_messages,
+            "tools": tool_schemas,
+            "tool_choice": "none" if final_round else "auto",
             **({"temperature": temperature} if temperature is not None else {}),
-        )
+        }
+        call_deadline = deadline - FINAL_ROUND_RESERVE_SECONDS if reserving and not final_round else deadline
+        try:
+            response = _create_completion(
+                client, deadline=call_deadline, call_timeout=call_timeout, retries=retries, **request)
+        except TurnDeadlineExceeded:
+            if call_deadline == deadline:
+                raise
+            # This tool round used up its share of the time: answer with what we have.
+            final_round = True
+            request["tool_choice"] = "none"
+            response = _create_completion(client, deadline=deadline, call_timeout=call_timeout, retries=retries, **request)
         message = _first_choice_message(response)
         tool_calls = _message_tool_calls(message)
         if tool_calls and final_round:
@@ -798,6 +810,17 @@ def run_chat_turn(
         working_messages.append(_assistant_message_for_history(message, tool_calls))
         for index, tool_call in enumerate(tool_calls):
             tool_name = _tool_call_name(tool_call)
+            if reserving and deadline - time.monotonic() < FINAL_ROUND_RESERVE_SECONDS:
+                # Slow lookups must not eat the time saved for the answer.
+                out_of_time = True
+                tool_result = {
+                    "error": f"The {tool_name} lookup was not run: out of time. Answer with what you have "
+                             "and say what you couldn't check.",
+                    "read_only": True,
+                }
+                working_messages.append({"role": "tool", "tool_call_id": _tool_call_id(tool_call, f"tool-{index}"),
+                                         "name": tool_name, "content": _json_dumps(tool_result)})
+                continue
             try:
                 tool_result = runner.call_tool(tool_name, _loads_args(_tool_call_arguments(tool_call)))
             except Exception as exc:

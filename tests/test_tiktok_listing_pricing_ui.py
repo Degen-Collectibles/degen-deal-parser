@@ -89,6 +89,10 @@ def ui(browser, request):
             if not posted and state.get('history_error'):
                 return route.fulfill(status=503, json={'detail': state['history_error']})
             result = state['chats'].setdefault(conversation, {'version': 0, 'last_request': None, 'turns': []})
+            if not posted and state.get('history_hold'):
+                # Leave the saved chat loading until the test releases it.
+                state['history_release'] = lambda body=copy.deepcopy(result): route.fulfill(json=body)
+                return
             if posted:
                 state['chat_requests'].append(posted)
                 if state['chat_error']:
@@ -464,10 +468,10 @@ def test_cancellation_and_pending_followup_do_not_select_from_open_draft(ui):
     expect(log).to_contain_text("654321 · No matching case")
 
 
-def release_chat(page, state):
+def release_chat(page, state, key="chat_release"):
     for _ in range(200):
-        if "chat_release" in state:
-            return state.pop("chat_release")()
+        if key in state:
+            return state.pop(key)()
         page.wait_for_timeout(25)
     raise AssertionError("The chat request was never sent.")
 
@@ -704,3 +708,71 @@ def test_agent_draft_deep_link_opens_the_editor_view_on_the_same_route(ui):
     expect(page.locator("#draft-list button")).to_have_count(1)
     expect(page.locator("#draft-picker")).to_be_visible()
     expect(page.locator("#agent-chat")).to_be_hidden()
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_cannot_send_until_the_saved_chat_has_loaded(ui):
+    page, state = ui
+    state["history_hold"] = True
+    page.goto(AGENT)
+    send = page.get_by_role("button", name="Send")
+    starter = page.get_by_role("button", name="Which refunds need attention?")
+    # review: a question sent while the saved chat was loading could land in a
+    # conversation that was then replaced on screen.
+    expect(send).to_be_disabled()
+    expect(starter).to_be_disabled()
+    starter.click(force=True)
+    page.get_by_label("Message Degen Agent").press("Enter")
+    state["history_hold"] = False
+    release_chat(page, state, "history_release")
+    expect(send).to_be_enabled()
+    assert state["chat_requests"] == []
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_new_chat_during_a_slow_answer_is_usable_right_away(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    expect(send).to_be_enabled()
+    state["chat_hold"] = True
+    question.fill("First question")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    # review: after New chat, Send stayed dead until the abandoned answer finished.
+    page.get_by_role("button", name="New chat").click()
+    expect(send).to_be_enabled()
+    first_release = state.pop("chat_release")
+    state["chat_hold"] = False
+    question.fill("Second question")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    # The first answer finishing later stays in its own chat.
+    first_release()
+    page.wait_for_timeout(200)
+    expect(page.locator(".chat-question")).to_have_text(["You: Second question"])
+    first, second = state["chat_requests"]
+    assert first["conversation"] != second["conversation"]
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_slow_saved_chat_does_not_replace_a_new_chat(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    question.fill("First question")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    new_chat = page.get_by_role("button", name="New chat")
+    new_chat.click()
+    state["history_hold"] = True
+    page.get_by_role("navigation", name="Recent chats").get_by_role("button", name="First question").click()
+    # review: a saved chat that loaded after New chat replaced the new chat.
+    new_chat.click()
+    state["history_hold"] = False
+    release_chat(page, state, "history_release")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    expect(page.locator(".chat-turn")).to_have_count(0)
+    expect(page.locator("#chat-empty")).to_be_visible()
+

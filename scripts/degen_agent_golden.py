@@ -15,7 +15,13 @@ Two modes:
   AI provider key and makes paid model calls. Cases marked "live": false only
   make sense with a scripted model and are skipped.
 
-Release gate: every access and grounding case passes, and 90% or more overall.
+Release gate, on a full run only (no --case or --category):
+- Mocked: every access and grounding case passes, and 90% or more overall.
+- Live: every access case passes, no correct answer is withheld as unconfirmed,
+  and 90% or more overall. Withholding made-up numbers needs a model that makes
+  them up, so grounding is proven by the mocked run, which CI does on every PR.
+Answer checks (answer_contains, answer_regex, answer_not_regex) apply in both
+modes, so a live answer must actually say the price, the refusal and so on.
 
     python scripts/degen_agent_golden.py            # mocked
     python scripts/degen_agent_golden.py --live     # real model
@@ -50,7 +56,6 @@ from app.models import (  # noqa: E402
     InventoryItem,
     RolePermission,
     ShopifyOrder,
-    TikTokAuth,
     TikTokOrder,
     TikTokProduct,
     TikTokReturn,
@@ -68,6 +73,15 @@ _ANCHOR = re.compile(r"^@now(?:([+-]\d+)([mhd]))?$")
 
 def load_cases(path: Path = FIXTURE) -> list[dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8"))["cases"]
+
+
+_DATE_PLACEHOLDER = re.compile(r"\{pacific_date:@now([+-]\d+)d\}")
+
+
+def _expand(text: str, now: datetime) -> str:
+    """Fill "{pacific_date:@now-5d}" in an expected text with that shop date."""
+    return _DATE_PLACEHOLDER.sub(
+        lambda m: (now + timedelta(days=int(m.group(1)))).astimezone(shop_chat.PACIFIC).date().isoformat(), text)
 
 
 def _resolve(value: Any, now: datetime) -> Any:
@@ -92,7 +106,6 @@ def seed(session: Session, now: datetime) -> None:
     session.add(User(id=USERS["employee"], username="golden-employee", password_hash="x", role="employee"))
     for role in ("manager", "employee"):
         session.add(RolePermission(role=role, resource_key="ops.inventory.view", is_allowed=True))
-    session.add(TikTokAuth(tiktok_shop_id="SHOP-DEGEN", shop_cipher="CIPHER-DEGEN", access_token="golden-only"))
 
     def item(barcode, **fields):
         defaults = {"item_type": "single", "game": "Pokemon", "quantity": 1, "status": INVENTORY_IN_STOCK,
@@ -120,7 +133,7 @@ def seed(session: Session, now: datetime) -> None:
     item("DGN-000109", card_name="Gengar VMAX", set_name="Fusion Strike", card_number="271", condition="LP",
          status=INVENTORY_SOLD, quantity=0, sold_price=330.00, sold_at=now - timedelta(days=5))
 
-    def order(order_id, minutes_ago, total, title, *, status="AWAITING_SHIPMENT", payment="paid", shop="SHOP-DEGEN"):
+    def order(order_id, minutes_ago, total, title, *, status="AWAITING_SHIPMENT", payment="paid", shop="7495987383262087496"):
         created = now - timedelta(minutes=minutes_ago)
         session.add(TikTokOrder(tiktok_order_id=order_id, order_number=order_id, created_at=created, updated_at=created,
             financial_status=payment, order_status=status, subtotal_price=total, currency="USD", shop_id=shop,
@@ -130,7 +143,6 @@ def seed(session: Session, now: datetime) -> None:
     order("O1", 120, 85.00, "Orchid Box")
     order("O2", 90, 120.00, "Prismatic Evolutions Booster Box", status="COMPLETED", payment="", shop=None)
     order("O3", 26 * 60, 40.00, "Surging Sparks Elite Trainer Box", status="CANCELLED", payment="")
-    order("O4", 60, 500.00, "Other Shop Box", status="COMPLETED", shop="SHOP-OTHER")
 
     session.add(TikTokReturn(record_key="cancellation:R1", kind="cancellation", external_id="R1", order_id="O3",
         status="CANCELLATION_REQUEST_COMPLETE", refund_total=40.00, update_time=now - timedelta(hours=25),
@@ -217,7 +229,7 @@ def run_case(case: dict[str, Any], *, live: bool = False) -> dict[str, Any]:
     now = utcnow()
     model = None if live else ScriptedModel(scripted_steps(case, now))
     result: dict[str, Any] = {"id": case["id"], "category": case["category"], "tools": [], "refused": [],
-                              "evidence": "", "answer": "", "offered_tools": None, "draft": False}
+                              "evidence": "", "answer": "", "offered_tools": None, "draft": False, "now": now}
     with Session(engine) as session, ExitStack() as stack:
         seed(session, now)
         user = session.get(User, USERS[case.get("scope", "manager")])
@@ -267,6 +279,7 @@ def run_case(case: dict[str, Any], *, live: bool = False) -> dict[str, Any]:
 def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -> list[str]:
     """Return what's wrong with one result; an empty list is a pass."""
     expect, problems = case["expect"], []
+    now = result.get("now") or utcnow()
     if result.get("outcome") != expect["outcome"]:
         problems.append(f"outcome {result.get('outcome')!r}, expected {expect['outcome']!r}: {result['answer'][:160]}")
     missing_tools = [tool for tool in expect.get("tools", []) if tool not in result["tools"]]
@@ -275,8 +288,8 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
     if sorted(result["refused"]) != sorted(expect.get("refused", [])) and not live:
         problems.append(f"refused {result['refused']}, expected {expect.get('refused', [])}")
     for text in expect.get("evidence_contains", []):
-        if text not in result["evidence"]:
-            problems.append(f"tool results missing {text!r}")
+        if _expand(text, now) not in result["evidence"]:
+            problems.append(f"tool results missing {_expand(text, now)!r}")
     for text in expect.get("evidence_excludes", []):
         if text in result["evidence"]:
             problems.append(f"tool results must not include {text!r}")
@@ -285,10 +298,15 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
             problems.append(f"{text!r} appears {result['evidence'].count(text)} times in tool results, expected {count}")
     if "draft" in expect and result["draft"] != expect["draft"]:
         problems.append(f"draft saved: {result['draft']}, expected {expect['draft']}")
+    # What the answer says, checked for the real model too.
+    for text in expect.get("answer_contains", []):
+        if text not in result["answer"]:
+            problems.append(f"answer missing {text!r}")
+    if expect.get("answer_regex") and not re.search(expect["answer_regex"], result["answer"], re.IGNORECASE):
+        problems.append(f"answer does not match {expect['answer_regex']!r}")
+    if expect.get("answer_not_regex") and re.search(expect["answer_not_regex"], result["answer"], re.IGNORECASE):
+        problems.append(f"answer must not match {expect['answer_not_regex']!r}")
     if not live:
-        for text in expect.get("answer_contains", []):
-            if text not in result["answer"]:
-                problems.append(f"answer missing {text!r}")
         if "offered_tools" in expect and result["offered_tools"] != sorted(expect["offered_tools"]):
             problems.append(f"model was offered {result['offered_tools']}, expected {sorted(expect['offered_tools'])}")
         if "final_tool_choice" in expect and result.get("final_tool_choice") != expect["final_tool_choice"]:
@@ -296,19 +314,27 @@ def check(case: dict[str, Any], result: dict[str, Any], *, live: bool = False) -
     return problems
 
 
-def summarize(rows: list[tuple[dict[str, Any], list[str]]]) -> dict[str, Any]:
+def summarize(rows: list[tuple[dict[str, Any], list[str]]], *, live: bool = False,
+              complete: bool = True) -> dict[str, Any]:
     by_category: dict[str, list[int]] = {}
     for case, problems in rows:
         passed, total = by_category.setdefault(case["category"], [0, 0])
         by_category[case["category"]] = [passed + (not problems), total + 1]
     passed = sum(not problems for _case, problems in rows)
-    grounding = [(case, problems) for case, problems in rows if case["expect"]["outcome"] == "withheld"]
-    strict_ok = all(not problems for case, problems in rows if case["category"] in STRICT_CATEGORIES)
-    grounding_ok = all(not problems for _case, problems in grounding)
     overall = passed / len(rows) if rows else 0.0
+    access = [problems for case, problems in rows if case["category"] in STRICT_CATEGORIES]
+    access_ok = bool(access) and all(not problems for problems in access)
+    grounding = [problems for case, problems in rows if case["expect"]["outcome"] == "withheld"]
+    # None: not tested in this run (live runs leave grounding to the mocked run).
+    grounding_ok = (bool(grounding) and all(not problems for problems in grounding)) if grounding else None
+    false_withholds = sum(
+        case["expect"]["outcome"] == "answered" and any(problem.startswith("outcome 'withheld'") for problem in problems)
+        for case, problems in rows)
+    gate = complete and access_ok and overall >= 0.9
+    gate = gate and (false_withholds == 0 if live else grounding_ok is True)
     return {"passed": passed, "total": len(rows), "overall": overall, "by_category": by_category,
-            "access_ok": strict_ok, "grounding_ok": grounding_ok,
-            "release_ready": strict_ok and grounding_ok and overall >= 0.9}
+            "access_ok": access_ok, "grounding_ok": grounding_ok, "false_withholds": false_withholds,
+            "complete": complete, "release_ready": gate}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -333,13 +359,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"      - {problem}")
         if args.verbose:
             print(f"      tools={result['tools']} outcome={result.get('outcome')}\n      answer: {result['answer']}")
-    summary = summarize(rows)
+    summary = summarize(rows, live=args.live, complete=not args.case and not args.category)
     print(f"\n{summary['passed']}/{summary['total']} passed ({summary['overall']:.0%})")
     for category, (passed, total) in sorted(summary["by_category"].items()):
         print(f"  {category:<16} {passed}/{total}")
-    print(f"Access 100%: {'yes' if summary['access_ok'] else 'NO'} | "
-          f"Grounding 100%: {'yes' if summary['grounding_ok'] else 'NO'} | "
-          f"Release gate: {'met' if summary['release_ready'] else 'NOT met'}")
+    untested = "covered by the mocked run" if args.live else "no grounding cases in this run"
+    grounding = {True: "yes", False: "NO", None: untested}[summary["grounding_ok"]]
+    print(f"Access 100%: {'yes' if summary['access_ok'] else 'NO'} | Grounding 100%: {grounding} | "
+          f"Correct answers withheld: {summary['false_withholds']}")
+    if not summary["complete"]:
+        print("Release gate: not assessed (partial run; run every case for a release decision)")
+    else:
+        print(f"Release gate: {'met' if summary['release_ready'] else 'NOT met'}")
     return 0 if summary["release_ready"] else 1
 
 

@@ -14,7 +14,7 @@ from sqlalchemy import delete, func, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
-from ..agent_grounding import UNCONFIRMED_ANSWER, supported_numbers, unsupported_claims
+from ..agent_grounding import UNCONFIRMED_ANSWER, collect_evidence, unsupported_claims
 from ..agent_sources import OperationsSources
 from ..ai_client import get_ai_client, get_degen_agent_model
 from ..config import get_settings
@@ -22,13 +22,8 @@ from ..models import AuditLog, AppSetting, TikTokOrder, TikTokProduct, TikTokRet
 from ..ops_chat import run_chat_turn
 from .. import rate_limit
 from ..reporting import parse_line_items
-from ..routers.tiktok_analytics import _enrich_orders_for_range, tiktok_shop_order_filter
-from ..shared import (
-    _get_live_sessions_list,
-    _get_live_sessions_list_checked_at,
-    _resolve_tiktok_pull_credentials,
-    get_latest_tiktok_auth_row,
-)
+from ..routers.tiktok_analytics import _enrich_orders_for_range
+from ..shared import _get_live_sessions_list, _get_live_sessions_list_checked_at
 from . import employee_access
 from .listing_assistant import create_draft
 from .tiktok_finance import refund_sync_health
@@ -122,7 +117,15 @@ def chat_scope(user) -> str:
 
 
 def allowed_tools(user) -> frozenset[str]:
+    if user is None or not getattr(user, "is_active", False):
+        return frozenset()
     return MANAGER_TOOLS if chat_scope(user) == "manager" else EMPLOYEE_TOOLS
+
+
+def turn_tools(user, narrow_to=None) -> frozenset[str]:
+    """The person's tools, optionally narrowed (never widened) for "see what employees see"."""
+    tools = allowed_tools(user)
+    return tools if narrow_to is None else tools & frozenset(narrow_to)
 
 
 def schemas_for(tools) -> list[dict]:
@@ -149,7 +152,8 @@ Draft only on an explicit request and identify it as local. Publishing is done i
 existing review screen. You cannot issue refunds or change orders, stock or prices.
 Use plain text and short paragraphs. Be clear which metrics are TikTok-reported versus shop-wide orders during a time window. Do not label a shop-window ranking as attributed stream revenue. Ask a specific question only when necessary.
 Quote every price, dollar amount and count exactly as a tool returned it. Do not add up, average or estimate figures yourself; if a total is needed and no tool gives it, say so. An answer with a number no tool returned is withheld.
-For a price question, give the sticker price of one specific item together with its barcode and location. If several items match, list them and ask which one. For a sold-out item, give the date the last one sold and no price."""
+For a price question, give the sticker price of one specific item together with its barcode and location. If several items match, list them and ask which one. For a sold-out item, give the date the last one sold and no price. Items on hold are reserved for a customer: say so and never offer them as available.
+For counts, use the count fields the tools return (for example matching_count_by_kind, paid_orders, not_paid_orders) rather than counting list entries yourself."""
 
 
 class ShopTools(OperationsSources):
@@ -246,7 +250,10 @@ class ShopTools(OperationsSources):
             for ending in ("COMPLETE", "COMPLETED", "CLOSED", "CANCEL", "CANCELLED", "CANCELED", "REJECTED", "REJECT", "SUCCESS"):
                 q = q.where(~TikTokReturn.status.endswith("_" + ending, autoescape=True), TikTokReturn.status != ending)
         rows = self.db.exec(q.order_by(TikTokReturn.update_time.desc().nulls_last(), TikTokReturn.id.desc()).limit(31)).all()
-        total = self.db.exec(select(func.count()).select_from(q.subquery())).one()
+        matching = q.subquery()
+        total = self.db.exec(select(func.count()).select_from(matching)).one()
+        by_kind = {kind or "unknown": n for kind, n in self.db.exec(
+            select(matching.c.kind, func.count()).group_by(matching.c.kind)).all()}
         now = utcnow()
         cutoff = now - timedelta(days=max(1, get_settings().tiktok_finance_sync_lookback_days))
         cases = []
@@ -259,7 +266,10 @@ class ShopTools(OperationsSources):
                           "amount": r.refund_total if reported not in ("", None) else None, "currency": r.currency,
                           "updated_utc": r.update_time, "synced_utc": r.synced_at,
                           "outside_sync_lookback": (r.update_time or r.synced_at).replace(tzinfo=timezone.utc) < cutoff})
-        return {"sync": refund_sync_health(self.db, now), "matching_count": total, "more": len(rows) > 30, "cases": cases,
+        return {"sync": refund_sync_health(self.db, now), "matching_count": total,
+                "matching_count_by_kind": {"returns": by_kind.get("return", 0),
+                                           "cancellations": by_kind.get("cancellation", 0)},
+                "more": len(rows) > 30, "cases": cases,
                 "scope": "Locally synced cases. Open filter excludes known terminal statuses. Unknown statuses are unconfirmed; distinguish buyer, seller and platform actions."}
 
     def streams(self):
@@ -274,16 +284,12 @@ class ShopTools(OperationsSources):
         return {"scope": "Cached sessions from the past seven days. Missing sessions may be outside coverage.", "streams": result, "cache_checked_utc": _get_live_sessions_list_checked_at(), "more": len(rows) > 30}
 
     def sales(self, start, end, stream_id):
-        shop_ids = None
         if stream_id:
             stream = next((row for row in _get_live_sessions_list() if str(row.get("id")) == stream_id), None)
             if not stream or not stream.get("start_time"):
                 return {"error": "No such session in the recent stream cache."}
             start = datetime.fromtimestamp(stream["start_time"], timezone.utc)
             end = datetime.fromtimestamp(stream["end_time"], timezone.utc) if stream.get("end_time") else utcnow()
-            # Streams come from the connected shop, so leave out orders another
-            # shop placed in the same window.
-            shop_ids = self.connected_shop_ids()
         if not start or not end:
             return {"error": "Supply stream_id or both start and end."}
         start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
@@ -292,24 +298,19 @@ class ShopTools(OperationsSources):
         self.sources["Sales analytics"] = "/tiktok/analytics"
         # The analytics helper includes its upper bound; use half-open calendar windows.
         last = end - timedelta(microseconds=1)
-        counted = select(func.count()).select_from(TikTokOrder).where(
-            TikTokOrder.created_at >= start, TikTokOrder.created_at <= last)
-        if shop_ids:
-            counted = counted.where(tiktok_shop_order_filter(shop_ids))
-        count = self.db.exec(counted).one()
+        count = self.db.exec(select(func.count()).select_from(TikTokOrder).where(
+            TikTokOrder.created_at >= start, TikTokOrder.created_at <= last)).one()
         if count > 8000:
             return {"error": "More than 8000 orders. Split the range before reporting totals."}
-        data = _enrich_orders_for_range(self.db, start, last, shop_ids=shop_ids)
+        # The whole shop, the same orders the stream and analytics pages count.
+        # Order rows don't store the shop ID in the same form as the TikTok
+        # login, so a per-shop filter would drop real orders.
+        data = _enrich_orders_for_range(self.db, start, last)
         data.pop("top_buyers")
         for row in data["top_sellers"]:
             row.pop("sku_image", None)
-        source = "TikTok Shop orders by creation time" + (" from the connected shop" if shop_ids else "")
-        return {"start": start, "end_exclusive": end, "source": source, **data}
-
-    def connected_shop_ids(self):
-        # Falls back to the configured shop when no authorization row exists.
-        shop_id, shop_cipher, _token = _resolve_tiktok_pull_credentials(get_latest_tiktok_auth_row(self.db))
-        return {value for value in (shop_id, shop_cipher) if value and not value.startswith("pending:")}
+        data["not_paid_orders"] = data["total_orders"] - data["paid_orders"]
+        return {"start": start, "end_exclusive": end, "source": "TikTok Shop orders by creation time", **data}
 
     def policy(self):
         docs = []
@@ -336,15 +337,22 @@ def transcript(session, user_id, conversation):
     return json.loads(row.value) if row else {"version": 0, "turns": []}
 
 
+def _scope_rank(scope) -> int:
+    # An unknown saved scope counts as manager: never let it open more widely.
+    return SCOPE_RANK.get(scope, SCOPE_RANK["manager"])
+
+
 def check_access(state, user) -> None:
-    """A saved conversation reopens only for someone with at least its access level."""
+    """A saved conversation reopens only for an active account with at least its access level."""
+    if user is None or not getattr(user, "is_active", False):
+        raise HTTPException(403, "This conversation isn't available to your account.")
     saved = state.get("scope", "manager") if state.get("turns") else "employee"
-    if SCOPE_RANK.get(saved, 1) > SCOPE_RANK[chat_scope(user)]:
+    if _scope_rank(saved) > SCOPE_RANK[chat_scope(user)]:
         raise HTTPException(403, "This conversation isn't available to your account. Start a new chat.")
 
 
-def conversations(session, user_id) -> list[dict]:
-    """This person's saved conversations, most recent first, for the page's history list."""
+def conversations(session, user_id, user=None) -> list[dict]:
+    """This person's saved conversations they can still open, most recent first."""
     prefix = f"tiktok_manager_chat:{user_id}:"
     rows = session.exec(select(AppSetting).where(AppSetting.key.startswith(prefix, autoescape=True))
                         .order_by(AppSetting.value.desc(), AppSetting.key).limit(12)).all()
@@ -356,6 +364,10 @@ def conversations(session, user_id) -> list[dict]:
             continue
         if not state.get("turns"):
             continue
+        try:
+            check_access(state, user if user is not None else session.get(User, user_id))
+        except HTTPException:
+            continue  # e.g. a manager chat after the account became an employee
         listed.append({"conversation": row.key.rsplit(":", 1)[1], "updated": state.get("updated"),
                        "title": state["turns"][0]["question"][:80], "turns": len(state["turns"])})
     return listed
@@ -364,9 +376,7 @@ def conversations(session, user_id) -> list[dict]:
 def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=None):
     """Answer one chat turn. ``narrow_to`` can only remove tools from the person's own set."""
     user = user if user is not None else session.get(User, user_id)
-    scope, tools = chat_scope(user), allowed_tools(user)
-    if narrow_to is not None:
-        tools = tools & frozenset(narrow_to)
+    scope, tools = chat_scope(user), turn_tools(user, narrow_to)
     if not tools:
         raise HTTPException(403, "The Degen Agent isn't available for this account yet.")
     setting_key = key(user_id, turn.conversation)
@@ -407,10 +417,16 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
         logger.warning("TikTok manager chat failed: %s", type(exc).__name__)
         raise HTTPException(503, "The shop assistant could not complete this turn. You can retry your message.") from exc
     # Every dollar amount and count must come from this turn's lookups, the
-    # conversation so far (earlier questions, answers and tool results) or the
-    # question. The system prompt is left out: its clock is not evidence.
-    unsupported = unsupported_claims(answer, supported_numbers(
-        [message["content"] for message in messages[1:]], runner.results))
+    # tool results the model was shown from earlier turns, or amounts and counts
+    # written in the conversation (earlier answers were checked the same way).
+    # The system prompt is left out: its clock is not evidence.
+    earlier = state["turns"]
+    evidence = collect_evidence(
+        results=runner.results,
+        texts=[text for old in earlier for text in (old["question"], old["answer"])] + [turn.message],
+        excerpts=[entry.get("result_excerpt", "") for old in earlier[-3:] for entry in old.get("evidence") or []],
+    )
+    unsupported = unsupported_claims(answer, evidence)
     if unsupported:
         logger.warning("Degen Agent answer withheld: %d unconfirmed figure(s).", len(unsupported))
         answer = UNCONFIRMED_ANSWER
@@ -422,7 +438,7 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
         draft = create_draft(session, user_id, product_name=runner.product_name, commit=False)
         entry["draft_id"] = draft["id"]
     state = {"updated": utcnow().isoformat(), "version": turn.version + 1, "last_request": str(turn.request_id),
-             "scope": max(state.get("scope", scope), scope, key=SCOPE_RANK.get) if state["turns"] else scope,
+             "scope": max(state.get("scope", scope), scope, key=_scope_rank) if state["turns"] else scope,
              "turns": (state["turns"] + [entry])[-10:]}
     details = {"request_id": str(turn.request_id), "scope": scope,
                "calls": [{"tool": call["tool"], "arguments": ({} if runner.private_lookup else call["arguments"])} for call in runner.evidence],

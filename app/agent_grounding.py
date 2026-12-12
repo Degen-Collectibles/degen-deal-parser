@@ -1,18 +1,27 @@
 """Block Degen Agent answers that state numbers no lookup produced.
 
 Every dollar amount and every count of things ("3 orders", "12 left") in an
-answer must match a number the agent actually saw: a tool result from this
-turn, the evidence or answers already in the conversation, or the question
-itself. Anything else is treated as made up and the answer is withheld.
+answer must match a number the agent actually saw. Evidence is kept by kind:
 
-The check is deliberately literal. It doesn't try to follow arithmetic, so the
-system prompt tells the model to quote figures as the tools return them.
+* Money comes from price and amount fields of tool results ("sticker_price",
+  "gmv", "revenue"), and from dollar amounts written in text the agent saw.
+* Counts come from count fields ("quantity", "paid_orders"), the length of
+  lists in tool results, and counted phrases in text ("3 boxes").
+
+Names, barcodes, card numbers ("199/165"), locations ("Case 3"), dates and
+the bare numbers in a question ("Charizard 151", "PSA 10") are not evidence.
+Zero is always allowed ("0 open refunds").
+
+The check is deliberately literal. It doesn't follow arithmetic, so the system
+prompt tells the model to quote figures as the tools return them, and the
+tools return the breakdowns people ask for.
 """
 from __future__ import annotations
 
 import json
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
 UNCONFIRMED_ANSWER = (
@@ -20,92 +29,201 @@ UNCONFIRMED_ANSWER = (
     "Please check the source page or ask a manager."
 )
 
-# $85, $1,234.50, $ 12, $1.2k
-_MONEY = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(\s?[kK]\b)?")
-# 3 orders, 12 left, 2 sealed boxes, 1,204 items in stock
+_NUM = r"(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?"
+_MULTIPLIERS = {"k": 1e3, "thousand": 1e3, "m": 1e6, "mm": 1e6, "million": 1e6, "b": 1e9, "bn": 1e9, "billion": 1e9}
+_SCALE = r"(?:\s?(k|thousand|mm|m|million|bn|b|billion)\b)?"
+# $85, $1,234.50, $ 12, $1.2k, $1M, $3 million
+_DOLLAR_SIGN = re.compile(r"\$\s?" + _NUM + _SCALE, re.IGNORECASE)
+# 85 dollars, 1.2k dollars, USD 85, 85 USD
+_DOLLAR_WORD = re.compile(r"(?<![\w.,$])" + _NUM + _SCALE + r"\s?(?:dollars?|bucks|usd)\b", re.IGNORECASE)
+_USD_FIRST = re.compile(r"\bUSD\s?" + _NUM + _SCALE, re.IGNORECASE)
+
 _COUNT_NOUNS = (
-    r"orders?|items?|units?|copies|copy|cards?|sales?|products?|refunds?|returns?|cases?|"
-    r"boxes|box|packs?|streams?|messages?|emails?|listings?|slabs?|singles?|pieces?|"
-    r"left|in\s+stock|available|sold|buyers?|customers?|drafts?"
+    r"orders?|items?|units?|copies|copy|cards?|sales?|products?|refunds?|returns?|cancellations?|cases?|"
+    r"boxes|box|packs?|streams?|messages?|emails?|listings?|slabs?|singles?|pieces?|deals?|transactions?|"
+    r"bundles?|left|in\s+stock|available|sold|buyers?|customers?|drafts?"
 )
+# 3 orders, 12 left, 2 sealed boxes, 999 Elite Trainer Boxes, 1,204 items in stock
 _COUNT = re.compile(
-    r"(?<![\w$.,/#-])(\d{1,3}(?:,\d{3})+|\d+)(?![\w.,/%:-])\s+(?:[A-Za-z][\w&'-]*\s+)?(?:" + _COUNT_NOUNS + r")\b",
+    r"(?<![\w$.,/#-])" + r"(\d{1,3}(?:,\d{3})+|\d+)" + r"(?![\w.,/%:-])\s+(?:[A-Za-z][\w&'-]*\s+){0,3}?(?:"
+    + _COUNT_NOUNS + r")\b",
     re.IGNORECASE,
 )
-_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
-_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
+# Orders: 42, Sold = 3
+_LABELED_COUNT = re.compile(
+    r"\b(?:" + _COUNT_NOUNS + r")\s*[:=]\s*(\d{1,3}(?:,\d{3})+|\d+)(?![\w.,/%:-])", re.IGNORECASE
+)
+# "the top 5 products" or "the last 3 orders" describe a list, not a count.
 _LIST_WORD_BEFORE = re.compile(r"\b(?:top|first|last|latest|newest|recent|next|past|previous)\s+$", re.IGNORECASE)
+# "Case 3 has the boxes", "PSA 10 slabs", "order 5 items": a label, not a count.
+_LABEL_WORD_BEFORE = re.compile(
+    r"(?:\b(?:case|shelf|bin|row|slot|aisle|drawer|binder|page|tote|grade|psa|bgs|cgc|sgc|tag|lot|set|"
+    r"order|stream|number|no\.?|version|v)|#)\s*$",
+    re.IGNORECASE,
+)
+
+_MONTHS = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+           r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_DATES = re.compile(
+    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"  # ISO
+    + r"|\b" + _MONTHS + r"\.?\s+\d{1,2}(?:st|nd|rd|th)?\b(?:,?\s+\d{4}\b)?"            # Dec 11, 2026
+    + r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?" + _MONTHS + r"\b(?:,?\s+\d{4}\b)?"     # 11th of December
+    + r"|\bthe\s+\d{1,2}(?:st|nd|rd|th)\b"                                               # the 11th
+    + r"|(?<![\d/])\d{1,2}/\d{1,2}(?:/\d{2,4})?(?![\d/])"                                # 12/11, 12/11/26
+    + r"|\b\d{1,2}(?::\d{2}){1,2}\s*(?:[ap]\.?m\.?)?(?![\w])"                            # 14:27, 3:05 pm
+    + r"|\b\d{1,2}\s*[ap]\.?m\.?(?![\w])"                                                # 3 PM, 3pm
+    + r"|(?<![\d$.,])\b(?:19|20)\d{2}\b(?![.,]\d)",                                      # 2026
+    re.IGNORECASE,
+)
+_MARKDOWN = re.compile(r"[*_`~]+")
+_PLAIN_NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+_ID_KEY = re.compile(r"(?:^|_)(?:ids?|barcode|upc|cert|cert_number|sku|number|zip|phone|version|cipher|key)$", re.IGNORECASE)
+_MONEY_KEY = re.compile(
+    r"price|amount|revenue|gmv|subtotal|refund_total|aov|fee|payout|value|spent|spend|net|gross|avg|average|"
+    r"discount|tax|shipping|money|cash|dollars?",
+    re.IGNORECASE,
+)
+_COUNT_KEY = re.compile(
+    r"count|orders|qty|quantity|items|units|cases|buyers|customers|streams|listings|scanned|copies|"
+    r"turns|^n_|^num_",
+    re.IGNORECASE,
+)
 
 
-def _numbers_in_text(text: str) -> set[float]:
-    # Dates and times are not amounts or counts. Leaving their parts in would let
-    # "27 orders" pass because a timestamp happened to say 14:27.
-    found = set()
-    for token in _NUMBER.findall(_DATETIME.sub(" ", text or "")):
+@dataclass
+class Evidence:
+    """Numbers the agent saw, kept apart by what they measure."""
+
+    money: set[float] = field(default_factory=lambda: {0.0})
+    counts: set[float] = field(default_factory=lambda: {0.0})
+
+    def add_text(self, text: str) -> None:
+        """Dollar amounts and counted phrases written in text the agent saw."""
+        for _text, value, _tolerance in _money_claims(text):
+            self.money.add(value)
+        for _text, value in _count_claims(text):
+            self.counts.add(value)
+
+    def add_result(self, value: Any, key: str = "") -> None:
+        """Walk one tool result, reading each number by the field it sits in."""
+        if isinstance(value, bool) or value is None:
+            return
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                self.add_result(child, str(child_key))
+            return
+        if isinstance(value, (list, tuple, set)):
+            self.counts.add(float(len(value)))
+            for child in value:
+                self.add_result(child, key)
+            return
+        if key and _ID_KEY.search(key):
+            return
+        if isinstance(value, (int, float)):
+            numbers = [float(value)]
+        elif isinstance(value, str):
+            if key and (_MONEY_KEY.search(key) or _COUNT_KEY.search(key)):
+                numbers = _plain_numbers(value)
+            else:
+                # Names, locations, card numbers and message text: only what is
+                # written as money or as a count is evidence.
+                self.add_text(value)
+                return
+        else:
+            self.add_text(json.dumps(value, default=str))
+            return
+        if _MONEY_KEY.search(key):
+            self.money.update(numbers)
+        elif _COUNT_KEY.search(key):
+            self.counts.update(numbers)
+        else:
+            self.money.update(numbers)
+            self.counts.update(numbers)
+
+    def add_excerpt(self, excerpt: str) -> None:
+        """A saved tool result. Long ones were cut off, so read key-value pairs directly."""
         try:
-            found.add(float(token.replace(",", "")))
+            self.add_result(json.loads(excerpt))
+            return
+        except (TypeError, ValueError):
+            pass
+        for match in re.finditer(r'"([^"\\]{1,64})":\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)', excerpt or ""):
+            raw = match.group(2)
+            self.add_result(json.loads(raw), match.group(1))
+
+
+def collect_evidence(*, results: Iterable[Any] = (), texts: Iterable[str] = (),
+                     excerpts: Iterable[str] = ()) -> Evidence:
+    """Evidence from this turn's tool results, text the agent saw, and saved results."""
+    evidence = Evidence()
+    for result in results:
+        evidence.add_result(result)
+    for text in texts:
+        evidence.add_text(text or "")
+    for excerpt in excerpts:
+        evidence.add_excerpt(excerpt or "")
+    return evidence
+
+
+def _plain_numbers(text: str) -> list[float]:
+    found = []
+    for token in _PLAIN_NUMBER.findall(_DATES.sub(" ", text or "")):
+        try:
+            found.append(float(token.replace(",", "")))
         except ValueError:
             continue
     return found
 
 
-def _numbers_in_value(value: Any, found: set[float]) -> None:
-    if isinstance(value, bool) or value is None:
-        return
-    if isinstance(value, (int, float)):
-        found.add(float(value))
-    elif isinstance(value, str):
-        found.update(_numbers_in_text(value))
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            found.update(_numbers_in_text(str(key)))
-            _numbers_in_value(item, found)
-    elif isinstance(value, (list, tuple, set)):
-        found.add(float(len(value)))
-        for item in value:
-            _numbers_in_value(item, found)
-    else:
-        found.update(_numbers_in_text(json.dumps(value, default=str)))
+def _clean(answer: str) -> str:
+    # "**42** orders" is "42 orders"; dates and times are not amounts or counts.
+    return _DATES.sub(" ", _MARKDOWN.sub("", answer or ""))
 
 
-def supported_numbers(*sources: Any) -> set[float]:
-    """Every number in the given tool results, texts and records, plus list lengths."""
-    found: set[float] = set()
-    for source in sources:
-        _numbers_in_value(source, found)
-    return found
+def _money_value(whole: str, decimals: str | None, scale: str | None) -> tuple[float, float]:
+    value = float(whole.replace(",", "") + (decimals or ""))
+    places = len(decimals) - 1 if decimals else 0
+    multiplier = _MULTIPLIERS.get((scale or "").lower(), 1.0)
+    if multiplier > 1:
+        # "$1.2k" stands for anything that rounds to 1.2 thousand.
+        return value * multiplier, 0.5 * multiplier / (10 ** places) + 1e-9
+    if decimals:
+        return value, 0.005 + 1e-9
+    # A whole-dollar figure may be a rounded amount ($85 for 84.99).
+    return value, 0.5 + 1e-9
 
 
 def _money_claims(answer: str) -> Iterable[tuple[str, float, float]]:
-    for match in _MONEY.finditer(answer or ""):
-        whole, cents, thousands = match.group(1), match.group(2), match.group(3)
-        value = float(whole.replace(",", "") + (cents or ""))
-        if thousands:
-            # "$1.2k" stands for anything that rounds to 1.2 thousand.
-            places = len(cents) - 1 if cents else 0
-            yield match.group(0).strip(), value * 1000, 500 / (10 ** places)
-        elif cents:
-            yield match.group(0).strip(), value, 0.005 + 1e-9
-        else:
-            # A whole-dollar figure may be a rounded price ($85 for 84.99).
-            yield match.group(0).strip(), value, 0.5 + 1e-9
+    text = _clean(answer)
+    seen_spans = []
+    for pattern in (_DOLLAR_SIGN, _USD_FIRST, _DOLLAR_WORD):
+        for match in pattern.finditer(text):
+            if any(start < match.end() and match.start() < end for start, end in seen_spans):
+                continue
+            seen_spans.append(match.span())
+            value, tolerance = _money_value(match.group(1), match.group(2), match.group(3))
+            yield match.group(0).strip(), value, tolerance
 
 
 def _count_claims(answer: str) -> Iterable[tuple[str, float]]:
-    for match in _COUNT.finditer(answer or ""):
-        # "the top 5 products" or "the last 3 orders" describe a list, not a count.
-        if _LIST_WORD_BEFORE.search(answer[max(0, match.start() - 16):match.start()]):
+    text = _clean(answer)
+    for match in _COUNT.finditer(text):
+        before = text[max(0, match.start() - 16):match.start()]
+        if _LIST_WORD_BEFORE.search(before) or _LABEL_WORD_BEFORE.search(before):
             continue
+        yield match.group(0).strip(), float(match.group(1).replace(",", ""))
+    for match in _LABELED_COUNT.finditer(text):
         yield match.group(0).strip(), float(match.group(1).replace(",", ""))
 
 
-def unsupported_claims(answer: str, supported: set[float]) -> list[str]:
-    """Return the dollar amounts and counts in ``answer`` that no source supports."""
+def unsupported_claims(answer: str, evidence: Evidence) -> list[str]:
+    """Return the dollar amounts and counts in ``answer`` that no evidence supports."""
     missing: list[str] = []
     for text, value, tolerance in _money_claims(answer):
-        if not any(abs(value - number) <= tolerance for number in supported):
+        if not any(abs(value - number) <= tolerance for number in evidence.money):
             missing.append(text)
     for text, value in _count_claims(answer):
-        if value not in supported:
+        if value not in evidence.counts:
             missing.append(text)
     return missing

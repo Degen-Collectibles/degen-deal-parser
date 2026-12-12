@@ -62,7 +62,14 @@
       : !f.price ? 'Enter a custom price' + (market ? ' or choose a market adjustment.' : '.')
       : 'Custom price · kept as entered.' + (market ? ' Choose a percentage to replace it with the current market reference.' : '');
   }
-  function notice(text, failed) { $('notice').textContent = text; $('notice').hidden = !text; $('notice').classList.toggle('is-error', Boolean(failed)); }
+  // The chat and the listing editor share one notice. Each clears only its own
+  // message, so a background editor load can't wipe out a chat error.
+  let noticeOwner = '';
+  function notice(text, failed, owner = 'editor') {
+    $('notice').textContent = text; $('notice').hidden = !text; $('notice').classList.toggle('is-error', Boolean(failed));
+    noticeOwner = text ? owner : '';
+  }
+  function clearNotice(owner) { if (noticeOwner === owner) notice(''); }
   async function api(path, body, method) {
     const upload = body instanceof FormData;
     const response = await fetch(base + path, {method: method || (body ? 'POST' : 'GET'),
@@ -84,24 +91,34 @@
   const editorButtons = () => document.querySelectorAll('button:not([data-chat])');
   async function task(fn) {
     if (busy) return;
-    busy = true; $('image-recovery').hidden = true; notice('Working…');
+    busy = true; $('image-recovery').hidden = true;
+    if (!(noticeOwner === 'chat' && $('notice').classList.contains('is-error'))) notice('Working…');
     lockState();
     editorButtons().forEach(b => b.disabled = true);
-    try { await fn(); notice(''); }
+    try { await fn(); clearNotice('editor'); }
     catch (error) { notice(error.message, true); }
     finally { busy = false; editorButtons().forEach(b => b.disabled = false); lockState(); }
   }
-  let chatBusy = false;
+  // Each conversation can have one answer on the way. "New chat" stays usable
+  // while it is, so a slow answer never leaves the page stuck. While a saved
+  // chat is loading, nothing can be sent into the wrong conversation.
+  const pendingChats = new Set();
+  let chatLoading = false;
+  const chatBusy = () => chatLoading || pendingChats.has(conversation);
   function syncChatControls() {
-    document.querySelectorAll('#assistant-form [data-chat], #chat-starters [data-chat], #chat-recent-list [data-chat], #chat-retry')
-      .forEach(b => b.disabled = chatBusy);
+    const busyNow = chatBusy();
+    document.querySelectorAll('#assistant-form [data-chat], #chat-starters [data-chat], #chat-retry')
+      .forEach(b => b.disabled = busyNow);
+    document.querySelectorAll('#chat-recent-list [data-chat]').forEach(b => b.disabled = chatLoading);
   }
-  async function chatTask(fn) {
-    if (chatBusy) return;
-    chatBusy = true; syncChatControls(); notice('Working…');
-    try { await fn(); notice(''); }
-    catch (error) { notice(error.message, true); }
-    finally { chatBusy = false; syncChatControls(); }
+  async function chatTask(fn, {load = false} = {}) {
+    if (load ? chatLoading : chatBusy()) return;
+    const asked = conversation;
+    if (load) chatLoading = true; else pendingChats.add(asked);
+    syncChatControls(); notice('Working…', false, 'chat');
+    try { await fn(); clearNotice('chat'); }
+    catch (error) { notice(error.message, true, 'chat'); }
+    finally { if (load) chatLoading = false; else pendingChats.delete(asked); syncChatControls(); }
   }
   const path = suffix => '/drafts/' + draft.id + suffix;
   function fields() {
@@ -541,7 +558,7 @@
   }
   const conversationKey = 'degen-shop-chat-' + config.userId;
   const app = document.querySelector('.listing-app');
-  let conversation, chatVersion = 0, retryTurn = null, resumeRecent = false;
+  let conversation, chatVersion = 0, retryTurn = null, resumeRecent = false, chatGeneration = 0, recentRequest = 0;
   const RESUME_WINDOW_MS = 2 * 60 * 60 * 1000;
   function fitComposer() {
     const input = $('assistant-message');
@@ -601,10 +618,12 @@
   // The server keeps each conversation. This tab only remembers which one is open.
   function openConversation(id) {
     conversation = id;
+    chatGeneration += 1;  // Loads started for the previous conversation are now stale.
     sessionStorage.setItem(conversationKey, id);
     chatVersion = 0;
     retryTurn = null;
     $('chat-retry-row').hidden = true;
+    syncChatControls();
   }
   function newConversation() {
     openConversation(crypto.randomUUID());
@@ -614,9 +633,11 @@
     fitComposer();
   }
   async function loadRecentChats() {
+    const request = ++recentRequest;
     let listed = [];
     try { listed = (await api('/chat')).conversations || []; }
     catch (error) { return listed; }  // The list is a convenience; the chat still works without it.
+    if (request !== recentRequest) return listed;  // A newer list is on its way.
     const buttons = listed.filter(item => item.conversation !== conversation).slice(0, 5).map(item => {
       const button = document.createElement('button');
       button.type = 'button';
@@ -624,12 +645,14 @@
       button.textContent = item.title;
       button.title = item.title;
       button.onclick = () => chatTask(async () => {
+        const generation = chatGeneration;
         const state = await api('/chat/' + encodeURIComponent(item.conversation));
+        if (generation !== chatGeneration) return;  // "New chat" was clicked meanwhile.
         openConversation(item.conversation);
         renderChat(state);
         loadRecentChats();
         focusChat();
-      });
+      }, {load: true});
       return button;
     });
     $('chat-recent-list').replaceChildren(...buttons);
@@ -766,7 +789,7 @@
   if (assistantForm) assistantForm.onsubmit = event => {
     event.preventDefault();
     const input = $('assistant-message'), message = input.value.trim();
-    if (!message || (config.managerChat ? chatBusy : busy)) return;
+    if (!message || (config.managerChat ? chatBusy() : busy)) return;
     input.value = '';
     if (config.managerChat) {
       fitComposer();
@@ -776,24 +799,25 @@
     }
     else { say('You: ' + message); task(() => answer(message)); }
   };
-  task(async () => {
-    let historyError;
-    if (config.managerChat) {
-      // A new tab picks up the chat from the last couple of hours instead of starting blank.
-      const recent = (await loadRecentChats())[0];
-      if (resumeRecent && recent && Date.now() - Date.parse(recent.updated) < RESUME_WINDOW_MS) {
-        openConversation(recent.conversation);
-        loadRecentChats();
-      }
-      try { renderChat(await api('/chat/' + conversation)); }
-      catch (error) { historyError = error; }
+  if (config.managerChat) chatTask(async () => {
+    // Send stays off until the saved chat is on screen. A new tab picks up the
+    // chat from the last couple of hours, unless "New chat" was clicked first.
+    const generation = chatGeneration;
+    const recent = (await loadRecentChats())[0];
+    if (resumeRecent && generation === chatGeneration && recent
+        && Date.now() - Date.parse(recent.updated) < RESUME_WINDOW_MS) {
+      openConversation(recent.conversation);
+      loadRecentChats();
     }
+    const opened = chatGeneration, state = await api('/chat/' + conversation);
+    if (opened === chatGeneration) renderChat(state);
+  }, {load: true});
+  task(async () => {
     await list(); await loadPresets();
     const id = new URLSearchParams(location.search).get('draft');
     if (id) {
       hydrate(await api('/drafts/' + encodeURIComponent(id)));
       step(draft.status !== 'draft' || draft.assets.designed ? 3 : draft.assets.source ? 2 : 1);
     }
-    if (historyError) throw historyError;
   });
 })();

@@ -6,45 +6,92 @@ import openai
 import pytest
 
 from app import ops_chat
-from app.agent_grounding import UNCONFIRMED_ANSWER, supported_numbers, unsupported_claims
+from app.agent_grounding import UNCONFIRMED_ANSWER, collect_evidence, unsupported_claims
 from app.tiktok import shop_chat
 
 
 # --- Grounding -------------------------------------------------------------
+# Examples marked "review" are the ones the GPT-6.3 Astra, Gemini 4 Neon and
+# Claude Fable 5.2 reviews reproduced against the first version of this check.
 
 def test_grounding_accepts_figures_the_tools_returned():
-    seen = supported_numbers([{"items": [{"sticker_price": 84.99, "quantity": 3}], "gmv": 1234.56,
-                               "set": "Scarlet & Violet 151"}])
+    seen = collect_evidence(results=[{"items": [{"sticker_price": 84.99, "quantity": 3,
+                                                 "name": "Scarlet & Violet 151 Booster Box"}], "gmv": 1234.56}])
     answer = ("It's $84.99 (about $85), 3 in stock. GMV was $1,234.56, roughly $1,235 or $1.2k. "
-              "That's the Scarlet & Violet 151 Booster Box.")
+              "That's the Scarlet & Violet **151 Booster Box**.")
     assert unsupported_claims(answer, seen) == []
 
 
 def test_grounding_flags_made_up_prices_and_counts():
-    seen = supported_numbers([{"items": [{"sticker_price": 84.99, "quantity": 3}]}])
+    seen = collect_evidence(results=[{"items": [{"sticker_price": 84.99, "quantity": 3}]}])
     assert unsupported_claims("It's $999 and we have 12 in stock.", seen) == ["$999", "12 in stock"]
     # Cents must match exactly; a whole-dollar figure may round.
     assert unsupported_claims("It's $84.50.", seen) == ["$84.50"]
     assert unsupported_claims("It's $86.", seen) == ["$86"]
 
 
-def test_grounding_ignores_numbers_that_are_not_amounts_or_counts():
-    seen = supported_numbers([])
-    answer = ("Charizard ex #199/165, PSA 10: graded. Window 2026-12-01 to 12/07, 10:00 to 11:30, up 20%. "
-              "Here are the top 5 products and the last 3 orders.")
+def test_card_numbers_barcodes_locations_and_the_question_are_not_evidence():
+    # review: "$199", "$151", "$101", "$3.00", "3 copies" and "$57" all passed before.
+    seen = collect_evidence(
+        results=[{"items": [{"name": "Charizard ex", "set": "Scarlet & Violet 151", "number": "199/165",
+                             "barcode": "DGN-000101", "location": "Case 3", "sticker_price": 189.99,
+                             "quantity": 2}], "total_items": 57}],
+        texts=["What's the Charizard 151 PSA 10 price?"])
+    for invented in ("It's $199.", "It's $165.", "It's $151.", "It's $101.", "It is $3.00.", "It's $10.",
+                     "We have 3 copies.", "We made $57 today."):
+        assert unsupported_claims(invented, seen) != [], invented
+    assert unsupported_claims("It's $189.99 and we have 2 copies, in Case 3.", seen) == []
+
+
+def test_the_conversation_itself_is_not_a_count():
+    # review: "1 order" passed on every first question because the list of
+    # messages (one question) had length 1.
+    seen = collect_evidence(results=[{"gmv": 10.0}], texts=["How many orders today?"])
+    assert unsupported_claims("We had 1 order today.", seen) == ["1 order"]
+
+
+def test_grounding_checks_every_way_of_writing_money_and_counts():
+    # review: none of these were checked before.
+    seen = collect_evidence(results=[{"items": [], "sold_out": []}])
+    for invented in ("GMV was 9,999.00 dollars.", "GMV: USD 9999.00", "Store revenue was $1M.",
+                     "We have **999** boxes in stock.", "Orders: 42", "We have 999 Elite Trainer Boxes.",
+                     "It's 85 bucks."):
+        assert unsupported_claims(invented, seen) != [], invented
+
+
+def test_dates_times_and_years_are_not_counts():
+    # review: each of these correct answers was withheld before.
+    seen = collect_evidence(results=[{"gmv": 205.0, "paid_orders": 42, "start": "2026-12-11T08:00:00Z"}])
+    for answer in ("December 11 sales: $205 across 42 orders.", "Dec 7 through Dec 10 sales were $205.",
+                   "As of 3 PM sales were $205.", "In 2026 sales were $205.", "12/11 sales: $205.",
+                   "On the 11th, 42 orders came in.", "Since 9:30 am, 42 orders."):
+        assert unsupported_claims(answer, seen) == [], answer
+    # A timestamp's parts are not counts either.
+    stamped = collect_evidence(results=[{"created_utc": "2026-12-11T14:27:03.512Z", "orders": []}])
+    assert unsupported_claims("27 orders shipped.", stamped) == ["27 orders"]
+
+
+def test_breakdowns_the_tools_return_and_zero_are_allowed():
+    # review: "3 returns and 2 cancellations" and "0 open refunds" were withheld.
+    seen = collect_evidence(results=[{"matching_count": 5, "matching_count_by_kind": {"returns": 3, "cancellations": 2}},
+                                     {"total_orders": 5, "paid_orders": 3, "not_paid_orders": 2}])
+    assert unsupported_claims("5 open cases: 3 returns and 2 cancellations.", seen) == []
+    assert unsupported_claims("5 total orders: 3 paid orders and 2 cancelled orders.", seen) == []
+    assert unsupported_claims("There are 0 open refunds.", seen) == []
+
+
+def test_labels_and_list_positions_are_not_counts():
+    seen = collect_evidence()
+    answer = ("It's in Case 3 with the other boxes. PSA 10 slabs are in the slab case. "
+              "Here are the top 5 products and the last 3 orders. Up 20%.")
     assert unsupported_claims(answer, seen) == []
 
 
-def test_grounding_does_not_take_counts_from_timestamps():
-    seen = supported_numbers([{"created_utc": "2026-12-11T14:27:03.512Z", "start": "2026-12-04"}, {"orders": []}])
-    assert unsupported_claims("27 orders shipped and 11 are pending.", seen) == ["27 orders"]
-    # "11 are pending" is not a count phrase this check recognizes, and 0 comes from the empty list.
-    assert unsupported_claims("0 orders shipped.", seen) == []
-
-
-def test_grounding_counts_list_lengths_and_the_question():
-    seen = supported_numbers([{"orders": [{"id": "A"}, {"id": "B"}]}], ["Is $50 a fair price?"])
-    assert unsupported_claims("2 orders match. $50 is the price you asked about.", seen) == []
+def test_earlier_results_count_even_when_their_saved_copy_was_cut_off():
+    cut_off = '{"items": [{"sticker_price": 189.99, "quantity": 2, "location": "Case 3"}, {"sticker_pr'
+    seen = collect_evidence(excerpts=[cut_off], texts=["Is it under $200?", "It's $189.99 and 2 are left."])
+    assert unsupported_claims("Yes: $189.99, under $200, and 2 left.", seen) == []
+    assert unsupported_claims("It's $3.", seen) == ["$3"]
 
 
 # --- Time limits -----------------------------------------------------------
@@ -107,7 +154,7 @@ def test_model_calls_get_a_bounded_timeout_and_one_retry(monkeypatch):
                                runner=Runner(), tool_schemas=[], deadline=clock.now + 45, call_timeout=25, retries=1)
 
 
-def test_turn_deadline_shortens_calls_forces_an_answer_and_then_stops(monkeypatch):
+def test_turn_deadline_saves_time_for_the_answer_and_then_stops(monkeypatch):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(ops_chat.time, "monotonic", lambda: clock.now)
     runner = Runner()
@@ -121,20 +168,70 @@ def test_turn_deadline_shortens_calls_forces_an_answer_and_then_stops(monkeypatc
     answer, _ = ops_chat.run_chat_turn(client=model, model="m", messages=[], runner=runner, tool_schemas=[{"x": 1}],
                                        finish_on_last_round=True, deadline=45, call_timeout=25, retries=1)
     assert answer == "Answer from what I found." and runner.calls == ["inventory"]
-    # 25 s left after the first call: the second call is capped at the time left and must answer.
-    assert [options["timeout"] for options in model.options] == [25, 25]
+    # Tool rounds stop 12 s before the deadline: 25 s, then the 13 s left before that point.
+    assert [options["timeout"] for options in model.options] == [25, 13]
     assert [request["tool_choice"] for request in model.requests] == ["auto", "auto"]
+
     clock.now = 0.0
+    runner = Runner()
     model = SlowModel(tool_call(), tool_call(), {"content": "Final."})
-    ops_chat.run_chat_turn(client=model, model="m", messages=[], runner=Runner(), tool_schemas=[{"x": 1}],
+    ops_chat.run_chat_turn(client=model, model="m", messages=[], runner=runner, tool_schemas=[{"x": 1}],
                            finish_on_last_round=True, deadline=45, call_timeout=25, retries=1)
-    # Under 12 s were left before the third call, so it was told to answer without tools.
+    # The second lookup would have started with 5 s left, so it was skipped and
+    # the model was told to answer with the time that was saved.
+    assert runner.calls == ["inventory"]
+    tool_messages = [m["content"] for m in model.requests[-1]["messages"] if m.get("role") == "tool"]
+    assert "not run" in tool_messages[-1] and "not run" not in tool_messages[0]
     assert [request["tool_choice"] for request in model.requests] == ["auto", "auto", "none"]
-    assert model.options[-1]["timeout"] == 5
+
     clock.now = 44.0
     with pytest.raises(ops_chat.TurnDeadlineExceeded):
         ops_chat.run_chat_turn(client=Model({"content": "late"}), model="m", messages=[], runner=Runner(),
                                tool_schemas=[], deadline=45, call_timeout=25)
+
+
+def test_slow_lookups_cannot_run_the_turn_far_past_its_limit(monkeypatch):
+    # review: four 16 s lookups after a 15 s model call ran until 79 s.
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(ops_chat.time, "monotonic", lambda: clock.now)
+
+    class SlowRunner(Runner):
+        def call_tool(self, name, args):
+            clock.now += 16
+            return super().call_tool(name, args)
+
+    class SlowModel(Model):
+        def create(self, **request):
+            clock.now += 15
+            return super().create(**request)
+
+    four = {"content": "", "tool_calls": [{"id": str(i), "type": "function",
+                                           "function": {"name": "inventory", "arguments": "{}"}} for i in range(4)]}
+    runner = SlowRunner()
+    with pytest.raises(ops_chat.TurnDeadlineExceeded):
+        ops_chat.run_chat_turn(client=SlowModel(four, {"content": "never"}), model="m", messages=[], runner=runner,
+                               tool_schemas=[{"x": 1}], finish_on_last_round=True, deadline=45, call_timeout=25)
+    # A lookup can't be interrupted once started, but no new one starts inside
+    # the reserve, so the turn ends at 47 s, not 79 s.
+    assert len(runner.calls) == 2 and clock.now == 47
+
+
+def test_a_tool_round_that_runs_out_of_time_still_gets_an_answer(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(ops_chat.time, "monotonic", lambda: clock.now)
+
+    class StallingModel(Model):
+        def create(self, **request):
+            if not self.requests:
+                clock.now += 32  # the first call times out at the tool round's limit
+            return super().create(**request)
+
+    model = StallingModel(timeout_error(), {"content": "Here's what I can tell you."})
+    answer, _ = ops_chat.run_chat_turn(client=model, model="m", messages=[], runner=Runner(), tool_schemas=[{"x": 1}],
+                                       finish_on_last_round=True, deadline=45, call_timeout=25, retries=1)
+    # No time for a retry inside the tool round, so the saved time goes to an answer.
+    assert answer == "Here's what I can tell you."
+    assert [request["tool_choice"] for request in model.requests] == ["auto", "none"]
 
 
 def test_final_round_never_runs_tools_the_model_still_asks_for():
@@ -150,13 +247,20 @@ def test_final_round_never_runs_tools_the_model_still_asks_for():
 
 # --- Tool allow-list -------------------------------------------------------
 
-def test_tools_come_from_the_role_and_can_only_be_narrowed():
+def test_tools_come_from_the_role_and_can_only_be_narrowed(monkeypatch):
     manager = SimpleNamespace(id=1, is_active=True, role="manager")
     employee = SimpleNamespace(id=2, is_active=True, role="employee")
     inactive = SimpleNamespace(id=3, is_active=False, role="admin")
     assert shop_chat.allowed_tools(manager) == frozenset(shop_chat.TOOLS)
     assert shop_chat.allowed_tools(employee) == shop_chat.EMPLOYEE_TOOLS == frozenset()
-    assert shop_chat.allowed_tools(inactive) == frozenset()
+    # Once employees have tools (week 3), inactive and missing accounts still get none,
+    # and narrowing can only take tools away.
+    monkeypatch.setattr(shop_chat, "EMPLOYEE_TOOLS", frozenset({"inventory"}))
+    assert shop_chat.allowed_tools(employee) == {"inventory"}
+    assert shop_chat.allowed_tools(inactive) == frozenset() and shop_chat.allowed_tools(None) == frozenset()
+    assert shop_chat.turn_tools(employee, narrow_to={"inventory", "sales", "orders"}) == {"inventory"}
+    assert shop_chat.turn_tools(manager, narrow_to={"inventory"}) == {"inventory"}
+    assert shop_chat.turn_tools(manager, narrow_to=set()) == frozenset()
     names = [schema["function"]["name"] for schema in shop_chat.schemas_for({"inventory", "orders", "not_a_tool"})]
     assert names == ["inventory", "orders"]
     tools = shop_chat.ShopTools(session=SimpleNamespace(rollback=lambda: None), allowed={"policy"})
@@ -167,15 +271,46 @@ def test_tools_come_from_the_role_and_can_only_be_narrowed():
 def test_saved_conversations_reopen_only_at_their_access_level():
     manager = SimpleNamespace(is_active=True, role="manager")
     employee = SimpleNamespace(is_active=True, role="employee")
+    inactive_manager = SimpleNamespace(is_active=False, role="manager")
     manager_chat = {"scope": "manager", "turns": [{"question": "q", "answer": "a"}]}
     legacy_chat = {"turns": [{"question": "q", "answer": "a"}]}  # saved before scopes existed
+    unknown_chat = {"scope": "something-new", "turns": [{"question": "q", "answer": "a"}]}
     shop_chat.check_access(manager_chat, manager)
+    shop_chat.check_access(unknown_chat, manager)
     shop_chat.check_access({"scope": "employee", "turns": [{}]}, manager)
     shop_chat.check_access({"version": 0, "turns": []}, employee)
-    for saved in (manager_chat, legacy_chat):
+    for saved, user in ((manager_chat, employee), (legacy_chat, employee), (unknown_chat, employee),
+                        (manager_chat, inactive_manager), ({"version": 0, "turns": []}, None)):
         with pytest.raises(shop_chat.HTTPException) as denied:
-            shop_chat.check_access(saved, employee)
+            shop_chat.check_access(saved, user)
         assert denied.value.status_code == 403
+
+
+def test_chat_list_leaves_out_chats_the_person_can_no_longer_open():
+    import json
+
+    from sqlmodel import Session, SQLModel, create_engine
+
+    from app.models import AppSetting, User
+
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[AppSetting.__table__, User.__table__])
+    with Session(engine) as db:
+        db.add(User(id=5, username="demoted", password_hash="x", role="employee"))
+        for name, scope in (("11111111-1111-1111-1111-111111111111", "manager"),
+                            ("22222222-2222-2222-2222-222222222222", "employee")):
+            db.add(AppSetting(key=shop_chat.key(5, name), value=json.dumps(
+                {"updated": "2026-12-11T10:00:00+00:00", "version": 1, "scope": scope,
+                 "turns": [{"question": f"{scope} question", "answer": "a"}]})))
+        db.commit()
+        listed = shop_chat.conversations(db, 5)
+    # A manager chat from before the account became an employee isn't offered
+    # (opening it would only fail).
+    assert [item["title"] for item in listed] == ["employee question"]
+
+
+def test_saving_a_turn_never_crashes_on_an_unknown_saved_scope():
+    assert max("something-new", "manager", key=shop_chat._scope_rank) in {"something-new", "manager"}
 
 
 def test_unconfirmed_answer_wording_is_plain():

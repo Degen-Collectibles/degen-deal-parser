@@ -167,3 +167,47 @@ def test_inventory_is_shop_data_not_a_private_lookup():
         # Looking up stock keeps the answer and its arguments, and still allows a draft.
         assert not tool.private_lookup
         assert "error" not in tool.call_tool("prepare_draft", {"product_name": "Prismatic Evolutions Booster Box"})
+
+
+def test_inventory_answers_only_what_can_be_sold_today():
+    from app.models import InventoryItem, RolePermission, User
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine, tables=[m.__table__ for m in (User, RolePermission, InventoryItem)])
+    now = utcnow()
+    with Session(engine) as db:
+        db.add(User(id=7, username="manager", password_hash="x", role="manager"))
+        db.add(RolePermission(role="manager", resource_key="ops.inventory.view", is_allowed=True))
+
+        def card(barcode, name, **fields):
+            defaults = dict(item_type="single", game="Pokemon", set_name="Scarlet & Violet 151", card_number="199",
+                            condition="NM", quantity=1, status="in_stock", list_price=189.99, location="Case A",
+                            updated_at=now)
+            db.add(InventoryItem(barcode=barcode, card_name=name, **{**defaults, **fields}))
+
+        card("DGN-HOLD", "Mew ex", status="held")
+        card("DGN-ZERO", "Alakazam ex", quantity=0)
+        card("DGN-OLD-SALE", "Gengar ex", status="sold", quantity=0, sold_at=now - timedelta(days=20))
+        card("DGN-NEW-SALE", "Gengar ex", status="sold", quantity=0, sold_at=now - timedelta(days=5),
+             updated_at=now - timedelta(days=30))
+        card("DGN-SOLD", "Charizard ex", status="sold", quantity=0, sold_at=now - timedelta(days=2))
+        card("DGN-STOCK", "Charizard ex")
+        db.commit()
+        tool = ShopTools(db, user_id=7)
+
+        held = tool.call_tool("inventory", {"query": "mew ex"})
+        assert held["items"] == [] and held["on_hold"][0]["barcode"] == "DGN-HOLD"
+        assert "sticker_price" not in held["on_hold"][0]
+
+        zero = tool.call_tool("inventory", {"query": "alakazam"})
+        assert zero["items"] == [] and zero["sold_out"][0]["name"] == "Alakazam ex"
+
+        # Looking up a sold copy by its barcode finds the identical copy still for sale.
+        sold_copy = tool.call_tool("inventory", {"query": "DGN-SOLD"})
+        assert [item["barcode"] for item in sold_copy["items"]] == ["DGN-STOCK"] and sold_copy["sold_out"] == []
+
+        # The sold-out date is the latest sale of any copy, not of whichever row came back.
+        gengar = tool.call_tool("inventory", {"query": "DGN-OLD-SALE"})
+        assert gengar["sold_out"][0]["last_sold_pacific"] == (now - timedelta(days=5)).astimezone(
+            agent_sources.PACIFIC).date().isoformat()
+        assert "189" not in json.dumps(gengar["sold_out"])
+
