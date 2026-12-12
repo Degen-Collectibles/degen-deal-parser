@@ -638,7 +638,7 @@ def _singular_term(term: str) -> str:
 
 def _plain_words(value: str) -> list[str]:
     # "Pokémon" should match "pokemon".
-    value = "".join(" " if unicodedata.category(c) == "Pd" else c for c in str(value or ""))
+    value = "".join(" " if unicodedata.category(c) == "Pd" or c == "\u2212" else c for c in str(value or ""))
     folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
     return re.findall(r"[a-z0-9]+", folded.lower())
 
@@ -754,15 +754,37 @@ def _inventory_query_text(item: InventoryItem) -> str:
     )
 
 
+_GRADER = r"(?:psa|cgc|bgs|sgc)"
+_GRADE = r"(?:10(?:\.0)?|[1-9](?:\.[05])?)"
+_GRADE_QUERY = re.compile(rf"\b(?P<company>{_GRADER})\s*(?P<grade>{_GRADE})(?!\.\d)\b", re.I)
+_REVERSED_GRADE = re.compile(rf"(?<![#./])\b(?P<grade>{_GRADE})\s*(?P<company>{_GRADER})\b", re.I)
+
+
+def _inventory_search_terms(query: str):
+    # "Charizard #4 PSA 10" has a forward pair. Only consider "10 PSA"
+    # when no forward pair exists and the number is not a card identifier.
+    text = "".join(" " if unicodedata.category(c) == "Pd" or c == "\u2212" else c for c in query)
+    match = _GRADE_QUERY.search(text) or _REVERSED_GRADE.search(text)
+    if not match:
+        return _query_term_groups(text), None
+    company = match["company"].lower()
+    grade = match["grade"].removesuffix(".0")
+    return _query_term_groups(text[:match.start()] + " " + text[match.end():]), (company, grade)
+
+
+def _matches_inventory_terms(item, groups, slab):
+    if slab:
+        company, grade = slab
+        # Certificate providers also return descriptive grades such as GEM MT 10.
+        numbers = re.findall(r"\d+(?:\.\d+)?", str(item.grade or ""))
+        if ((item.grading_company or "").strip().lower() != company
+                or len(numbers) != 1 or numbers[0].removesuffix(".0") != grade):
+            return False
+    return bool(groups or slab) and _haystack_matches_groups(_inventory_query_text(item), groups)
+
+
 def _inventory_item_matches_query(item: InventoryItem, query: str) -> bool:
-    groups = _query_term_groups(query)
-    if not groups:
-        return False
-    grade = re.search(r"\b(psa|cgc|bgs|sgc)[\s-]+(10|[1-9](?:\.5)?)\b", query, re.I)
-    if grade and ((item.grading_company or "").lower() != grade[1].lower()
-                  or (item.grade or "").strip().removesuffix(".0") != grade[2]):
-        return False
-    return _haystack_matches_groups(_inventory_query_text(item), groups)
+    return _matches_inventory_terms(item, *_inventory_search_terms(query))
 
 
 INVENTORY_SEARCH_COLUMNS = (
@@ -776,8 +798,8 @@ INVENTORY_STATUS_RANK = {"in_stock": 0, "listed": 1, "held": 2}
 def _search_inventory_items(session: Any, query: str, *, limit: int, include_sold: bool = True) -> list[InventoryItem]:
     """Match the whole catalog in SQL, so older stock is never outside a recency window."""
     clean = str(query or "").strip()
-    groups = _query_term_groups(clean)
-    if not groups:
+    groups, slab = _inventory_search_terms(clean)
+    if not groups and not slab:
         return []
     base = select(InventoryItem).where(InventoryItem.archived_at == None)  # noqa: E711
     if not include_sold:
@@ -785,7 +807,7 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
     # Sellable stock first, then most recently changed. Postgres sorts NULLs
     # first on DESC and SQLite last, so say where never-edited rows go.
     status_rank = case(INVENTORY_STATUS_RANK, value=InventoryItem.status, else_=len(INVENTORY_STATUS_RANK))
-    ordering = (status_rank, InventoryItem.updated_at.desc().nullslast(), InventoryItem.created_at.desc(),
+    ordering = (case((InventoryItem.quantity > 0, 0), else_=1), status_rank, InventoryItem.updated_at.desc().nullslast(), InventoryItem.created_at.desc(),
                 InventoryItem.id.desc())
     # Degen barcodes are stored uppercase. Keep the indexed columns bare.
     keys = {clean, clean.upper(), clean.lower()}
@@ -794,12 +816,14 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
     if exact:
         return list(exact)
     # Legacy mixed-case identifiers still require a case-insensitive fallback.
-    if not clean.isdigit():
+    if not clean.isdigit() and not re.search(r"\s", clean):
         folded = [func.lower(getattr(InventoryItem, col)) == clean.lower() for col in INVENTORY_EXACT_ID_COLUMNS]
         exact = session.exec(base.where(or_(*folded)).order_by(*ordering).limit(limit)).all()
         if exact:
             return list(exact)
     statement = base
+    if slab:
+        statement = statement.where(func.lower(func.trim(InventoryItem.grading_company)) == slab[0])
     columns = [getattr(InventoryItem, column) for column in INVENTORY_SEARCH_COLUMNS if hasattr(InventoryItem, column)]
     for group in groups:
         statement = statement.where(or_(*[
@@ -810,7 +834,7 @@ def _search_inventory_items(session: Any, query: str, *, limit: int, include_sol
     candidates = session.exec(statement.order_by(*ordering).execution_options(yield_per=200))
     try:
         for item in candidates:
-            if _inventory_item_matches_query(item, clean):
+            if _matches_inventory_terms(item, groups, slab):
                 matches.append(item)
                 if len(matches) >= limit:
                     break
