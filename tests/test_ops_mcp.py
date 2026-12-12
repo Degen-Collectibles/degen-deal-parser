@@ -2203,3 +2203,26 @@ def test_inventory_alias_streams_past_false_positives_and_employee_excludes_unav
                 session, query, limit=1, include_sold=False)] == [code]
         for code in ("DGN-HELD", "DGN-ZERO"):
             assert not _search_inventory_items(session, code, limit=1, include_sold=False)
+
+
+def test_inventory_binds_grade_to_grader_before_word_matching():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        for i, (company, grade) in enumerate([("PSA", "9"), ("PSA ", "GEM MT 10"),
+                                               ("CGC", "10 Pristine"), ("PSA", "9.5")]):
+            session.add(InventoryItem(barcode=f"DGN-{i}", item_type="slab", game="Pokemon",
+                                      card_name="Charizard", card_number="010/180",
+                                      grading_company=company, grade=grade))
+        session.commit()
+        session.add(InventoryItem(barcode="DGN-FOUR", item_type="slab", game="Pokemon",
+                                  card_name="Blastoise", card_number="004/102",
+                                  grading_company="PSA", grade="GEM MT 10"))
+        session.commit()
+        for query in ("Blastoise #4 PSA 10", "Blastoise 4 PSA 10", "Blastoise 10 PSA"):
+            assert [r.barcode for r in _search_inventory_items(session, query, limit=5)] == ["DGN-FOUR"], query
+        for query in ("PSA10", "PSA-10", "PSA\u201310", "PSA\u201110", "PSA\u221210",
+                      "Charizard 10 PSA", "psa 10.0 charizard"):
+            assert [r.barcode for r in _search_inventory_items(session, query + " Charizard", limit=5)] == ["DGN-1"], query
+        for query, expected in (("cgc 10", "DGN-2"), ("9.5 psa", "DGN-3"), ("PSA 9.0", "DGN-0")):
+            assert [r.barcode for r in _search_inventory_items(session, query, limit=5)] == [expected]
