@@ -6,13 +6,13 @@ from test_loyalty_service import store
 
 PATH='/api/loyalty/pos/customers/101/rewards'
 
-def client(store,enabled=True):
+def client(store,enabled=True,**overrides):
     settings=configuration(loyalty_redemption_enabled=enabled,loyalty_redemption_all_staff_enabled=True,
         loyalty_redemption_provider_verified=True,
         loyalty_location_ids='2', loyalty_launch_at='2026-01-01T00:00:00Z',
         loyalty_processing_enabled=True, loyalty_posting_enabled=True, loyalty_read_access_verified=True,
         loyalty_budget_cents=0, loyalty_exception_owner='test-owner', loyalty_evidence_retention_days=30,
-        loyalty_ledger_retention_days=30, loyalty_backup_retention_days=30)
+        loyalty_ledger_retention_days=30, loyalty_backup_retention_days=30, **overrides)
     class Provider:
         async def eligibility(self, ids):return {'requested':ids,'eligible':ids}
         async def ensure_discount(self,row):return 'gid://shopify/DiscountCodeNode/1'

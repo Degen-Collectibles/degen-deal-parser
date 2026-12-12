@@ -11,7 +11,7 @@ from ..loyalty.redemption import Redemptions, RedemptionError, prepare, reconcil
 from ..loyalty.redemption_shopify import DiscountProvider
 from ..loyalty.schema import schema_ready
 from ..loyalty.service import Store
-from ..loyalty.config import posting_gates, policy_from_settings
+from ..loyalty.config import pilot_allows, posting_gates, policy_from_settings
 from ..inventory.shopify import resolve_shopify_access_token
 from .loyalty_pos import POSRoute, ReadBudget, SHOPIFY_ORIGINS
 
@@ -41,6 +41,8 @@ def build_router(engine, settings, provider_factory=None):
             raise RedemptionError('invalid_request')
         origin=request.headers.get('origin')
         if origin and origin not in SHOPIFY_ORIGINS: raise RedemptionError('invalid_origin')
+        if not pilot_allows(settings, customer_id):
+            raise RedemptionError('customer_unavailable')
         if not schema_ready(engine): raise RedemptionError('redemption_unavailable')
         return access, session
 

@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty.pos_auth import POSAccess, AuthenticationRequired
 from ..loyalty.queries import ledger_snapshot, SnapshotChanged
+from ..loyalty.config import pilot_allows
 from ..loyalty.schema import schema_ready
 
 log = logging.getLogger(__name__)
@@ -128,7 +129,7 @@ def build_router(engine, settings):
                 if not schema_ready(engine):return None
                 snap, nxt = ledger_snapshot(engine, access.shop, customer_id, limit=int(params.get('limit','25')), cursor=cursor)
                 from ..loyalty.levels import LevelEvidenceError, customer_level, levels_gates, levels_start_at
-                if not levels_gates(settings) and not snap['needs_review'] and not snap['updates_pending']:
+                if pilot_allows(settings, customer_id) and not levels_gates(settings) and not snap['needs_review'] and not snap['updates_pending']:
                     try:
                         snap['level'] = customer_level(engine, access.shop, customer_id, start_at=levels_start_at(settings))
                     except LevelEvidenceError:
@@ -144,12 +145,13 @@ def build_router(engine, settings):
             return error('pos_read_unavailable',503)
         payload['next_cursor'] = access.encode_cursor(next_page) if next_page else None
         from ..loyalty.reward_policy import redemption_gates
-        payload['rewards_available'] = not bool(redemption_gates(settings, issuing=False))
+        participant = pilot_allows(settings, customer_id)
+        payload['rewards_available'] = participant and not bool(redemption_gates(settings, issuing=False))
         if 'level' in payload:
             payload['level_discount_available'] = payload['level']['percent'] > 0
         from ..loyalty.wallet import gates as wallet_gates
-        payload['wallet_card_available'] = not bool(wallet_gates(settings))
-        payload['posting_paused'] = not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled)
+        payload['wallet_card_available'] = participant and not bool(wallet_gates(settings))
+        payload['posting_paused'] = not participant or not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled)
         return JSONResponse(payload, headers={'Cache-Control':'no-store'})
 
     @router.options('/api/loyalty/pos/customers/{customer_id}/level-discount', include_in_schema=False)

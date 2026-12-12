@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from .models import LoyaltyMemberCode as MemberCode, now_utc
+from .config import pilot_allows
 from .pos_auth import POSAccess
 
 PREFIX = 'DGR1'
@@ -77,6 +78,8 @@ def issue_in_session(session, settings, shop, customer):
     """Get or create a code as part of the caller's transaction."""
     secret = _secret(settings)
     gid = _customer(customer)
+    if not pilot_allows(settings, gid):
+        raise MemberCodeError('member_scan_unavailable')
     if session.get_bind().dialect.name == 'postgresql':
         session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, gid)})
     row = _current(session, shop, gid)
@@ -136,7 +139,7 @@ def resolve(engine, settings, shop, code):
         raise MemberCodeError('invalid_code')
     with Session(engine) as session:
         row = session.exec(select(MemberCode).where(MemberCode.shop == shop, MemberCode.code_hash == _hash(code))).first()
-        if not row or row.revoked_at is not None:
+        if not row or row.revoked_at is not None or not pilot_allows(settings, row.customer_id):
             return None
         # A stored hash alone is not enough: the code must also be the one this
         # server derives, and no newer generation may have replaced it.

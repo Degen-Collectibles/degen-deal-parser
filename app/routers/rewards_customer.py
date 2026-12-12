@@ -22,7 +22,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty import customer_account, member_codes
-from ..loyalty.config import policy_from_settings
+from ..loyalty.config import pilot_allows, policy_from_settings
 from ..loyalty.levels import LEVELS, LevelEvidenceError, customer_level, levels_gates, levels_start_at
 from ..loyalty.queries import ledger_snapshot
 from ..loyalty.redemption import Redemptions
@@ -96,7 +96,8 @@ def build_router(engine, settings):
         try:
             data = json.loads(key.decrypt(raw.encode(), ttl=ttl))
             if (data.get('use') == name and data.get('shop') == settings.loyalty_shop_domain
-                    and data['expires_at'] > time.time()):
+                    and data['expires_at'] > time.time()
+                    and (name != SESSION or pilot_allows(settings, data.get('customer')))):
                 return data
         except (InvalidToken, KeyError, TypeError, ValueError):
             pass
@@ -119,6 +120,7 @@ def build_router(engine, settings):
         if redemption_ready is not None:
             can_redeem = can_redeem and bool(redemption_ready)
         return {
+            'pilot': settings.loyalty_pilot_enabled or settings.loyalty_pilot_customer_ids is not None,
             'redemption_available': can_redeem,
             'earning_paused': not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled),
             'wallet_available': not wallet_gates(settings) and bool(platforms(settings)),
@@ -289,6 +291,11 @@ def build_router(engine, settings):
                     raise ValueError('expired')
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return page(401, error='We could not complete sign-in. Try again.', retry=True)
+        if not pilot_allows(settings, customer):
+            response = page(403, error='Rewards access is currently limited to pilot participants.')
+            response.delete_cookie(FLOW, secure=True, httponly=True)
+            response.delete_cookie(SESSION, secure=True, httponly=True)
+            return response
         response = redirect(ROOT + '/')
         set_cookie(response, key, SESSION, age, customer=customer)
         response.delete_cookie(FLOW, secure=True, httponly=True)
