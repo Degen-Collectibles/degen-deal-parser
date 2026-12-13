@@ -45,7 +45,7 @@ def replay(store,shop,ids,request_key,authorize):
     return store.transaction(operation)
 
 
-def correct(store,shop,entitlement_id,expected_revision,target,request_key,reason,reference,authorize):
+def correct(store,shop,entitlement_id,expected_revision,target,request_key,reason,reference,authorize,*,pilot_customers=None):
     key(request_key);key(reference);whole(target);whole(expected_revision)
     if reason not in ('erroneous_award','refund_review','reconciliation'):
         raise ValueError('invalid_correction_reason')
@@ -54,6 +54,8 @@ def correct(store,shop,entitlement_id,expected_revision,target,request_key,reaso
         actor=authorize(s,'admin.loyalty.correct')
         row=s.exec(select(LoyaltyEntitlement).where(LoyaltyEntitlement.id==entitlement_id,LoyaltyEntitlement.shop==shop).with_for_update()).first()
         if row is None:raise ValueError('unknown_entitlement')
+        if pilot_customers is not None and row.customer_id not in pilot_customers:
+            raise Review('outside_customer_pilot')
         previous=s.exec(select(LoyaltyLedger).where(LoyaltyLedger.shop==shop,LoyaltyLedger.business_key==business_key)).first()
         if previous:
             if previous.entitlement_id!=row.id or previous.resulting_points!=target or previous.reason!=reason:

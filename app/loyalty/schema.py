@@ -2,14 +2,22 @@
 import re
 from sqlalchemy import inspect, text, BigInteger, Integer, String
 from sqlmodel import SQLModel
-from .models import TABLES
+from .models import CUSTOMER_TABLES, TABLES
 
 
 def install_schema(engine):
-    SQLModel.metadata.create_all(engine, tables=TABLES)
     with engine.begin() as connection:
         if engine.dialect.name == 'postgresql':
             connection.execute(text('SELECT pg_advisory_xact_lock(7301202604)'))
+        elif engine.dialect.name == 'sqlite':
+            dbapi = connection.connection.dbapi_connection
+            if not getattr(dbapi, 'in_transaction', False):
+                connection.exec_driver_sql('BEGIN IMMEDIATE')
+            if connection.execute(text(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loyalty_redemption_old'"
+            )).first():
+                raise RuntimeError('loyalty_redemption_migration_incomplete')
+        SQLModel.metadata.create_all(connection, tables=TABLES + CUSTOMER_TABLES)
         # Existing DEV reservations survive the additive reconciliation upgrade.
         columns = {c['name'] for c in inspect(connection).get_columns('loyalty_redemption')}
         if 'evidence_json' not in columns:
@@ -28,18 +36,55 @@ def install_schema(engine):
         }.items():
             if name not in columns:
                 connection.execute(text(f'ALTER TABLE loyalty_redemption ADD COLUMN {name} {definition}'))
+        align_redemption_money_rule(connection)
         if engine.dialect.name == 'sqlite':
-            for action in ('UPDATE','DELETE'):
-                connection.execute(text(f"CREATE TRIGGER IF NOT EXISTS loyalty_ledger_no_{action.lower()} BEFORE {action} ON loyalty_ledger BEGIN SELECT RAISE(ABORT, 'loyalty_ledger_append_only'); END"))
+            for tbl, msg in (('loyalty_ledger', 'loyalty_ledger_append_only'),
+                             ('loyalty_level_discount_audit', 'loyalty_level_discount_audit_append_only')):
+                for action in ('UPDATE','DELETE'):
+                    connection.execute(text(f"CREATE TRIGGER IF NOT EXISTS {tbl}_no_{action.lower()} BEFORE {action} ON {tbl} BEGIN SELECT RAISE(ABORT, '{msg}'); END"))
         elif engine.dialect.name == 'postgresql':
             connection.execute(text("""CREATE OR REPLACE FUNCTION loyalty_ledger_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'loyalty_ledger_append_only'; END $$"""))
+            connection.execute(text("""CREATE OR REPLACE FUNCTION loyalty_level_discount_audit_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'loyalty_level_discount_audit_append_only'; END $$"""))
             # Serialize repeated installers without replacing an existing trigger.
             connection.execute(text('SELECT pg_advisory_xact_lock(7301202604)'))
             connection.execute(text("""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='loyalty_ledger'::regclass AND tgname='loyalty_ledger_immutable') THEN CREATE TRIGGER loyalty_ledger_immutable BEFORE UPDATE OR DELETE ON loyalty_ledger FOR EACH ROW EXECUTE FUNCTION loyalty_ledger_immutable(); END IF; END $$"""))
+            connection.execute(text("""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='loyalty_level_discount_audit'::regclass AND tgname='loyalty_level_discount_audit_immutable') THEN CREATE TRIGGER loyalty_level_discount_audit_immutable BEFORE UPDATE OR DELETE ON loyalty_level_discount_audit FOR EACH ROW EXECUTE FUNCTION loyalty_level_discount_audit_immutable(); END IF; END $$"""))
         else:
             raise RuntimeError('loyalty_unsupported_database')
-    if not schema_ready(engine):
+    if not schema_ready(engine, include_customer=True):
         raise RuntimeError('loyalty_schema_not_ready')
+
+
+MONEY_RULE = 'ck_loyalty_redemption_money'
+
+
+def align_redemption_money_rule(connection):
+    """Bring an existing table's reward cap rule in line with the model (10% became 20%).
+
+    The new rule is looser, so every existing row already satisfies it.
+    """
+    table = next(t for t in TABLES if t.name == 'loyalty_redemption')
+    expected = next(c for c in table.constraints if c.name == MONEY_RULE)
+    current = {c['name']: c['sqltext'] for c in inspect(connection).get_check_constraints(table.name)}.get(MONEY_RULE)
+    if current is not None and normalized_check(current) == normalized_check(expected.sqltext):
+        return
+    if connection.dialect.name == 'postgresql':
+        connection.execute(text(f'ALTER TABLE loyalty_redemption DROP CONSTRAINT IF EXISTS {MONEY_RULE}, '
+                                f'ADD CONSTRAINT {MONEY_RULE} CHECK ({expected.sqltext})'))
+    elif connection.dialect.name == 'sqlite':
+        if connection.execute(text(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loyalty_redemption_old'"
+        )).first():
+            raise RuntimeError('loyalty_redemption_migration_incomplete')
+        # SQLite cannot change a check in place: rebuild the table and copy every row.
+        names = ', '.join(c.name for c in table.columns)
+        connection.execute(text('ALTER TABLE loyalty_redemption RENAME TO loyalty_redemption_old'))
+        for (index,) in connection.execute(text("SELECT name FROM sqlite_master WHERE type='index' "
+                                                "AND tbl_name='loyalty_redemption_old' AND sql IS NOT NULL")).all():
+            connection.execute(text(f'DROP INDEX "{index}"'))
+        table.create(connection)
+        connection.execute(text(f'INSERT INTO loyalty_redemption ({names}) SELECT {names} FROM loyalty_redemption_old'))
+        connection.execute(text('DROP TABLE loyalty_redemption_old'))
 
 
 def normalized_check(sql):
@@ -53,10 +98,11 @@ def normalized_check(sql):
     return sql
 
 
-def schema_ready(engine):
+def schema_ready(engine, *, include_customer=False):
+    target_tables = TABLES + (CUSTOMER_TABLES if include_customer else [])
     try:
         inspector = inspect(engine)
-        for table in TABLES:
+        for table in target_tables:
             columns = {v['name']:v for v in inspector.get_columns(table.name)}
             if any(c.name not in columns or (not c.nullable and columns[c.name]['nullable'] and not c.primary_key) for c in table.columns):
                 return False
@@ -91,18 +137,30 @@ def schema_ready(engine):
                     return False
         with engine.connect() as connection:
             if engine.dialect.name == 'sqlite':
-                triggers=dict(connection.execute(text("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='loyalty_ledger'")).all())
-                for action in ('UPDATE','DELETE'):
-                    expected=f"CREATE TRIGGER loyalty_ledger_no_{action.lower()} BEFORE {action} ON loyalty_ledger BEGIN SELECT RAISE(ABORT, 'loyalty_ledger_append_only'); END"
-                    actual=triggers.get('loyalty_ledger_no_'+action.lower(),'').replace('IF NOT EXISTS ','')
-                    if normalized_check(actual)!=normalized_check(expected):return False
+                if connection.execute(text(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loyalty_redemption_old'"
+                )).first():
+                    return False
+                for tbl, msg in (('loyalty_ledger', 'loyalty_ledger_append_only'),
+                                 ('loyalty_level_discount_audit', 'loyalty_level_discount_audit_append_only')):
+                    triggers=dict(connection.execute(text("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name=:tbl"),{'tbl':tbl}).all())
+                    for action in ('UPDATE','DELETE'):
+                        expected=f"CREATE TRIGGER {tbl}_no_{action.lower()} BEFORE {action} ON {tbl} BEGIN SELECT RAISE(ABORT, '{msg}'); END"
+                        actual=triggers.get(f'{tbl}_no_{action.lower()}','').replace('IF NOT EXISTS ','')
+                        if normalized_check(actual)!=normalized_check(expected):return False
                 return True
             if engine.dialect.name == 'postgresql':
-                for table in TABLES:
+                for table in target_tables:
                     if connection.execute(text("SELECT 1 FROM pg_index WHERE indrelid=to_regclass(:name) AND (NOT indisvalid OR NOT indisready)"),{'name':table.name}).first():return False
                     if connection.execute(text("SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass(:name) AND NOT convalidated"),{'name':table.name}).first():return False
-                body=connection.execute(text("SELECT p.prosrc FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid='loyalty_ledger'::regclass AND t.tgname='loyalty_ledger_immutable' AND t.tgenabled='O' AND t.tgtype=27 AND t.tgqual IS NULL")).scalar()
-                return body is not None and normalized_check(body)==normalized_check("BEGIN RAISE EXCEPTION 'loyalty_ledger_append_only'; END")
+                for tbl, trig, msg in (
+                    ('loyalty_ledger', 'loyalty_ledger_immutable', 'loyalty_ledger_append_only'),
+                    ('loyalty_level_discount_audit', 'loyalty_level_discount_audit_immutable', 'loyalty_level_discount_audit_append_only'),
+                ):
+                    body=connection.execute(text("SELECT p.prosrc FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid=to_regclass(:tbl) AND t.tgname=:trig AND t.tgenabled='O' AND t.tgtype=27 AND t.tgqual IS NULL"),{'tbl':tbl,'trig':trig}).scalar()
+                    if body is None or normalized_check(body)!=normalized_check(f"BEGIN RAISE EXCEPTION '{msg}'; END"):
+                        return False
+                return True
         return False
     except Exception:
         return False

@@ -69,9 +69,19 @@ class Policy:
     shop_id: str
     locations: frozenset[str]
     launch_at: datetime
+    pilot_customers: frozenset[str] | None = None
+
+    def allows_customer(self, customer):
+        return self.pilot_customers is None or (
+            customer is not None and gid('Customer', customer) in self.pilot_customers
+        )
 
     def digest(self):
-        return fingerprint([self.shop_domain, self.shop_id, sorted(self.locations), timestamp(self.launch_at).isoformat(), RULE_VERSION])
+        basis = [self.shop_domain, self.shop_id, sorted(self.locations), timestamp(self.launch_at).isoformat(), RULE_VERSION]
+        # Preserve existing programs; pin pilot membership to prevent accidental widening on replay.
+        if self.pilot_customers is not None:
+            basis.append(sorted(self.pilot_customers))
+        return fingerprint(basis)
 
 
 @dataclass(frozen=True)
@@ -99,6 +109,8 @@ def _calculate(o, policy, attachment):
         raise Review('missing_channel')
     if o['source'] != 'pos':
         return Entitlement('excluded', 'channel_excluded')
+    if not policy.allows_customer(o['customer_id']):
+        return Entitlement('excluded', 'outside_customer_pilot')
     for key in ('test', 'edited', 'returns', 'exchanges', 'taxes_included'):
         if type(o[key]) is not bool:
             raise Review('incomplete_evidence')
@@ -146,7 +158,9 @@ def _calculate(o, policy, attachment):
     if min(paid_times) < policy.launch_at:
         return Entitlement('excluded', 'prelaunch')
     paid_at = max(paid_times)
-    if paid_at < created or updated < paid_at:
+    # POS can record a successful tender one second before Shopify creates the order.
+    same_pos_second = paid_at == processed and created - paid_at <= timedelta(seconds=1)
+    if (paid_at < created and not same_pos_second) or updated < paid_at:
         raise Review('timestamp_conflict')
     if o['customer_id'] is None:
         return Entitlement('pending', 'customer_unattached')

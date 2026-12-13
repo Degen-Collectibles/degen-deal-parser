@@ -185,7 +185,8 @@ def correct_order(request:Request,entitlement_id:int=Form(gt=0),expected_revisio
     auth(request,'admin.loyalty.correct')
     if posting_gates(settings) or not schema_ready(store.engine):raise HTTPException(503,'loyalty_posting_not_ready')
     try:
-        ops.correct(store,settings.loyalty_shop_domain,entitlement_id,expected_revision,target_points,request_key,reason,reference,lambda s,p:authorize(s,request,p))
+        ops.correct(store,settings.loyalty_shop_domain,entitlement_id,expected_revision,target_points,request_key,reason,reference,
+                    lambda s,p:authorize(s,request,p), pilot_customers=policy_from_settings(settings).pilot_customers)
     except Review:raise HTTPException(409,'loyalty_correction_conflict') from None
     except ValueError:raise HTTPException(400,'invalid_correction_request') from None
     return RedirectResponse('/loyalty',status_code=303)
