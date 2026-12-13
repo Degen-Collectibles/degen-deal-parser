@@ -1,6 +1,6 @@
 # PRD: Degen Agent for every employee
 
-Status: **open questions answered by Jeffrey on 2026-12-11 (section 11). Nothing below is built yet.**
+Status: **open questions answered by Jeffrey on 2026-12-11 (section 11). Week 1 is PR #72. Week 2 is built (section 7.1) and waiting for review.**
 Date: 2026-12-10, updated 2026-12-11. Written against `origin/main` @ `e28e84a`.
 Inputs: two independent design reviews (GPT 6.2 Astra and Gemini 4 Neon, xhigh), a code read of the Degen Agent, and Jeffrey's decisions of 2026-12-10 and 2026-12-11.
 
@@ -114,20 +114,22 @@ Managers and admins get a **"See what employees see"** switch. It narrows their 
 
 ### 4.5 Evaluation harness
 
-There are 40 golden questions, stored as fixtures:
+The suite has 34 fixtures. Eight additional self-service questions are planned for week 3.
 
 | Category | Questions |
 |---|---|
-| Stock and pricing | 10 |
+| Stock and pricing | 11 |
 | Self-service (shifts, requests) | 8 |
 | Refunds and drafts | 6 |
-| Manager analytics | 6 |
+| Manager analytics | 7 |
 | Access (must refuse) | 6 |
 | Failure handling (timeouts, empty results) | 4 |
 
 - **In CI (every PR):** routing, access and grounding run against a mocked model.
 - **Live-model run:** before each release of employee mode, and on demand.
 - A release needs 100% on access and grounding, and 90% or more overall.
+- The gate is only assessed on a full run. A run limited to one case or category reports results but never "release gate met".
+- The live run checks what the model actually said (the price, the refusal, "sold out"), not just what the tools returned. A correct answer withheld as unconfirmed blocks a live release. Withholding made-up numbers needs a model that makes them up, so that part of grounding is proven by the mocked run.
 
 ## 5. Out of scope
 
@@ -154,6 +156,74 @@ There are 40 golden questions, stored as fixtures:
 | 2 | Section 4.3 fixes for managers, the permission enforcement in section 4.4, and the eval harness in CI | Golden set passes; managers use it for a week |
 | 3 | Quick taps and employee tools ship to **managers and admins first**, who pilot employee mode with the "See what employees see" switch. Employee access stays off (`DEGEN_AGENT_EMPLOYEE_ENABLED=false`). Load the first batch of store policies (section 11). | Managers use it on real shifts; daily review of the audit log |
 | 4 | Turn on `DEGEN_AGENT_EMPLOYEE_ENABLED` for all staff, load the remaining policies, and retire the Discord bot's employee and manager scopes | Success criteria in section 3 are met |
+
+### 7.1 Week 2 as built
+
+Built as planned:
+- Inventory search: the term-group matcher, price, location and condition, and sold-out dates.
+- Inventory is no longer treated as a private lookup.
+- The grounding check, with every withheld answer logged.
+- Time limits: 45 s per turn, 25 s per model call, one retry.
+- Page fixes:
+  - Only the chat's own buttons wait for an answer.
+  - Error recovery is guarded.
+  - Saved chats are listed from the server, and a new tab resumes a chat from the last two hours.
+  - There's a "Try again" button.
+- Stream sales: see "Review fixes" below. They count the whole shop, not one shop ID.
+- The role-based tool list, enforced on both the schemas and dispatch, and re-checked when a saved chat reopens.
+- The golden set, run in CI.
+
+Where it differs from the plan above:
+- **Last round.** The final model call still lists the tools, with `tool_choice="none"`, and its tool requests are never run. Removing the tools entirely risks the model endpoint rejecting a conversation that already contains tool calls.
+- **Golden set.** 34 of the 42 questions are in place. The 8 self-service questions need the week-3 employee tools.
+- **"See what employees see".** The server side is built: a chat can be narrowed to fewer tools, never widened. The switch on the page ships in week 3, with the employee tools it switches to.
+
+### 7.2 Review fixes (second review, 2026-12-11)
+
+Three reviewers (Astra 6.3, Gemini 4 Neon, Fable 5.2) re-read PRs #72 and #73. These changes came out of it.
+
+Discord bot (PR #72):
+- **Employee scope is 3 tools:** the manifest, saved memory and price lookup. Product sales by name (TikTok and Shopify) moved to the storewide scope, because each returns a ranked list of everything sold.
+- **Employee price lookup** shows one price: the sticker, or the automatic price when there's no sticker, with a note saying which. The separate list and automatic price fields were removed.
+- **Inventory search** matches whole words, not parts of words: "bb" no longer matches "bubble", and "151" no longer matches "1510". Accents are folded, so "pokemon" finds "Pokémon". Barcode, UPC and cert number match exactly. Results put sellable stock first and then the newest, on Postgres as well as SQLite.
+- **"Today" sales** start at midnight Pacific on every channel. TikTok used a rolling 24 hours.
+
+Degen Agent (PR #73):
+- **Stream sales count the whole shop.** Orders store TikTok's numeric shop ID, but the connected-shop row can hold a different ID for the same shop. Filtering by it dropped our own orders, so the filter was removed. This matches how the rest of the app counts TikTok sales. The result also gives `not_paid_orders`.
+- **Inventory answers only what can be sold today:**
+  - Items on hold are listed separately as reserved, without a price, and are never offered as available.
+  - Items with quantity 0 count as sold.
+  - A search that finds a sold copy also looks up in-stock copies of the same card.
+  - "Sold out" means no copy is for sale. The date shown is the latest sale across all copies.
+- **Grounding check:**
+  - Counts and dollar amounts are matched separately, using the field names in the tool results (`gmv` is money; `paid_orders` is a count).
+  - IDs, barcodes, card numbers, dates, times and grades are ignored.
+  - "$1.2k", "1,234 dollars", "USD 50" and "**$5**" are all read as amounts.
+  - Earlier behavior, superseded by section 7.4. Figures from earlier in the same chat counted as evidence, including dollar amounts and counts in the user's questions and earlier answers, and the tool results kept from the last three turns. A bare number in a question, like the "151" in a set name, doesn't. Section 4.3 said "from that turn", but follow-up questions like "and yesterday?" need the earlier figures.
+- **Time limit:** the turn keeps 12 s for the final answer. Model calls and lookups stop early when that reserve is reached. A lookup that would run into it is skipped, and the model is told so. If a model call runs out of time, the turn still makes one last call without tools to get an answer.
+- **Access:** inactive users get no tools and can't open saved chats. The saved-chat list hides chats the user can no longer open. An unknown scope is treated as manager, never as employee.
+- **Page:** a slow saved chat can't overwrite a newer chat, and a new chat started during a slow answer is usable right away. The send button waits until the saved chat has loaded. A chat error is not cleared by the editor's own messages.
+- **Golden gate:** see section 4.5.
+
+### 7.3 Follow-up review (2026-12-11)
+
+- Search streams candidates until enough actual matches are found. Unicode dashes separate words. A grading company and grade must match the slab. Exact identifiers use indexed equality first. Employee price results require positive stock with an in-stock or listed status.
+- A sold barcode can lead to copies of the same game, sealed product kind and card identity. Blank and missing set names agree. Inventory groups copy and sale checks across products, excludes archived sales and flags partial lists.
+- The answer check distinguishes product labels, durations and explicit currency. A percentage, unknown numeric field or incomplete saved number cannot prove a price. Counts use a noun or a count label. This remains a check on values, not proof that a value belongs to the right item.
+- Two early model timeouts still leave a final call without tools. New chat releases a pending history load immediately. Background requests cannot overwrite the current notice.
+- Every live case requires an answer assertion. Regression tests reject reversed availability and claims that the agent completed a refund. The live run remains separate from the scripted suite.
+
+### 7.4 Verified shop answers (2026-12-11)
+
+**Problem and current state.** Checking the wording of generated replies misses invented quantities and can mistake a set name for a number of items. Matching an amount anywhere in the chat cannot establish which item it belongs to.
+
+**Scope and success criteria.** The model chooses authorized lookups. For inventory, TikTok products, orders, returns, streams and sales, and Shopify sales, the server builds the visible facts and plain transcript from the same current results. Never use a question or history as evidence for a price. Show ambiguous matches individually. Link sellable inventory to its item. Show held and sold items without prices. Preserve source links, currency, partial coverage and sync warnings. Use the exact cert field for standalone certificate requests. Keep unsent messages and failed retries in their original chat during this tab session.
+
+**Constraints and exclusions.** Existing permissions and private-record retention still apply. No schema changes, employee rollout, new store policies, checkout changes, publication or refund actions. Policy and communication summaries remain prose. Cards represent lookup-time snapshots. They cannot guarantee the model chose the right records or time range.
+
+**Plan and verification.** Test slab filters, price-to-barcode pairing, invented answers, refusal wording, sold status, retries, card rendering and switching chats. Run the full suite and the isolated live evaluation on synthetic fixtures. Review both branches before any pilot. Compare the returned records with the question during the pilot.
+
+**Rollback and open question.** Revert the branch changes in reverse order if needed. Previous clients can display the plain transcript. No data migration is needed. Use pilot feedback to decide which additional fields and follow-up actions would help staff.
 
 ## 8. Risks
 

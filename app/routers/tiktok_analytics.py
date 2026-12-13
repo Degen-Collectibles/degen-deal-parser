@@ -25,6 +25,8 @@ from ..reporting import (
     build_product_velocity,
     build_product_detail,
     classify_tiktok_reporting_status,
+    _tiktok_status_values,
+    TIKTOK_REVERSE_PENDING,
     tiktok_order_is_paid,
 )
 from ..shared import (
@@ -54,7 +56,7 @@ logger = logging.getLogger(__name__)
 # Helpers (only used by the routes in this file)
 # ---------------------------------------------------------------------------
 
-def _enrich_orders_for_range(session: Session, start_utc: datetime, end_utc: Optional[datetime]) -> dict:
+def _enrich_orders_for_range(session: Session, start_utc: datetime, end_utc: Optional[datetime], *, breakdown=False) -> dict:
     """Compute top sellers, top buyers, refund rate, and AOV from local orders in [start, end]."""
     q = select(TikTokOrder).where(TikTokOrder.created_at >= start_utc)
     if end_utc is not None:
@@ -64,12 +66,27 @@ def _enrich_orders_for_range(session: Session, start_utc: datetime, end_utc: Opt
     gmv = 0.0
     paid_count = 0
     total_items = 0
+    counts = dict(paid=0, unpaid=0, refunded=0, cancelled=0, pending=0, other=0)
     refund_count = 0
     product_agg: dict[str, dict] = {}
     customer_agg: dict[str, dict] = {}
 
     for o in rows:
         reporting_status = classify_tiktok_reporting_status(o)
+        if breakdown:
+            statuses = set(_tiktok_status_values(o))
+            bucket = reporting_status
+            if reporting_status == "refunded":
+                if statuses & {"refunded", "refund", "partially_refunded", "refund_complete", "reverse"}:
+                    bucket = "refunded"
+                elif statuses & {"cancel", "cancelled", "canceled"}:
+                    bucket = "cancelled"
+                else:
+                    bucket = "other"
+            elif reporting_status == "pending" and not statuses & TIKTOK_REVERSE_PENDING:
+                if statuses & {"unpaid", "payment_pending", "awaiting_payment"}:
+                    bucket = "unpaid"
+            counts[bucket] += 1
         if reporting_status == "refunded":
             refund_count += 1
         if reporting_status != "paid":
@@ -165,6 +182,7 @@ def _enrich_orders_for_range(session: Session, start_utc: datetime, end_utc: Opt
 
     return {
         "gmv": round(gmv, 2),
+        **({"order_counts": counts} if breakdown else {}),
         "paid_orders": paid_count,
         "total_orders": len(rows),
         "total_items": total_items,

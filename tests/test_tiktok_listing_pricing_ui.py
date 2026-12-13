@@ -4,6 +4,7 @@ Run with a Playwright Chromium install; no app server or external requests neede
 """
 import copy
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -75,17 +76,38 @@ def ui(browser, request):
             state['refund_ids'] = route.request.post_data_json['ids']
             result = {'sync': state.get('sync', {'state': 'failed', 'last_success': None}),
                       'matches': {key: state.get('matches', {}).get(key, []) for key in state['refund_ids']}}
+        elif path == BASE + '/chat' and route.request.method == 'GET':
+            # Same contract as shop_chat.conversations(): saved chats, most recent first.
+            saved = sorted((item for item in state['chats'].items() if item[1]['turns']),
+                           key=lambda item: item[1]['updated'], reverse=True)
+            result = {'conversations': [{'conversation': cid, 'updated': chat['updated'],
+                      'title': chat['turns'][0]['question'][:80], 'turns': len(chat['turns'])} for cid, chat in saved]}
         elif path == BASE + '/chat' or path.startswith(BASE + '/chat/'):
             # Same response contract as shop_chat.visible(), one transcript per conversation ID.
             posted = route.request.post_data_json if route.request.method == 'POST' else None
             conversation = posted['conversation'] if posted else path.rsplit('/', 1)[1]
+            if not posted and state.get('history_error'):
+                return route.fulfill(status=503, json={'detail': state['history_error']})
             result = state['chats'].setdefault(conversation, {'version': 0, 'last_request': None, 'turns': []})
+            if not posted and state.get('history_hold'):
+                # Leave the saved chat loading until the test releases it.
+                state['history_release'] = lambda body=copy.deepcopy(result): (
+                    route.fulfill(status=503, json={'detail': state['late_error']})
+                    if state.get('late_error') else route.fulfill(json=body))
+                return
             if posted:
                 state['chat_requests'].append(posted)
                 if state['chat_error']:
                     return route.fulfill(status=503, json={'detail': state['chat_error']})
+                if state.get("fail_later"):
+                    state["chat_release"] = lambda: route.fulfill(status=503, json={"detail": RETRY_TEXT})
+                    return
                 result['turns'].append({'question': posted['message'], **state['chat_reply']})
-                result.update(version=result['version'] + 1, last_request=posted['request_id'])
+                result.update(version=result['version'] + 1, last_request=posted['request_id'],
+                              updated=datetime.now(timezone.utc).isoformat())
+                if state.get("lost_response"):
+                    state["chat_release"] = lambda: route.fulfill(status=503, json={"detail": RETRY_TEXT})
+                    return
                 if state['chat_hold']:
                     # Leave the request pending until the test releases it.
                     state['chat_release'] = lambda body=copy.deepcopy(result): route.fulfill(json=body)
@@ -454,10 +476,10 @@ def test_cancellation_and_pending_followup_do_not_select_from_open_draft(ui):
     expect(log).to_contain_text("654321 · No matching case")
 
 
-def release_chat(page, state):
+def release_chat(page, state, key="chat_release"):
     for _ in range(200):
-        if "chat_release" in state:
-            return state.pop("chat_release")()
+        if key in state:
+            return state.pop(key)()
         page.wait_for_timeout(25)
     raise AssertionError("The chat request was never sent.")
 
@@ -605,6 +627,76 @@ def test_agent_failed_turn_restores_message_for_retry_and_new_chat_starts_clean(
 
 
 @pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_pending_answer_locks_only_the_chat_and_saved_chats_come_back(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    new_chat = page.get_by_role("button", name="New chat")
+    expect(send).to_be_enabled()
+    expect(page.locator("#chat-recent")).to_be_hidden()
+
+    state["chat_hold"] = True
+    question.fill("First question")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    # Only the chat waits for its answer. The listing editor and New chat stay usable.
+    expect(page.locator("#new-draft")).to_be_enabled()
+    expect(new_chat).to_be_enabled()
+    release_chat(page, state)
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    expect(send).to_be_enabled()
+    state["chat_hold"] = False
+
+    # A fresh chat offers the saved one, and picking it reloads it from the server.
+    new_chat.click()
+    recent = page.get_by_role("navigation", name="Recent chats")
+    expect(recent.get_by_role("button")).to_have_count(1)
+    recent.get_by_role("button", name="First question").click()
+    expect(page.locator(".chat-question")).to_have_text("You: First question")
+    expect(page.locator("#chat-empty")).to_be_hidden()
+
+    # A tab with no chat of its own (like a second tab) resumes the recent chat.
+    page.evaluate("sessionStorage.clear()")
+    page.reload()
+    expect(page.locator(".chat-question")).to_have_text("You: First question")
+    question.fill("Follow-up")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(2)
+    assert state["chat_requests"][-1]["conversation"] == state["chat_requests"][0]["conversation"]
+    assert state["chat_requests"][-1]["version"] == 1
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_try_again_resends_the_same_turn_even_when_reloading_the_chat_fails(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    retry = page.locator("#chat-retry")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    expect(retry).to_be_hidden()
+
+    state["chat_error"] = RETRY_TEXT
+    state["history_error"] = "History is unavailable."
+    question.fill("Price on Charizard?")
+    question.press("Enter")
+    # The answer's error is what shows, even though reloading the chat failed too.
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    expect(question).to_have_value("Price on Charizard?")
+    expect(page.locator(".chat-turn")).to_have_count(0)
+    expect(page.locator("#chat-empty")).to_be_visible()
+    expect(retry).to_be_visible()
+
+    state["chat_error"] = state["history_error"] = ""
+    retry.click()
+    expect(page.get_by_role("log").locator(".chat-answer")).to_have_text("Degen Agent: Done.")
+    expect(retry).to_be_hidden()
+    expect(question).to_have_value("")
+    first, again = state["chat_requests"]
+    assert again == first
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
 def test_agent_draft_deep_link_opens_the_editor_view_on_the_same_route(ui):
     page, state = ui
     page.goto(AGENT + "?draft=test")
@@ -624,3 +716,228 @@ def test_agent_draft_deep_link_opens_the_editor_view_on_the_same_route(ui):
     expect(page.locator("#draft-list button")).to_have_count(1)
     expect(page.locator("#draft-picker")).to_be_visible()
     expect(page.locator("#agent-chat")).to_be_hidden()
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_cannot_send_until_the_saved_chat_has_loaded(ui):
+    page, state = ui
+    state["history_hold"] = True
+    page.goto(AGENT)
+    send = page.get_by_role("button", name="Send")
+    starter = page.get_by_role("button", name="Which refunds need attention?")
+    # review: a question sent while the saved chat was loading could land in a
+    # conversation that was then replaced on screen.
+    expect(send).to_be_disabled()
+    expect(starter).to_be_disabled()
+    starter.click(force=True)
+    page.get_by_label("Message Degen Agent").press("Enter")
+    state["history_hold"] = False
+    release_chat(page, state, "history_release")
+    expect(send).to_be_enabled()
+    assert state["chat_requests"] == []
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_new_chat_during_a_slow_answer_is_usable_right_away(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    expect(send).to_be_enabled()
+    state["chat_hold"] = True
+    question.fill("First question")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    # review: after New chat, Send stayed dead until the abandoned answer finished.
+    page.get_by_role("button", name="New chat").click()
+    expect(send).to_be_enabled()
+    first_release = state.pop("chat_release")
+    state["chat_hold"] = False
+    question.fill("Second question")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    # The first answer finishing later stays in its own chat.
+    first_release()
+    page.wait_for_timeout(200)
+    expect(page.locator(".chat-question")).to_have_text(["You: Second question"])
+    first, second = state["chat_requests"]
+    assert first["conversation"] != second["conversation"]
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_slow_saved_chat_does_not_replace_a_new_chat(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    question.fill("First question")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    new_chat = page.get_by_role("button", name="New chat")
+    new_chat.click()
+    state["history_hold"] = True
+    page.get_by_role("navigation", name="Recent chats").get_by_role("button", name="First question").click()
+    # New chat must unlock before the old request is released.
+    expect(page.get_by_role("button", name="Send")).to_be_disabled()
+    new_chat.click()
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    state["late_error"] = "Old chat failed"
+    state["history_hold"] = False
+    release_chat(page, state, "history_release")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    expect(page.locator(".chat-turn")).to_have_count(0)
+    expect(page.locator("#chat-empty")).to_be_visible()
+
+
+    page.wait_for_timeout(200)
+    expect(page.locator("#notice")).to_be_hidden()
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_background_answer_preserves_current_error(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    state["chat_hold"] = True
+    question.fill("First question")
+    question.press("Enter")
+    expect(page.get_by_role("button", name="Send")).to_be_disabled()
+    page.get_by_role("button", name="New chat").click()
+    state["chat_hold"] = False
+    state["chat_error"] = RETRY_TEXT
+    question.fill("Second question")
+    question.press("Enter")
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    release_chat(page, state, "chat_release")
+    page.wait_for_timeout(200)
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_agent_cards_are_text_only_and_drafts_stay_with_their_chat(ui):
+    page, state = ui
+    state["chat_reply"] = {"answer": "untrusted fallback", "notice": "Check the barcode.",
+                           "cards": [{"kind": "inventory", "title": "<b>Charizard</b>", "metric": "$189.99",
+                                      "lines": ["Case A", "DGN-000101"], "inventory_id": 42}]}
+    page.goto(AGENT)
+    send = page.get_by_role("button", name="Send")
+    question = page.get_by_label("Message Degen Agent")
+    expect(send).to_be_enabled()
+    question.fill("First chat")
+    question.press("Enter")
+    card = page.locator(".agent-result")
+    expect(card.locator("h3")).to_have_text("<b>Charizard</b>")
+    expect(card.locator("strong")).to_have_text("$189.99")
+    expect(card.locator("a")).to_have_attribute("href", "/inventory/42")
+    expect(page.locator(".chat-answer")).not_to_contain_text("untrusted fallback")
+    assert card.evaluate("el => el.getBoundingClientRect().right <= innerWidth")
+    page.get_by_role("button", name="New chat").click()
+    question.fill("Keep this local")
+    page.get_by_role("button", name="First chat").click()
+    expect(card).to_be_visible()
+    expect(question).to_have_value("")
+    page.get_by_role("button", name="New chat").click()
+    page.get_by_role("button", name="Unsent message").click()
+    expect(question).to_have_value("Keep this local")
+    assert len(state["chat_requests"]) == 1
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+@pytest.mark.parametrize("return_first", [True, False])
+def test_agent_failed_background_send_can_be_recovered(ui, return_first):
+    page, state = ui
+    page.goto(AGENT)
+    send = page.get_by_role("button", name="Send")
+    question = page.get_by_label("Message Degen Agent")
+    expect(send).to_be_enabled()
+    question.fill("First chat")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    state["fail_later"] = True
+    question.fill("Recover me")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    page.get_by_role("button", name="New chat").click()
+    if return_first:
+        page.get_by_role("button", name="First chat").click()
+        expect(page.locator(".chat-answer")).to_have_count(1)
+        expect(page.locator(".is-pending")).to_contain_text("Recover me")
+        state["history_error"] = "History unavailable"
+    release_chat(page, state)
+    if not return_first:
+        expect(page.locator("#notice")).to_be_hidden()
+        page.get_by_role("button", name="First chat").click()
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    expect(question).to_have_value("Recover me")
+    expect(page.locator(".is-pending")).to_have_count(0)
+    state["history_error"] = ""
+    state["fail_later"] = False
+    page.locator("#chat-retry").click()
+    expect(page.locator(".chat-answer")).to_have_count(2)
+    assert state["chat_requests"][-1] == state["chat_requests"][-2]
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_background_failure_preserves_newer_message_while_retrying_original(ui):
+    page, state = ui
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    expect(send).to_be_enabled()
+    question.fill("Saved chat")
+    question.press("Enter")
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    state["fail_later"] = True
+    question.fill("Original request")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    question.fill("Newer draft")
+    page.get_by_role("button", name="New chat").click()
+    release_chat(page, state)
+    page.get_by_role("button", name="Saved chat", exact=True).click()
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    expect(question).to_have_value("Newer draft")
+    state["fail_later"] = False
+    expect(page.locator("#chat-retry-row")).to_contain_text("Original request")
+    page.locator("#chat-retry").click()
+    expect(page.locator(".chat-answer")).to_have_count(2)
+    original, retry = state["chat_requests"][-2:]
+    assert retry == original
+    expect(question).to_have_value("Newer draft")
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_editing_restored_failure_retries_the_edit(ui):
+    page, state = ui
+    state["chat_error"] = RETRY_TEXT
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    expect(page.get_by_role("button", name="Send")).to_be_enabled()
+    question.fill("Original request")
+    question.press("Enter")
+    expect(page.locator("#notice")).to_have_text(RETRY_TEXT)
+    state["chat_error"] = ""
+    question.fill("Edited request")
+    page.locator("#chat-retry").click()
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    original, retry = state["chat_requests"]
+    assert retry["request_id"] != original["request_id"]
+    assert retry["message"] == "Edited request"
+
+
+@pytest.mark.parametrize("ui", ["agent"], indirect=True)
+def test_recovered_committed_request_keeps_newer_text(ui):
+    page, state = ui
+    state["lost_response"] = True
+    page.goto(AGENT)
+    question = page.get_by_label("Message Degen Agent")
+    send = page.get_by_role("button", name="Send")
+    expect(send).to_be_enabled()
+    question.fill("First question")
+    question.press("Enter")
+    expect(send).to_be_disabled()
+    question.fill("Still composing")
+    release_chat(page, state)
+    expect(page.locator(".chat-answer")).to_have_count(1)
+    expect(question).to_have_value("Still composing")
+    expect(page.locator("#chat-retry-row")).to_be_hidden()

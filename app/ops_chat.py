@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import logging
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -751,20 +752,56 @@ def run_chat_turn(
     tool_schemas: list[dict[str, Any]] | None = None,
     finish_on_last_round: bool = False,
     tool_error_fallback: bool = False,
+    deadline: float | None = None,
+    call_timeout: float | None = None,
+    retries: int = 0,
 ) -> tuple[str, list[dict[str, Any]]]:
+    """Run one answer through up to ``max_tool_rounds`` model calls.
+
+    ``deadline`` is a ``time.monotonic()`` value for the whole turn. With it (or
+    ``call_timeout``) each model call is bounded by the shorter of the per-call
+    timeout and the time left, and when too little time is left for another tool
+    round the model is asked to answer now.
+    """
     if tool_schemas is None:
         tool_schemas = tool_schemas_for_scope(runner.scope)
     working_messages = list(messages)
+    # With a deadline and a forced final answer, every tool round (model call
+    # and lookups) must leave FINAL_ROUND_RESERVE_SECONDS for that answer.
+    reserving = deadline is not None and finish_on_last_round
+    out_of_time = False
     for round_index in range(max_tool_rounds):
-        response = client.chat.completions.create(
-            model=model,
-            messages=working_messages,
-            tools=tool_schemas,
-            tool_choice="none" if finish_on_last_round and round_index == max_tool_rounds - 1 else "auto",
-            **({"temperature": temperature} if temperature is not None else {}),
+        final_round = finish_on_last_round and (
+            out_of_time
+            or round_index == max_tool_rounds - 1
+            or (reserving and deadline - time.monotonic() - FINAL_ROUND_RESERVE_SECONDS < MIN_CALL_SECONDS)
         )
+        request = {
+            "model": model,
+            "messages": working_messages,
+            "tools": tool_schemas,
+            "tool_choice": "none" if final_round else "auto",
+            **({"temperature": temperature} if temperature is not None else {}),
+        }
+        call_deadline = deadline - FINAL_ROUND_RESERVE_SECONDS if reserving and not final_round else deadline
+        try:
+            response = _create_completion(
+                client, deadline=call_deadline, call_timeout=call_timeout, retries=retries, **request)
+        except Exception as exc:
+            if call_deadline == deadline or not _model_timeout(exc):
+                raise
+            # This tool round used up its share of the time: answer with what we have.
+            final_round = True
+            request["tool_choice"] = "none"
+            response = _create_completion(client, deadline=deadline, call_timeout=call_timeout, retries=retries, **request)
         message = _first_choice_message(response)
         tool_calls = _message_tool_calls(message)
+        if tool_calls and final_round:
+            # The model was told to answer. Never run tools past this point.
+            final_text = _message_content(message)
+            if not final_text.strip():
+                raise RuntimeError("Model requested tools after it was asked for a final answer.")
+            tool_calls = []
         if not tool_calls:
             final_text = _message_content(message)
             working_messages.append({"role": "assistant", "content": final_text})
@@ -773,6 +810,19 @@ def run_chat_turn(
         working_messages.append(_assistant_message_for_history(message, tool_calls))
         for index, tool_call in enumerate(tool_calls):
             tool_name = _tool_call_name(tool_call)
+            if reserving and deadline - time.monotonic() < FINAL_ROUND_RESERVE_SECONDS:
+                # Slow lookups must not eat the time saved for the answer.
+                out_of_time = True
+                if hasattr(runner, "record_failure"):
+                    runner.record_failure(tool_name)
+                tool_result = {
+                    "error": f"The {tool_name} lookup was not run: out of time. Answer with what you have "
+                             "and say what you couldn't check.",
+                    "read_only": True,
+                }
+                working_messages.append({"role": "tool", "tool_call_id": _tool_call_id(tool_call, f"tool-{index}"),
+                                         "name": tool_name, "content": _json_dumps(tool_result)})
+                continue
             try:
                 tool_result = runner.call_tool(tool_name, _loads_args(_tool_call_arguments(tool_call)))
             except Exception as exc:
@@ -794,6 +844,61 @@ def run_chat_turn(
             )
 
     raise RuntimeError(f"Model exceeded {max_tool_rounds} tool rounds without a final answer.")
+
+
+# Leave this much of the turn for the forced final answer.
+FINAL_ROUND_RESERVE_SECONDS = 12.0
+# Below this, another model call can't finish in time; fail fast instead.
+MIN_CALL_SECONDS = 2.0
+
+
+class TurnDeadlineExceeded(TimeoutError):
+    """The whole turn ran out of time before the model answered."""
+
+
+def _model_timeout(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    import openai
+    return isinstance(exc, openai.APITimeoutError)
+
+
+def _retryable_model_error(exc: Exception) -> bool:
+    try:
+        import openai
+    except ImportError:  # pragma: no cover - openai is a hard dependency
+        return False
+    if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(exc, openai.APIStatusError) and isinstance(status, int) and status >= 500
+
+
+def _create_completion(
+    client: Any,
+    *,
+    deadline: float | None,
+    call_timeout: float | None,
+    retries: int,
+    **request: Any,
+) -> Any:
+    """Call the model once, retrying timeouts and server errors within the turn deadline."""
+    attempt = 0
+    while True:
+        timeout = call_timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < MIN_CALL_SECONDS:
+                raise TurnDeadlineExceeded("The turn ran out of time.")
+            timeout = min(timeout, remaining) if timeout is not None else remaining
+        caller = client if timeout is None else client.with_options(timeout=timeout, max_retries=0)
+        try:
+            return caller.chat.completions.create(**request)
+        except Exception as exc:
+            if attempt >= retries or not _retryable_model_error(exc):
+                raise
+            attempt += 1
+            logger.warning("Model call failed (%s); retrying once.", type(exc).__name__)
 
 
 def current_time_context(now: datetime | None = None) -> str:

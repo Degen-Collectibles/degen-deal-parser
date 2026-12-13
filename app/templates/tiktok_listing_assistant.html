@@ -16,14 +16,15 @@
   <header class="agent-header">
     <h1>Degen Agent</h1>
     <nav class="agent-views" aria-label="Degen Agent views"><a href="?view=agent" data-view="agent" aria-current="page">Agent</a><a href="?view=drafts" data-view="drafts">Listing drafts</a></nav>
-    <button type="button" id="chat-new" class="quiet">New chat</button>
+    <button type="button" id="chat-new" class="quiet" data-chat>New chat</button>
   </header>
   <section id="agent-chat" class="shop-chat" aria-label="Degen assistant chat" tabindex="0">
     <div class="chat-column">
       <div id="chat-empty" class="chat-empty" hidden>
         <h2>Ask about the shop</h2>
         <p class="muted">Shopify, TikTok Shop, inventory, and shared Discord and email records.</p>
-        <div id="chat-starters" role="group" aria-label="Starter questions"><button type="button">How did our latest stream do?</button><button type="button">Which refunds need attention?</button><button type="button">What sold best on Shopify this week?</button></div>
+        <div id="chat-starters" role="group" aria-label="Starter questions"><button type="button" data-chat>How did our latest stream do?</button><button type="button" data-chat>Which refunds need attention?</button><button type="button" data-chat>What sold best on Shopify this week?</button></div>
+        <nav id="chat-recent" class="chat-recent" aria-label="Recent chats" hidden><p class="muted small">Pick up a recent chat</p><div id="chat-recent-list"></div></nav>
       </div>
       <div id="assistant-log" role="log" aria-live="polite"></div>
     </div>
@@ -45,7 +46,8 @@
   {% if manager_chat %}
   <form id="assistant-form" class="chat-composer">
     <label for="assistant-message" class="sr-only">Message Degen Agent</label>
-    <div class="composer-field"><textarea id="assistant-message" rows="1" maxlength="3500" required placeholder="Message Degen Agent"></textarea><button class="primary">Send</button></div>
+    <div class="composer-field"><textarea id="assistant-message" rows="1" maxlength="3500" required placeholder="Message Degen Agent"></textarea><button class="primary" data-chat>Send</button></div>
+    <p class="composer-retry" id="chat-retry-row" hidden><button type="button" id="chat-retry" data-chat>Try again</button></p>
     <p class="composer-hint muted small">Enter to send · Shift+Enter for a new line</p>
   </form>
   <div id="listing-editor" class="agent-drafts" hidden>{% endif %}
