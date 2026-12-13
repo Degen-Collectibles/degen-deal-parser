@@ -7,7 +7,9 @@ from sqlmodel import SQLModel, Session, create_engine, select
 
 from app.models import OpsAuditLog
 from scripts.degen_ops_discord_bot import (
+    MODEL_CALL_TIMEOUT_SECONDS,
     BotConfig,
+    answer_prompt_with_audit,
     DiscordScopeConfig,
     PromptRateLimiter,
     build_db_audit_log_row,
@@ -216,6 +218,82 @@ def test_determine_message_scope_denies_db_auth_without_legacy_fallback():
         None,
         "discord_user_not_linked",
     )
+
+
+def test_legacy_fallback_only_covers_unlinked_discord_accounts():
+    config = _config(
+        db_auth_enabled=True,
+        legacy_allowlist_fallback=True,
+        allowed_channel_ids={"123"},
+        allowed_user_ids={"42"},
+    )
+
+    # An account nobody has linked yet may still use the legacy channel allowlist.
+    assert determine_message_scope("42", "123", config, db_scope=(None, "discord_user_not_linked")) == (
+        "partner",
+        "legacy_partner",
+    )
+    ok, _ = should_respond(
+        author_is_bot=False,
+        channel_id="123",
+        author_id="42",
+        content="!ops whoami",
+        config=config,
+        db_scope=(None, "discord_user_not_linked"),
+    )
+    assert ok is True
+
+    # A real database denial is final and must never be widened to partner scope.
+    for denial in (
+        "linked_user_inactive",
+        "role_not_allowed",
+        "channel_not_mapped",
+        "dm_not_allowed",
+        "linked_user_missing",
+        "discord_user_id_missing",
+    ):
+        assert determine_message_scope("42", "123", config, db_scope=(None, denial)) == (None, denial)
+        assert should_respond(
+            author_is_bot=False,
+            channel_id="123",
+            author_id="42",
+            content="!ops whoami",
+            config=config,
+            db_scope=(None, denial),
+        ) == (False, denial)
+
+
+def test_answer_prompt_with_audit_bounds_model_calls_and_recovers_from_tool_errors(monkeypatch):
+    import app.ai_client as ai_client
+    import app.ops_chat as ops_chat
+
+    seen = {}
+
+    class _Client:
+        def with_options(self, **kwargs):
+            seen["options"] = kwargs
+            return self
+
+    class _Runner:
+        def __init__(self, scope, harness=None):
+            seen["scope"] = scope
+
+    def _fake_run_chat_turn(**kwargs):
+        seen["kwargs"] = kwargs
+        return "Sticker price is $89.99.", []
+
+    monkeypatch.setattr(ai_client, "get_ai_client", lambda: _Client())
+    monkeypatch.setattr(ops_chat, "DegenOpsChatToolRunner", _Runner)
+    monkeypatch.setattr(ops_chat, "run_chat_turn", _fake_run_chat_turn)
+
+    result = asyncio.run(answer_prompt_with_audit("price on the 151 ETB?", model="fake-model", scope="employee"))
+
+    assert result.answer == "Sticker price is $89.99."
+    assert seen["scope"] == "employee"
+    assert seen["options"] == {"timeout": MODEL_CALL_TIMEOUT_SECONDS, "max_retries": 1}
+    assert seen["kwargs"]["finish_on_last_round"] is True
+    assert seen["kwargs"]["tool_error_fallback"] is True
+    assert "Current shop time (Pacific)" in seen["kwargs"]["messages"][0]["content"]
 
 
 def test_load_config_from_env_allows_db_auth_and_dms_without_legacy_allowlists(monkeypatch, tmp_path):

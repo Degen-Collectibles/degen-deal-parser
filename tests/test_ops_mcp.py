@@ -36,6 +36,7 @@ from app.ops_mcp import (
     _reset_session_read_only,
     register_degen_ops_tools,
 )
+from app.ops_mcp import _pacific_window_start, _search_inventory_items, _text_matches_query
 
 
 class FakeMcp:
@@ -169,7 +170,19 @@ def test_register_degen_ops_tools_employee_scope_limits_sensitive_tools():
     assert "get_loan_and_payback_snapshot" not in fake.tools
     assert "evaluate_inventory_buy" not in fake.tools
     assert "get_tiktok_orders" not in fake.tools
-    assert "get_web_search" in fake.tools
+    # Storewide revenue, top sellers, valuation, comps and web search are manager/admin only.
+    for storewide_tool in (
+        "get_web_search",
+        "get_sales_summary",
+        "get_tiktok_top_products",
+        "get_shopify_top_products",
+        "get_inventory_snapshot",
+        "get_channel_velocity",
+        "get_discord_sales_summary",
+        "get_market_trend_lookup",
+    ):
+        assert storewide_tool not in fake.tools
+    assert "get_price_lookup" in fake.tools
 
 
 def test_manager_scope_includes_employee_ops_but_excludes_owner_cash_and_loan_tools():
@@ -191,7 +204,9 @@ def test_role_scopes_are_hierarchical_for_employee_manager_owner():
 
     assert employee.issubset(manager)
     assert manager.issubset(owner)
-    assert {"get_price_lookup", "get_market_trend_lookup"}.issubset(employee)
+    assert "get_price_lookup" in employee
+    assert {"get_market_trend_lookup", "get_sales_summary", "get_tiktok_top_products"}.issubset(manager)
+    assert not {"get_market_trend_lookup", "get_sales_summary", "get_tiktok_top_products"} & employee
 
 
 def test_register_degen_ops_tools_partner_scope_excludes_raw_cash_and_loan_tools():
@@ -863,8 +878,17 @@ def test_discord_sales_summary_filters_by_keyword_and_breaks_down_channels():
         session.commit()
 
         harness = DegenOpsMcpHarness(session_factory=lambda: session)
-        result = harness.get_discord_sales_summary(product_query="151 packs", days=7)
+        result = harness.get_discord_sales_summary(product_query="151 packs", days=7, audience_scope="owner")
+        manager_result = harness.get_discord_sales_summary(product_query="151 packs", days=7, audience_scope="manager")
+        default_result = harness.get_discord_sales_summary(product_query="151 packs", days=7)
 
+    # Raw deal text can name customers, so it is owner-only; the default is the safe view.
+    for redacted in (manager_result, default_result):
+        assert redacted["summary"]["matched_sales"] == 2
+        assert redacted["matches"]
+        for match in redacted["matches"]:
+            assert "content_preview" not in match
+            assert "discord_message_id" not in match
     assert result["read_only"] is True
     assert result["summary"] == {
         "matched_sales": 2,
@@ -1221,14 +1245,16 @@ def test_price_lookup_uses_cross_channel_recent_sales_when_inventory_missing():
         harness = DegenOpsMcpHarness(session_factory=lambda: session)
         result = harness.get_price_lookup(query="151 booster pack", days=7)
 
-    assert result["summary"]["recommended_price"] == 19.0
+    # Discord deals are whole-deal totals, so only TikTok/Shopify units set the average.
+    assert result["summary"]["recommended_price"] == 17.5
     assert result["summary"]["recommended_price_source"] == "recent_cross_channel_avg_sale_price"
-    assert result["summary"]["recent_cross_channel_quantity"] == 5
-    assert result["summary"]["recent_cross_channel_revenue"] == 95.0
+    assert result["summary"]["recent_cross_channel_quantity"] == 4
+    assert result["summary"]["recent_cross_channel_revenue"] == 70.0
+    assert result["summary"]["discord_deal_count"] == 1
+    assert result["summary"]["discord_deal_revenue"] == 25.0
     assert result["recent_channel_prices"] == [
         {"channel": "tiktok", "quantity": 2, "revenue": 30.0, "avg_sale_price": 15.0},
         {"channel": "shopify", "quantity": 2, "revenue": 40.0, "avg_sale_price": 20.0},
-        {"channel": "discord", "quantity": 1, "revenue": 25.0, "avg_sale_price": 25.0},
     ]
 
 
@@ -1382,10 +1408,12 @@ def test_market_trend_lookup_uses_cross_channel_sales_when_tiktok_is_not_enough(
 
     assert result["summary"]["trend_direction"] == "up"
     assert result["summary"]["cross_channel_direction"] == "up"
-    assert result["cross_channel_trend"]["current_window"]["quantity"] == 3
-    assert result["cross_channel_trend"]["current_window"]["avg_price"] == 31.67
-    assert result["cross_channel_trend"]["previous_window"]["avg_price"] == 21.67
-    assert result["cross_channel_trend"]["channels"] == ["discord", "shopify"]
+    # Discord deal totals are reported beside the unit trend, never inside it.
+    assert result["cross_channel_trend"]["current_window"]["quantity"] == 2
+    assert result["cross_channel_trend"]["current_window"]["avg_price"] == 30.0
+    assert result["cross_channel_trend"]["previous_window"]["avg_price"] == 20.0
+    assert result["cross_channel_trend"]["channels"] == ["shopify"]
+    assert result["cross_channel_trend"]["current_window"]["discord_deals"] == {"deal_count": 1, "deal_revenue": 35.0}
     assert "No recent TikTok comparison windows matched query='151 booster pack'." in result["data_gaps"]
 
 
@@ -1873,3 +1901,408 @@ def test_mcp_harness_generate_partner_update_uses_evaluate_result(monkeypatch):
 
     assert result["partner_update"].startswith("Weekly business update")
     assert result["evidence"][0]["source"] == "finance_statement"
+
+
+def test_query_matching_handles_plurals_and_shorthand():
+    assert _text_matches_query("booster boxes", "Pokemon 151 Booster Box")
+    assert _text_matches_query("151 etb", "Pokemon Scarlet & Violet 151 Elite Trainer Box")
+    assert _text_matches_query("151 ETB", "151 ETB (sealed)")
+    assert _text_matches_query("charizard 151", "Charizard ex", "Scarlet & Violet 151")
+    assert not _text_matches_query("booster boxes", "Pokemon 151 Booster Bundle")
+    # Words that only look plural keep their spelling.
+    assert _text_matches_query("series", "Base Set Series Binder")
+
+
+def test_pacific_window_start_uses_shop_calendar_days():
+    # 7:30 UTC on Dec 10 is still Dec 9 in San Jose (PST, UTC-8).
+    now = datetime(2026, 12, 10, 7, 30, tzinfo=timezone.utc)
+
+    assert _pacific_window_start(1, now=now) == datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc)
+    assert _pacific_window_start(7, now=now) == datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc)
+    assert _pacific_window_start(0, now=now) == _pacific_window_start(1, now=now)
+
+
+def test_tiktok_top_products_counts_completed_orders_with_blank_financial_status():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                TikTokOrder(
+                    tiktok_order_id="tt-completed-blank-fin",
+                    order_number="order-completed-blank-fin",
+                    created_at=now - timedelta(hours=1),
+                    updated_at=now - timedelta(hours=1),
+                    subtotal_price=40.0,
+                    financial_status="",
+                    order_status="COMPLETED",
+                    line_items_summary_json=json.dumps(
+                        [{"title": "Pokemon 151 Booster Pack", "quantity": 4, "unit_price": 10.0}]
+                    ),
+                ),
+                TikTokOrder(
+                    tiktok_order_id="tt-cancelled-blank-fin",
+                    order_number="order-cancelled-blank-fin",
+                    created_at=now - timedelta(hours=1),
+                    updated_at=now - timedelta(hours=1),
+                    subtotal_price=500.0,
+                    financial_status="",
+                    order_status="CANCELLED",
+                    line_items_summary_json=json.dumps(
+                        [{"title": "Cancelled Product", "quantity": 50, "unit_price": 10.0}]
+                    ),
+                ),
+            ]
+        )
+        session.commit()
+
+        harness = DegenOpsMcpHarness(session_factory=lambda: session)
+        # A 7-day window keeps this test independent of the Pacific clock
+        # (an order from an hour ago can be "yesterday" just after midnight).
+        top = harness.get_tiktok_top_products(days=7, limit=5, sort_by="quantity")
+        sales = harness.get_tiktok_product_sales(product_query="151 booster pack", days=7)
+
+    # Top sellers and product sales follow the same TikTok paid rule (either status field).
+    assert [product["title"] for product in top["products"]] == ["Pokemon 151 Booster Pack"]
+    assert top["products"][0]["quantity"] == 4
+    assert sales["summary"]["matched_quantity"] == 4
+
+
+def test_price_lookup_finds_older_stock_by_barcode_beyond_recent_rows():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    with Session(engine) as session:
+        session.add(
+            InventoryItem(
+                barcode="DGN-OLD-0001",
+                item_type="single",
+                game="Pokemon",
+                card_name="Umbreon VMAX Alternate Art",
+                set_name="Evolving Skies",
+                quantity=1,
+                list_price=1450.0,
+                location="Case 3",
+                created_at=now - timedelta(days=400),
+                updated_at=now - timedelta(days=400),
+            )
+        )
+        session.add_all(
+            [
+                InventoryItem(
+                    barcode=f"DGN-NEW-{index:04d}",
+                    item_type="sealed",
+                    game="Pokemon",
+                    card_name="Pokemon 151 Booster Pack",
+                    quantity=1,
+                    list_price=6.0,
+                    created_at=now - timedelta(minutes=index),
+                    updated_at=now - timedelta(minutes=index),
+                )
+                for index in range(520)
+            ]
+        )
+        session.commit()
+
+        harness = DegenOpsMcpHarness(session_factory=lambda: session)
+        by_barcode = harness.get_price_lookup(query="DGN-OLD-0001", audience_scope="employee")
+        by_name = harness.get_price_lookup(query="umbreon vmax", audience_scope="employee")
+
+    for result in (by_barcode, by_name):
+        assert result["summary"]["inventory_match_count"] == 1
+        assert result["inventory_matches"][0]["barcode"] == "DGN-OLD-0001"
+        assert result["inventory_matches"][0]["effective_price"] == 1450.0
+        assert result["inventory_matches"][0]["location"] == "Case 3"
+
+
+def test_employee_price_lookup_shows_only_sellable_stock_without_comps_or_cost():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    with Session(engine) as session:
+        in_stock = InventoryItem(
+            barcode="DGN-ETB-1",
+            item_type="sealed",
+            game="Pokemon",
+            card_name="Scarlet & Violet 151 Elite Trainer Box",
+            quantity=3,
+            list_price=89.99,
+            cost_basis=55.0,
+            location="Shelf B",
+            status="in_stock",
+            updated_at=now - timedelta(days=3),
+        )
+        sold = InventoryItem(
+            barcode="DGN-ETB-2",
+            item_type="sealed",
+            game="Pokemon",
+            card_name="Scarlet & Violet 151 Elite Trainer Box",
+            quantity=0,
+            list_price=79.99,
+            status="sold",
+            updated_at=now - timedelta(hours=1),
+        )
+        session.add_all([in_stock, sold])
+        session.commit()
+        session.add(PriceHistory(item_id=in_stock.id, source="tcgtracking", market_price=70.0, fetched_at=now))
+        session.add(
+            TikTokOrder(
+                tiktok_order_id="tt-etb",
+                order_number="order-etb",
+                created_at=now - timedelta(hours=2),
+                updated_at=now - timedelta(hours=2),
+                subtotal_price=60.0,
+                financial_status="paid",
+                line_items_summary_json=json.dumps(
+                    [{"title": "Pokemon 151 Elite Trainer Box", "quantity": 1, "unit_price": 60.0}]
+                ),
+            )
+        )
+        session.commit()
+
+        harness = DegenOpsMcpHarness(session_factory=lambda: session)
+        employee = harness.get_price_lookup(query="151 etb", audience_scope="employee")
+        manager = harness.get_price_lookup(query="151 etb", audience_scope="manager")
+
+    assert [row["barcode"] for row in employee["inventory_matches"]] == ["DGN-ETB-1"]
+    row = employee["inventory_matches"][0]
+    assert row["effective_price"] == 89.99
+    assert row["effective_price_source"] == "list_price"
+    assert row["location"] == "Shelf B"
+    assert "cost_basis" not in row
+    # One price to quote: the sticker. The automatic (market) price stays with managers.
+    assert "list_price" not in row and "auto_price" not in row
+    assert "latest_price_history" not in row
+    assert "recent_tiktok_sales" not in employee
+    assert "recent_channel_prices" not in employee
+    assert "recommended_price" not in employee["summary"]
+    # Managers keep comps; sellable stock still sorts ahead of sold rows.
+    assert [row["barcode"] for row in manager["inventory_matches"]] == ["DGN-ETB-1", "DGN-ETB-2"]
+    assert manager["inventory_matches"][0]["latest_price_history"]["market_price"] == 70.0
+    assert "cost_basis" not in manager["inventory_matches"][0]
+
+
+def test_inventory_search_matches_whole_words_and_exact_ids_only():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+
+    def item(barcode, **fields):
+        return InventoryItem(barcode=barcode, quantity=1, status="in_stock", list_price=10.0,
+                             updated_at=now, **fields)
+
+    with Session(engine) as session:
+        session.add_all([
+            item("DGN-000201", item_type="slab", game="Pokemon", card_name="Charizard",
+                 grading_company="PSA", grade="9", card_number="010/180", cert_number="81234510"),
+            item("DGN-000202", item_type="slab", game="Pokemon", card_name="Charizard",
+                 grading_company="PSA", grade="10", cert_number="99887766"),
+            item("DGN-000151", item_type="sealed", game="Baseball", card_name="Topps Chrome Hobby Box"),
+            item("DGN-000300", item_type="sealed", game="Pokemon", card_name="Scarlet & Violet\u2014151 Booster Box",
+                 set_name=None, sealed_product_kind="booster_box"),
+            item("DGN-000400", item_type="single", game="Pokemon", card_name="Pikachu",
+                 set_name="Celebrations", card_number="025/025"),
+            item("DGN-000500", item_type="sealed", game="Pokémon", card_name="Pokémon Center Elite Trainer Box"),
+        ])
+        session.commit()
+
+        def found(query):
+            return sorted(row.barcode for row in _search_inventory_items(session, query, limit=20))
+
+        # "10" is the grade, not part of the PSA 9's cert number.
+        assert found("psa 10 charizard") == ["DGN-000202"]
+        # "bb" means booster box; it is not the "bb" inside "Hobby".
+        assert found("bb") == ["DGN-000300"]
+        # "151" is the set, not the end of a barcode.
+        assert found("151") == ["DGN-000300"]
+        assert found("booster boxes") == ["DGN-000300"]
+        # Card numbers match without leading zeros; partial words still match.
+        assert found("pikachu 25") == ["DGN-000400"]
+        assert found("chariz") == ["DGN-000201", "DGN-000202"]
+        # Accents and shorthand.
+        assert found("pokemon center etb") == ["DGN-000500"]
+        # Barcodes match exactly, in any case.
+        assert found("dgn-000151") == ["DGN-000151"]
+        # A partial barcode is just the number 151 (the set), never the barcode.
+        assert "DGN-000151" not in found("000151")
+
+
+def test_inventory_search_by_shared_upc_puts_stock_ahead_of_sold_copies():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    with Session(engine) as session:
+        session.add_all([
+            InventoryItem(barcode=f"DGN-SOLD-{index:03d}", upc="820650851234", item_type="sealed", game="Pokemon",
+                          card_name="Prismatic Evolutions Elite Trainer Box", quantity=0, status="sold",
+                          updated_at=now - timedelta(hours=index))
+            for index in range(25)
+        ])
+        session.add(InventoryItem(barcode="DGN-STOCK-001", upc="820650851234", item_type="sealed", game="Pokemon",
+                                  card_name="Prismatic Evolutions Elite Trainer Box", quantity=2,
+                                  status="in_stock", updated_at=None))
+        session.commit()
+
+        rows = _search_inventory_items(session, "820650851234", limit=21)
+
+    assert rows[0].barcode == "DGN-STOCK-001"
+
+
+def test_sales_summary_today_starts_at_pacific_midnight_for_every_channel():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    midnight = _pacific_window_start(1)
+    with Session(engine) as session:
+        for order_id, created, amount in (("before-midnight", midnight - timedelta(minutes=30), 999.0),
+                                           ("after-midnight", midnight + timedelta(seconds=1), 80.0)):
+            session.add(TikTokOrder(
+                tiktok_order_id=order_id, order_number=order_id, created_at=created, updated_at=created,
+                subtotal_price=amount, financial_status="paid",
+                line_items_summary_json=json.dumps([{"title": "Pokemon 151 Booster Pack", "quantity": 1,
+                                                     "unit_price": amount}]),
+            ))
+        session.commit()
+
+        harness = DegenOpsMcpHarness(session_factory=lambda: session)
+        summary = harness.get_sales_summary(days=1)
+        top = harness.get_tiktok_top_products(days=1, limit=5, sort_by="revenue")
+
+    tiktok = next(row for row in summary["channels"] if row["channel"] == "tiktok")
+    # Yesterday's 11:30 PM order is not "today", in the summary or the top sellers.
+    assert tiktok == {"channel": "tiktok", "orders": 1, "revenue": 80.0, "avg_order_value": 80.0}
+    assert [product["revenue"] for product in top["products"]] == [80.0]
+
+
+def test_employee_scope_cannot_reach_ranked_product_sales():
+    from app.ops_chat import DegenOpsChatToolRunner
+
+    runner = DegenOpsChatToolRunner(scope="employee", harness=DegenOpsMcpHarness(session_factory=lambda: None))
+
+    for tool in ("get_tiktok_product_sales", "get_shopify_product_sales"):
+        result = runner.call_tool(tool, {"product_query": "e", "days": 30})
+        assert "not available" in result["error"]
+        assert "candidates" not in result
+
+
+def test_inventory_alias_streams_past_false_positives_and_employee_excludes_unavailable():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        def box(code, title, status="in_stock", qty=1):
+            return InventoryItem(barcode=code, card_name=title, item_type="sealed",
+                                 game="Pokemon", status=status, quantity=qty)
+        session.add(box("DGN-OLD", "Booster Box"))
+        session.add(box("DGN-ETB", "Elite Trainer Box"))
+        session.add_all([box(str(i), "Booster Pack Trainer Kit") for i in range(205)])
+        session.add(box("DGN-HELD", "Booster Box", "held"))
+        session.add(box("DGN-ZERO", "Booster Box", qty=0))
+        session.commit()
+        for query, code in (("bb", "DGN-OLD"), ("ETBs", "DGN-ETB")):
+            assert [r.barcode for r in _search_inventory_items(
+                session, query, limit=1, include_sold=False)] == [code]
+        for code in ("DGN-HELD", "DGN-ZERO"):
+            assert not _search_inventory_items(session, code, limit=1, include_sold=False)
+
+
+def test_inventory_binds_grade_to_grader_before_word_matching():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        for i, (company, grade) in enumerate([("PSA", "9"), ("PSA ", "GEM MT 10"),
+                                               ("CGC", "10 Pristine"), ("PSA", "9.5")]):
+            session.add(InventoryItem(barcode=f"DGN-{i}", item_type="slab", game="Pokemon",
+                                      card_name="Charizard", card_number="010/180",
+                                      grading_company=company, grade=grade))
+        session.commit()
+        session.add(InventoryItem(barcode="DGN-FOUR", item_type="slab", game="Pokemon",
+                                  card_name="Blastoise", card_number="004/102",
+                                  grading_company="PSA", grade="GEM MT 10"))
+        session.commit()
+        for query in ("Blastoise #4 PSA 10", "Blastoise 4 PSA 10", "Blastoise 10 PSA"):
+            assert [r.barcode for r in _search_inventory_items(session, query, limit=5)] == ["DGN-FOUR"], query
+        for query in ("PSA10", "PSA-10", "PSA\u201310", "PSA\u201110", "PSA\u221210",
+                      "10 PSA", "psa 10.0"):
+            assert [r.barcode for r in _search_inventory_items(session, query + " Charizard", limit=5)] == ["DGN-1"], query
+        for query, expected in (("cgc 10", "DGN-2"), ("9.5 psa", "DGN-3"), ("PSA 9.0", "DGN-0")):
+            assert [r.barcode for r in _search_inventory_items(session, query, limit=5)] == [expected]
+
+
+def test_explicit_card_and_set_numbers_are_not_grades():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        for code, number, grade, name in [
+            ("A", "004/102", "GEM MT 10", "Base Set"),
+            ("B", "010/180", "10", "Other"), ("C", "004/130", "9", "Base Set 2"),
+            ("D", "005/102", "2", "Base Set"), ("E", "008/102", "9", "Base Set"),
+            ("F", "009/102", "9.5 (9/9.5/10/10)", "Base Set"),
+        ]:
+            session.add(InventoryItem(barcode="DGN-"+code, game="Pokemon", item_type="slab",
+                card_name="Charizard", set_name=name, card_number=number, grading_company="PSA", grade=grade))
+        session.commit()
+        def codes(query):
+            return sorted(i.barcode[-1] for i in _search_inventory_items(session, query, limit=20))
+        assert codes("Charizard #10 PSA 10") == ["B"]
+        assert codes("Charizard # 4 PSA") == ["A", "C"]
+        assert codes("Charizard PSA 4/102") == ["A"]
+        assert codes("Charizard Base Set 2 PSA") == ["C"]
+        assert codes("Charizard PSA 9.8") == []
+        assert codes("Charizard PSA 9.5") == ["F"]
+        assert codes("Charizard PSA 9 or 10") == ["A", "B", "C", "E"]
+        assert codes("Charizard PSA 10 or CGC 10") == ["A", "B"]
+        assert codes("Charizard #102 PSA 10") == []
+        assert codes("DGN-004") == []
+
+
+def test_auto_grade_and_shopify_sku_cannot_impersonate_card_grade_and_barcode():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        for i, grade in enumerate(("AUTO 10 CARD 9", "AUTO 10", "10 / 9", "CARD 10 AUTO 9")):
+            db.add(InventoryItem(barcode=f"DGN-{i}", item_type="slab", game="Pokemon",
+                                 card_name="Charizard", card_number="004/102", grading_company="PSA",
+                                 grade=grade, shopify_sku=f"DgN-99999{i}"))
+        db.commit()
+        for query, expected in (("Charizard #4 PSA 10", ["DGN-3"]), ("Charizard #4 PSA 9", ["DGN-0"]),
+                                ("DGN-999990", []), ("DgN-999991", []), ("dgn-0", ["DGN-0"])):
+            assert [r.barcode for r in _search_inventory_items(db, query, limit=10)] == expected
+
+
+def test_base_set_card_numbers_and_large_numbers_before_grader():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        for name, set_name, number, grade in [
+            ("Charizard", "Base Set", "004/102", "9"), ("Charizard", "Base Set", "005/102", "10"),
+            ("Mewtwo", "Base Set", "10", "8"), ("Pikachu", "Jungle", "058/064", "9"),
+        ]:
+            db.add(InventoryItem(barcode="DGN-" + number, item_type="slab", game="Pokemon",
+                                 card_name=name, set_name=set_name, card_number=number,
+                                 grading_company="PSA", grade=grade))
+        db.commit()
+        for query, expected in [("Charizard Base Set 4", "004/102"), ("Charizard Base Set 4 PSA 9", "004/102"),
+                                ("Charizard Base Set 10 PSA", "005/102"), ("Mewtwo Base Set 10", "10"),
+                                ("Pikachu 58 PSA", "058/064"), ("Pikachu Jungle 58 PSA", "058/064")]:
+            assert [r.card_number for r in _search_inventory_items(db, query, limit=10)] == [expected], query
+
+
+def test_inventory_grade_formats_hyphenated_promos_and_sealed_titles():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        for code, name, number, grader, grade in [
+            ("A", "Pikachu", "025", "PSA", "10"), ("B", "Venusaur", "15/102", "PSA", "9"),
+            ("C", "Umbreon", "23", "BGS", "9.5"), ("D", "Monkey D. Luffy", "OP01-016", None, None),
+            ("E", "2023/24 Panini Prizm Hobby Box", None, None, None),
+            ("F", "Pokemon Collector Set 2", None, None, None),
+            ("G", "Pikachu", "025", "PSA", "AUTHENTIC AUTO 10")]:
+            db.add(InventoryItem(barcode=code, card_name=name, card_number=number, grading_company=grader,
+                                 grade=grade, game="Pokemon", item_type="slab" if grader else "sealed"))
+        db.commit()
+        for query, expected in [("Pikachu PSA 25", "AG"), ("Venusaur 15 PSA", "B"),
+                                ("Venusaur PSA 09", "B"), ("Pikachu PSA 10.00", "A"), ("Umbreon BGS 9.50", "C"),
+                                ("Luffy #OP01-016", "D"), ("Luffy card number OP01-016", "D"),
+                                ("2023/24 Prizm", "E"), ("Collector Set 2", "F"),
+                                ("PSA 9 or BGS 9.5 or PSA 10", "ABC"), ("9.5 BGS or 10 PSA", "AC")]:
+            assert sorted(r.barcode for r in _search_inventory_items(db, query, limit=10)) == list(expected), query

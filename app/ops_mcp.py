@@ -9,12 +9,14 @@ import json
 from math import isfinite
 import os
 import re
+import unicodedata
 from typing import Annotated, Any, Callable, Iterator
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import Field
-from sqlalchemy import or_, text
+from sqlalchemy import case, or_, text
 from sqlmodel import Session, func, select
 
 from .db import Session as DbSession
@@ -54,6 +56,7 @@ from .reporting import (
     load_paid_tiktok_orders,
     normalize_item,
     parse_line_items,
+    tiktok_order_is_paid,
 )
 
 
@@ -119,15 +122,22 @@ DEGEN_OPS_MCP_TOOL_NAMES = [
 EMPLOYEE_MCP_TOOL_NAMES = [
     "get_ops_agent_manifest",
     "get_ops_memory",
+    "get_price_lookup",
+]
+
+# Storewide revenue, top sellers, store valuation, market comps and open web
+# search are manager/admin information. Employees get item-level lookups only.
+# The product-sales tools belong here too: besides the matched product they
+# return every product sold in the window, ranked, with revenue.
+STOREWIDE_MCP_TOOL_NAMES = [
+    "get_tiktok_product_sales",
+    "get_shopify_product_sales",
     "get_inventory_snapshot",
     "get_channel_velocity",
     "get_sales_summary",
     "get_discord_sales_summary",
-    "get_tiktok_product_sales",
     "get_tiktok_top_products",
-    "get_shopify_product_sales",
     "get_shopify_top_products",
-    "get_price_lookup",
     "get_market_trend_lookup",
     "get_web_search",
 ]
@@ -135,6 +145,7 @@ EMPLOYEE_MCP_TOOL_NAMES = [
 MANAGER_MCP_TOOL_NAMES = _dedupe_tool_names(
     [
         *EMPLOYEE_MCP_TOOL_NAMES,
+        *STOREWIDE_MCP_TOOL_NAMES,
         *TIKTOK_MCP_TOOL_NAMES,
         "get_employee_clock_status",
         "get_employee_ops_status",
@@ -603,20 +614,118 @@ def _safe_json_strings(value: Any) -> list[str]:
     return [str(item).strip() for item in loaded if str(item).strip()]
 
 
+REPORTING_TZ = ZoneInfo("America/Los_Angeles")
+
+# Shorthand staff and buyers use for sealed products. Each alias also matches
+# itself, so a title that literally says "ETB" still matches.
+QUERY_TERM_ALIASES: dict[str, tuple[str, ...]] = {
+    "etb": ("elite trainer box",),
+    "bb": ("booster box",),
+    "spc": ("super premium collection",),
+    "upc": ("ultra premium collection",),
+}
+
+
+def _singular_term(term: str) -> str:
+    if len(term) > 4 and term.endswith("ies") and not term.endswith("eries"):
+        return term[:-3] + "y"
+    if len(term) > 4 and term.endswith(("xes", "ches", "shes", "sses", "zes")):
+        return term[:-2]
+    if len(term) > 3 and term.endswith("s") and not term.endswith(("ss", "us", "is")):
+        return term[:-1]
+    return term
+
+
+def _plain_words(value: str) -> list[str]:
+    # "Pokémon" should match "pokemon".
+    value = "".join(" " if unicodedata.category(c) == "Pd" or c == "\u2212" else c for c in str(value or ""))
+    folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return re.findall(r"[a-z0-9]+", folded.lower())
+
+
 def _query_terms(value: str) -> list[str]:
-    terms = re.findall(r"[a-z0-9]+", str(value or "").lower())
-    normalized = []
-    for term in terms:
-        if len(term) > 3 and term.endswith("s"):
-            term = term[:-1]
-        normalized.append(term)
-    return normalized
+    return [_singular_term(term) for term in _plain_words(value)]
+
+
+def _match_tokens(value: str) -> list[str]:
+    """Words compared whole. Numbers drop leading zeros, so "25" matches card 025/165."""
+    return [term.lstrip("0") or "0" if term.isdigit() else term for term in _query_terms(value)]
+
+
+def _query_term_groups(value: str) -> list[tuple[str, ...]]:
+    """One group per query word; a group matches when any alternative matches."""
+    groups = []
+    for raw in _plain_words(value):
+        stem = _singular_term(raw)
+        alternatives = (stem, raw, *QUERY_TERM_ALIASES.get(stem, ()))
+        groups.append(tuple(dict.fromkeys(alternatives)))
+    return groups
+
+
+def _alternative_matches(alternative: str, tokens: list[str], token_set: set[str]) -> bool:
+    words = _match_tokens(alternative)
+    if not words:
+        return False
+    if len(words) > 1:
+        # A phrase alias ("booster box") must appear as consecutive words.
+        return any(tokens[index:index + len(words)] == words for index in range(len(tokens) - len(words) + 1))
+    word = words[0]
+    if word in token_set:
+        return True
+    # Someone still typing ("chariz") may match the start of a longer word.
+    # Short words and numbers must match whole: "bb" is not "hobby", and
+    # "10" is not part of a cert number.
+    return word.isalpha() and len(word) >= 4 and any(token.startswith(word) for token in token_set)
+
+
+def _haystack_matches_groups(haystack: str, groups: list[tuple[str, ...]]) -> bool:
+    tokens = _match_tokens(haystack)
+    token_set = set(tokens)
+    return all(
+        any(_alternative_matches(alternative, tokens, token_set) for alternative in group)
+        for group in groups
+    )
+
+
+def _sql_prefilter_pattern(alternative: str) -> str:
+    """A loose LIKE pattern for the SQL pre-filter; the Python match decides."""
+    words = _plain_words(alternative)
+    longest = max(words, key=len) if words else alternative
+    if longest.isdigit():
+        longest = longest.lstrip("0") or "0"
+    # SQL can't fold accents, so let "e" stand for any letter: "pokemon" must
+    # still reach rows that say "Pokémon".
+    return "%" + longest.replace("e", "_") + "%"
+
+
+def _pacific_window_start(days: int, *, now: datetime | None = None) -> datetime:
+    """Start of a calendar window in shop time: days=1 means since Pacific midnight today."""
+    current = (now or datetime.now(timezone.utc)).astimezone(REPORTING_TZ)
+    midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    return (midnight - timedelta(days=max(1, int(days)) - 1)).astimezone(timezone.utc)
+
+
+def _created_at_utc(value: Any) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _paid_tiktok_orders_since(session: Any, start: datetime, days: int) -> list[Any]:
+    """Paid TikTok orders created at or after ``start``.
+
+    load_paid_tiktok_orders counts back whole 24-hour days. A Pacific calendar
+    window can be an hour longer (the day clocks fall back), so load one extra
+    day and cut at the window start, the same boundary the other channels use.
+    """
+    orders = load_paid_tiktok_orders(session, days=max(1, int(days)) + 1)
+    return [order for order in orders if (_created_at_utc(order.created_at) or start) >= start]
 
 
 def _match_product_query(product_query: str, item: dict[str, Any]) -> bool:
     raw_query = str(product_query or "").strip()
-    terms = _query_terms(product_query)
-    if not terms:
+    groups = _query_term_groups(product_query)
+    if not groups:
         return False
     exact_id_values = {
         str(item.get(key) or "")
@@ -625,49 +734,182 @@ def _match_product_query(product_query: str, item: dict[str, Any]) -> bool:
     }
     if raw_query.isdigit() and len(raw_query) >= 8 and raw_query in exact_id_values:
         return True
-    haystack = " ".join(str(item.get(key) or "") for key in ("title", "seller_sku", "sku_name")).lower()
-    haystack_terms = set(_query_terms(haystack))
-    return all(term in haystack_terms or term in haystack for term in terms)
+    haystack = " ".join(str(item.get(key) or "") for key in ("title", "seller_sku", "sku_name"))
+    return _haystack_matches_groups(haystack, groups)
 
 
 def _text_matches_query(query: str, *values: Any) -> bool:
-    terms = _query_terms(query)
-    if not terms:
+    groups = _query_term_groups(query)
+    if not groups:
         return True
-    haystack = " ".join(str(value or "") for value in values).lower()
-    haystack_terms = set(_query_terms(haystack))
-    return all(term in haystack_terms or term in haystack for term in terms)
+    return _haystack_matches_groups(" ".join(str(value or "") for value in values), groups)
 
 
 def _inventory_query_text(item: InventoryItem) -> str:
+    # Barcodes, UPCs and cert numbers are matched exactly (see
+    # INVENTORY_EXACT_ID_COLUMNS), never word by word: "151" must not find a
+    # barcode ending in 151, and "PSA 10" must not find a cert containing 10.
     return " ".join(
-        str(value or "")
-        for value in (
-            item.barcode,
-            item.item_type,
-            item.game,
-            item.card_name,
-            item.set_name,
-            item.set_code,
-            item.card_number,
-            item.variant,
-            item.sealed_product_kind,
-            item.upc,
-            item.condition,
-            item.grading_company,
-            item.grade,
-            item.cert_number,
-        )
+        str(getattr(item, column, None) or "") for column in INVENTORY_SEARCH_COLUMNS
     )
 
 
-def _inventory_item_matches_query(item: InventoryItem, query: str) -> bool:
-    terms = _query_terms(query)
-    if not terms:
+_GRADER = r"(?:psa|cgc|bgs|sgc)"
+_GRADE = r"0*(?:10(?:\.0+)?|[0-9](?:\.\d+)?)(?!\.\d)"
+_GRADE_QUERY = re.compile(rf"\b({_GRADER})\s*({_GRADE})\b", re.I)
+_REVERSED_GRADE = re.compile(rf"(?<![\w.])({_GRADE})\s*({_GRADER})\b", re.I)
+_NEXT_GRADE = re.compile(rf"\s+or\s+(?:({_GRADER})\s*({_GRADE})|({_GRADE})(?:\s*({_GRADER}))?)\b", re.I)
+_CARD_NUMBER = re.compile(
+    r"(?:#\s*|\bcard\s+(?:number|no\.?)\s+)([a-z]*\d+[a-z]*(?:-[a-z]*\d+[a-z]*)*(?:\s*/\s*[a-z]*\d+)?)\b"
+    r"|\b(?![12]\d{3}/\d{2,4}\b)([a-z]*\d+[a-z]*\s*/\s*[a-z]*\d+)\b", re.I)
+_NUMBERED_SET = re.compile(r"\bbase\s+set\s+(2)\b", re.I)
+_SET_CARD = re.compile(r"(\bbase\s+set)\s+(\d+)\b(?!\.\d)", re.I)
+_LARGE_CARD = re.compile(rf"\b({_GRADER})\s+(\d{{2,}})\b(?!\.\d)|(?<![\w.])(\d{{2,}})\s+({_GRADER})\b(?!\s+{_GRADE}\b)", re.I)
+
+
+def _grade_number(value):
+    integer, _, fraction = value.partition(".")
+    return (integer.lstrip("0") or "0") + ("." + fraction.rstrip("0")).rstrip(".")
+
+
+def _ascii_dashes(text):
+    return "".join("-" if unicodedata.category(c) == "Pd" or c == "\u2212" else c for c in text)
+
+
+def _card_parts(value):
+    return tuple(re.sub(r"(?<!\d)0+(?=\d)", "", part.strip().lower())
+                 for part in _ascii_dashes(value or "").split("/"))
+
+
+def _inventory_search_terms(query: str):
+    # Extract hyphenated identifiers before splitting grade separators.
+    text = _ascii_dashes(query)
+    numbers = [_card_parts(m[1] or m[2]) for m in _CARD_NUMBER.finditer(text)]
+    text = _CARD_NUMBER.sub(" ", text).replace("-", " ")
+    sets = _NUMBERED_SET.findall(text)
+    text = _NUMBERED_SET.sub("base ", text)
+
+    def reserve_number(match):
+        label, number = (match[1], match[2]) if match[1] else (match[4], match[3])
+        if match.re is _LARGE_CARD and (len(number.lstrip("0")) < 2 or number.lstrip("0") == "10"):
+            return match[0]
+        numbers.append(_card_parts(number))
+        return " " + label + " "
+
+    if _GRADE_QUERY.search(text) or not _REVERSED_GRADE.search(text):
+        text = _SET_CARD.sub(reserve_number, text)
+    text = _LARGE_CARD.sub(reserve_number, text)
+    grades = []
+    match = _GRADE_QUERY.search(text) or _REVERSED_GRADE.search(text)
+    if match:
+        company, grade = match.groups() if match.re is _GRADE_QUERY else match.groups()[::-1]
+        grades.append((company.lower(), _grade_number(grade)))
+        end = match.end()
+        while alternative := _NEXT_GRADE.match(text, end):
+            company = alternative[1] or alternative[4] or company
+            grades.append((company.lower(), _grade_number(alternative[2] or alternative[3])))
+            end = alternative.end()
+        text = text[:match.start()] + " " + text[end:]
+    return _query_term_groups(text), grades, numbers, sets
+
+
+def _primary_card_grade(value):
+    # A labelled card grade takes precedence over a separate autograph grade.
+    text = str(value or "").strip()
+    labelled = re.findall(rf"\bcard(?:\s+grade)?[\s:=]+({_GRADE})\b", text, re.I)
+    if labelled:
+        return labelled[0] if len(labelled) == 1 else None
+    # Accept numeric subgrades in parentheses, but fail closed on other ambiguous grades.
+    text = re.sub(r"\s*\([\d./,\s]+\)$", "", text)
+    if re.search(r"\bauto(?:graph)?\b", text, re.I):
+        return None
+    values = re.findall(rf"\b{_GRADE}\b", text)
+    return values[0] if len(values) == 1 else None
+
+
+def _matches_inventory_terms(item, groups, grades, numbers, sets):
+    if grades:
+        # Only the primary grade counts. Subgrades and auto grades are separate.
+        primary = _primary_card_grade(item.grade)
+        company = (item.grading_company or "").strip().lower()
+        if not primary or (company, _grade_number(primary)) not in grades:
+            return False
+    if numbers:
+        actual = _card_parts(item.card_number)
+        if any(actual[:len(number)] != number for number in numbers):
+            return False
+    if any(not re.search(rf"\bset\s+{number}\b", item.set_name or "", re.I) for number in sets):
         return False
-    haystack = _inventory_query_text(item).lower()
-    haystack_terms = set(_query_terms(haystack))
-    return all(term in haystack_terms or term in haystack for term in terms)
+    return bool(groups or grades or numbers or sets) and _haystack_matches_groups(_inventory_query_text(item), groups)
+
+
+def _inventory_item_matches_query(item: InventoryItem, query: str) -> bool:
+    return _matches_inventory_terms(item, *_inventory_search_terms(query))
+
+
+INVENTORY_SEARCH_COLUMNS = (
+    "item_type", "game", "card_name", "set_name", "set_code", "card_number", "variant",
+    "sealed_product_kind", "condition", "grading_company", "grade",
+)
+INVENTORY_EXACT_ID_COLUMNS = ("barcode", "upc", "cert_number", "shopify_sku")
+INVENTORY_STATUS_RANK = {"in_stock": 0, "listed": 1, "held": 2}
+
+
+def _search_inventory_items(session: Any, query: str, *, limit: int, include_sold: bool = True) -> list[InventoryItem]:
+    """Match the whole catalog in SQL, so older stock is never outside a recency window."""
+    clean = str(query or "").strip()
+    groups, grades, numbers, sets = _inventory_search_terms(clean)
+    if not (groups or grades or numbers or sets):
+        return []
+    base = select(InventoryItem).where(InventoryItem.archived_at == None)  # noqa: E711
+    if not include_sold:
+        base = base.where(InventoryItem.status.in_(("in_stock", "listed")), InventoryItem.quantity > 0)
+    # Sellable stock first, then most recently changed. Postgres sorts NULLs
+    # first on DESC and SQLite last, so say where never-edited rows go.
+    status_rank = case(INVENTORY_STATUS_RANK, value=InventoryItem.status, else_=len(INVENTORY_STATUS_RANK))
+    ordering = (case((InventoryItem.quantity > 0, 0), else_=1), status_rank, InventoryItem.updated_at.desc().nullslast(), InventoryItem.created_at.desc(),
+                InventoryItem.id.desc())
+    # Degen barcodes are stored uppercase. Keep the indexed columns bare.
+    keys = {clean, clean.upper(), clean.lower()}
+    barcode = re.fullmatch(r"DGN-[\w-]+", clean, re.I)
+    identifiers = ("barcode",) if barcode else INVENTORY_EXACT_ID_COLUMNS
+    exact_filters = [getattr(InventoryItem, column).in_(keys) for column in identifiers]
+    exact = session.exec(base.where(or_(*exact_filters)).order_by(*ordering).limit(limit)).all()
+    if exact:
+        return list(exact)
+    # Legacy mixed-case identifiers still require a case-insensitive fallback.
+    if not clean.isdigit() and not re.search(r"\s", clean):
+        folded = [func.lower(getattr(InventoryItem, col)) == clean.lower() for col in identifiers]
+        exact = session.exec(base.where(or_(*folded)).order_by(*ordering).limit(limit)).all()
+        if exact:
+            return list(exact)
+    if barcode:
+        return []  # An unavailable barcode must never fall through to a name search.
+    statement = base
+    if grades:
+        statement = statement.where(func.lower(func.trim(InventoryItem.grading_company)).in_(
+            {company for company, _ in grades}))
+    if numbers:
+        statement = statement.where(InventoryItem.card_number.is_not(None))
+    if sets:
+        statement = statement.where(InventoryItem.set_name.is_not(None))
+    columns = [getattr(InventoryItem, column) for column in INVENTORY_SEARCH_COLUMNS if hasattr(InventoryItem, column)]
+    for group in groups:
+        statement = statement.where(or_(*[
+            column.ilike(_sql_prefilter_pattern(alternative)) for alternative in group for column in columns
+        ]))
+    # The loose SQL filter can admit arbitrarily many false positives.
+    matches = []
+    candidates = session.exec(statement.order_by(*ordering).execution_options(yield_per=200))
+    try:
+        for item in candidates:
+            if _matches_inventory_terms(item, groups, grades, numbers, sets):
+                matches.append(item)
+                if len(matches) >= limit:
+                    break
+    finally:
+        candidates.close()
+    return matches
 
 
 def _inventory_effective_price(item: InventoryItem) -> tuple[float | None, str]:
@@ -932,7 +1174,10 @@ def _aggregate_external_product_rows(rows: list[Any], *, channel: str, product_q
     paid_orders_scanned = 0
 
     for order in rows:
-        if not _external_order_is_paid(order):
+        # TikTok usually carries its paid state in order_status with a blank
+        # financial_status, so it must use the TikTok reporting rule.
+        is_paid = tiktok_order_is_paid(order) if channel == "tiktok" else _external_order_is_paid(order)
+        if not is_paid:
             continue
         paid_orders_scanned += 1
         order_id = _external_order_id(order, channel=channel)
@@ -1434,7 +1679,7 @@ class DegenOpsMcpHarness:
 
     def get_sales_summary(self, days: int = 7) -> dict[str, Any]:
         safe_days = _bounded_days(days, default=7)
-        start = datetime.now(timezone.utc) - timedelta(days=safe_days)
+        start = _pacific_window_start(safe_days)
         non_operating = {
             "loan_draw",
             "loan_repayment",
@@ -1445,7 +1690,7 @@ class DegenOpsMcpHarness:
             "transfers",
         }
         with self._session() as session:
-            tiktok_rows = load_paid_tiktok_orders(session, days=safe_days)
+            tiktok_rows = _paid_tiktok_orders_since(session, start, safe_days)
             shopify_rows = [
                 row
                 for row in get_shopify_reporting_rows(session, start=start)
@@ -1504,11 +1749,15 @@ class DegenOpsMcpHarness:
         product_query: str = "",
         days: int = 7,
         limit: int = 25,
+        *,
+        audience_scope: str = "employee",
     ) -> dict[str, Any]:
+        # Raw deal text can name customers, so only owner scope sees it.
+        include_raw_text = _normalize_scope(audience_scope) == "owner"
         safe_days = _bounded_days(days, default=7)
         safe_limit = _bounded_limit(limit, default=25, maximum=100)
         query = str(product_query or "").strip()
-        start = datetime.now(timezone.utc) - timedelta(days=safe_days)
+        start = _pacific_window_start(safe_days)
         non_operating = {
             "loan_draw",
             "loan_repayment",
@@ -1557,18 +1806,18 @@ class DegenOpsMcpHarness:
             category_row["sales"] += 1
             category_row["revenue"] = _money(category_row["revenue"] + revenue)
             if len(matches) < safe_limit:
-                matches.append(
-                    {
-                        "discord_message_id": getattr(row, "discord_message_id", ""),
-                        "created_at": _iso(getattr(row, "created_at", None)),
-                        "channel": channel,
-                        "category": category,
-                        "revenue": revenue,
-                        "payment_method": getattr(row, "payment_method", "") or "",
-                        "items": item_names[:10],
-                        "content_preview": str(getattr(row, "content", "") or "")[:240],
-                    }
-                )
+                match = {
+                    "created_at": _iso(getattr(row, "created_at", None)),
+                    "channel": channel,
+                    "category": category,
+                    "revenue": revenue,
+                    "payment_method": getattr(row, "payment_method", "") or "",
+                    "items": item_names[:10],
+                }
+                if include_raw_text:
+                    match["discord_message_id"] = getattr(row, "discord_message_id", "")
+                    match["content_preview"] = str(getattr(row, "content", "") or "")[:240]
+                matches.append(match)
         channels = sorted(channel_totals.values(), key=lambda row: row["revenue"], reverse=True)
         categories = sorted(category_totals.values(), key=lambda row: row["revenue"], reverse=True)
         for row in channels:
@@ -1814,8 +2063,9 @@ class DegenOpsMcpHarness:
     def get_tiktok_top_products(self, days: int = 7, limit: int = 10, sort_by: str = "quantity") -> dict[str, Any]:
         safe_days = _bounded_days(days, default=7)
         safe_limit = _bounded_limit(limit, default=10, maximum=100)
+        window_start = _pacific_window_start(safe_days)
         with self._session() as session:
-            orders = load_paid_tiktok_orders(session, days=safe_days)
+            orders = _paid_tiktok_orders_since(session, window_start, safe_days)
         aggregate = _aggregate_external_product_rows(orders, channel="tiktok")
         products = _sort_product_rows(aggregate["products"], sort_by)[:safe_limit]
         data_gaps = [] if products else [f"No paid TikTok line items found in the last {safe_days} day(s)."]
@@ -1851,8 +2101,9 @@ class DegenOpsMcpHarness:
         total_quantity = 0
         total_revenue = 0.0
 
+        window_start = _pacific_window_start(safe_days)
         with self._session() as session:
-            orders = load_paid_tiktok_orders(session, days=safe_days)
+            orders = _paid_tiktok_orders_since(session, window_start, safe_days)
 
         for order in orders:
             order_id = str(order.tiktok_order_id or order.order_number or order.id or "")
@@ -1945,7 +2196,7 @@ class DegenOpsMcpHarness:
         safe_days = _bounded_days(days, default=7)
         safe_limit = _bounded_limit(limit, default=25, maximum=100)
         query = str(product_query or "").strip()
-        start = datetime.now(timezone.utc) - timedelta(days=safe_days)
+        start = _pacific_window_start(safe_days)
         with self._session() as session:
             rows = session.exec(
                 select(ShopifyOrder)
@@ -1989,7 +2240,7 @@ class DegenOpsMcpHarness:
     def get_shopify_top_products(self, days: int = 7, limit: int = 10, sort_by: str = "quantity") -> dict[str, Any]:
         safe_days = _bounded_days(days, default=7)
         safe_limit = _bounded_limit(limit, default=10, maximum=100)
-        start = datetime.now(timezone.utc) - timedelta(days=safe_days)
+        start = _pacific_window_start(safe_days)
         with self._session() as session:
             rows = session.exec(
                 select(ShopifyOrder)
@@ -2032,62 +2283,99 @@ class DegenOpsMcpHarness:
         safe_days = _bounded_days(days, default=30)
         safe_limit = _bounded_limit(limit, default=10, maximum=50)
         clean_query = str(query or "").strip()
+        normalized_scope = _normalize_scope(audience_scope)
+        # Employees get the store's own sticker data for sellable stock only:
+        # no market comps, no sales-derived prices and no sold items.
+        employee_view = normalized_scope == "employee"
         inventory_matches: list[dict[str, Any]] = []
 
         with self._session() as session:
-            inventory_rows = session.exec(
-                select(InventoryItem)
-                .where(InventoryItem.archived_at == None)  # noqa: E711
-                .order_by(InventoryItem.updated_at.desc().nullslast(), InventoryItem.created_at.desc())
-                .limit(500)
-            ).all()
-            matched_items = [item for item in inventory_rows if _inventory_item_matches_query(item, clean_query)]
-            for item in matched_items[:safe_limit]:
+            matched_items = _search_inventory_items(
+                session, clean_query, limit=safe_limit, include_sold=not employee_view
+            )
+            for item in matched_items:
                 effective, source = _inventory_effective_price(item)
-                latest_history = session.exec(
-                    select(PriceHistory)
-                    .where(PriceHistory.item_id == item.id)
-                    .order_by(PriceHistory.fetched_at.desc())
-                    .limit(1)
-                ).first()
-                inventory_matches.append(
-                    {
-                        "item_id": item.id,
-                        "barcode": item.barcode,
-                        "item_type": item.item_type,
-                        "game": item.game,
-                        "name": item.card_name,
-                        "set_name": item.set_name,
-                        "card_number": item.card_number,
-                        "variant": item.variant,
-                        "condition": item.condition,
-                        "quantity": item.quantity,
-                        "status": item.status,
-                        "effective_price": effective,
-                        "effective_price_source": source,
-                        "list_price": _money(item.list_price) if item.list_price is not None else None,
-                        "auto_price": _money(item.auto_price) if item.auto_price is not None else None,
-                        "cost_basis": _money(item.cost_basis) if item.cost_basis is not None else None,
-                        "last_priced_at": _iso(item.last_priced_at),
-                        "latest_price_history": (
-                            {
-                                "source": latest_history.source,
-                                "market_price": _money(latest_history.market_price),
-                                "low_price": _money(latest_history.low_price),
-                                "high_price": _money(latest_history.high_price),
-                                "fetched_at": _iso(latest_history.fetched_at),
-                            }
-                            if latest_history
-                            else None
-                        ),
-                        "evidence_url": f"/inventory/{item.id}" if item.id else "/inventory",
-                    }
-                )
+                row = {
+                    "item_id": item.id,
+                    "barcode": item.barcode,
+                    "item_type": item.item_type,
+                    "game": item.game,
+                    "name": item.card_name,
+                    "set_name": item.set_name,
+                    "card_number": item.card_number,
+                    "variant": item.variant,
+                    "condition": item.condition,
+                    "quantity": item.quantity,
+                    "status": item.status,
+                    "location": item.location,
+                    "effective_price": effective,
+                    "effective_price_source": source,
+                    "list_price": _money(item.list_price) if item.list_price is not None else None,
+                    "auto_price": _money(item.auto_price) if item.auto_price is not None else None,
+                    "cost_basis": _money(item.cost_basis) if item.cost_basis is not None else None,
+                    "last_priced_at": _iso(item.last_priced_at),
+                    "evidence_url": f"/inventory/{item.id}" if item.id else "/inventory",
+                }
+                if employee_view:
+                    # One price to quote: the sticker. The automatic price is a
+                    # market suggestion and only confuses the counter.
+                    row.pop("list_price")
+                    row.pop("auto_price")
+                else:
+                    latest_history = session.exec(
+                        select(PriceHistory)
+                        .where(PriceHistory.item_id == item.id)
+                        .order_by(PriceHistory.fetched_at.desc())
+                        .limit(1)
+                    ).first()
+                    row["latest_price_history"] = (
+                        {
+                            "source": latest_history.source,
+                            "market_price": _money(latest_history.market_price),
+                            "low_price": _money(latest_history.low_price),
+                            "high_price": _money(latest_history.high_price),
+                            "fetched_at": _iso(latest_history.fetched_at),
+                        }
+                        if latest_history
+                        else None
+                    )
+                inventory_matches.append(row)
 
         inventory_matches, redactions = _redact_inventory_price_matches_for_scope(
             inventory_matches,
             audience_scope=audience_scope,
         )
+        evidence = [{"source": "inventory_items", "url": "/inventory", "search": "full catalog"}]
+
+        if employee_view:
+            data_gaps = []
+            if not clean_query:
+                data_gaps.append("Missing query; ask for the barcode or the product name.")
+            elif not inventory_matches:
+                data_gaps.append(
+                    f"No sellable stock matched {clean_query!r}. Ask for the barcode, or check with the counter lead."
+                )
+            elif len(inventory_matches) > 1:
+                data_gaps.append("Several items matched; confirm the exact item (barcode, set, condition) before quoting.")
+            response = {
+                "summary": {
+                    "query": clean_query,
+                    "inventory_match_count": len(inventory_matches),
+                    "price_rule": (
+                        "Quote effective_price only for one confirmed item. effective_price_source says whether it "
+                        "is the sticker (list_price) or the automatic price; never estimate a price."
+                    ),
+                },
+                "inventory_matches": inventory_matches,
+                "range": {"days": safe_days, "limit": safe_limit},
+                "data_gaps": data_gaps,
+                "evidence": evidence,
+                "read_only": True,
+            }
+            if redactions:
+                response["redactions"] = redactions
+            return response
+
         recent_sales = self.get_tiktok_product_sales(product_query=clean_query, days=safe_days, limit=safe_limit)
         sale_summary = recent_sales.get("summary") or {}
         recent_avg_sale_price = None
@@ -2099,15 +2387,16 @@ class DegenOpsMcpHarness:
         shopify_summary = recent_shopify_sales.get("summary") or {}
         shopify_quantity = _safe_int(shopify_summary.get("matched_quantity"), 0)
         shopify_revenue = _money(shopify_summary.get("matched_revenue"))
-        recent_discord_sales = self.get_discord_sales_summary(product_query=clean_query, days=safe_days, limit=safe_limit)
+        recent_discord_sales = self.get_discord_sales_summary(
+            product_query=clean_query, days=safe_days, limit=safe_limit, audience_scope=normalized_scope
+        )
         discord_summary = recent_discord_sales.get("summary") or {}
-        discord_quantity = _safe_int(discord_summary.get("matched_sales"), 0)
-        discord_revenue = _money(discord_summary.get("matched_revenue"))
+        # Unit prices come only from line items with real quantities. A Discord
+        # deal is a total for the whole deal ("10 packs for $60"), not a unit price.
         recent_channel_prices = []
         for channel, quantity, revenue in (
             ("tiktok", matched_quantity, matched_revenue),
             ("shopify", shopify_quantity, shopify_revenue),
-            ("discord", discord_quantity, discord_revenue),
         ):
             if quantity <= 0:
                 continue
@@ -2138,7 +2427,7 @@ class DegenOpsMcpHarness:
         if clean_query and not inventory_matches:
             data_gaps.append(f"No stored inventory price matched query={clean_query!r}.")
         if cross_channel_quantity == 0:
-            data_gaps.append(f"No recent cross-channel sale price matched query={clean_query!r}.")
+            data_gaps.append(f"No recent TikTok or Shopify unit sale matched query={clean_query!r}.")
         if matched_quantity == 0:
             data_gaps.append(f"No recent TikTok sale price matched query={clean_query!r}.")
         if not clean_query:
@@ -2156,6 +2445,9 @@ class DegenOpsMcpHarness:
                 "recent_cross_channel_avg_sale_price": recent_cross_channel_avg_sale_price,
                 "recent_cross_channel_quantity": cross_channel_quantity,
                 "recent_cross_channel_revenue": cross_channel_revenue,
+                "discord_deal_count": _safe_int(discord_summary.get("matched_sales"), 0),
+                "discord_deal_revenue": _money(discord_summary.get("matched_revenue")),
+                "discord_note": "Discord figures are whole-deal totals, not unit prices; excluded from averages.",
             },
             "inventory_matches": inventory_matches,
             "recent_tiktok_sales": recent_sales,
@@ -2165,7 +2457,7 @@ class DegenOpsMcpHarness:
             "range": {"days": safe_days, "limit": safe_limit},
             "data_gaps": data_gaps,
             "evidence": [
-                {"source": "inventory_items", "url": "/inventory", "rows_scanned_limit": 500},
+                *evidence,
                 {"source": "price_history", "url": "/inventory"},
                 {"source": "tiktok_orders.line_items", "url": "/tiktok/orders"},
                 {"source": "shopify_orders.line_items", "url": "/shopify/orders"},
@@ -2195,8 +2487,7 @@ class DegenOpsMcpHarness:
                 .where(TikTokOrder.created_at < end)
             ).all()
         for order in rows:
-            status = str(order.financial_status or order.order_status or "").strip().lower()
-            if status not in {"paid", "completed", "awaiting_shipment", "awaiting_collection", "delivered"}:
+            if not tiktok_order_is_paid(order):
                 continue
             order_id = str(order.tiktok_order_id or order.order_number or order.id or "")
             for raw_item in parse_line_items(order):
@@ -2271,18 +2562,12 @@ class DegenOpsMcpHarness:
                 " ".join(item_names + items_in + items_out),
             ):
                 discord_matches.append(row)
-        discord_quantity = len(discord_matches)
-        discord_revenue = _money(sum(_money(getattr(row, "money_in", 0.0)) for row in discord_matches))
-        if discord_quantity > 0:
-            windows["discord"] = {
-                "start": _iso(start),
-                "end": _iso(end),
-                "quantity": discord_quantity,
-                "revenue": discord_revenue,
-                "avg_price": _money(discord_revenue / discord_quantity),
-                "order_count": discord_quantity,
-                "line_items": discord_quantity,
-            }
+        # Discord deals are whole-deal totals without unit quantities, so they are
+        # reported separately and never mixed into unit-price trends.
+        discord_deals = {
+            "deal_count": len(discord_matches),
+            "deal_revenue": _money(sum(_money(getattr(row, "money_in", 0.0)) for row in discord_matches)),
+        }
         total_quantity = sum(_safe_int(row.get("quantity"), 0) for row in windows.values())
         total_revenue = _money(sum(_money(row.get("revenue")) for row in windows.values()))
         return {
@@ -2295,6 +2580,7 @@ class DegenOpsMcpHarness:
             "line_items": sum(_safe_int(row.get("line_items"), 0) for row in windows.values()),
             "channels": list(windows.keys()),
             "channel_windows": windows,
+            "discord_deals": discord_deals,
         }
 
     def get_market_trend_lookup(self, query: str, days: int = 7, limit: int = 10) -> dict[str, Any]:
@@ -2320,21 +2606,16 @@ class DegenOpsMcpHarness:
 
         price_history_points: list[dict[str, Any]] = []
         with self._session() as session:
-            inventory_rows = session.exec(
-                select(InventoryItem)
-                .where(InventoryItem.archived_at == None)  # noqa: E711
-                .order_by(InventoryItem.updated_at.desc().nullslast(), InventoryItem.created_at.desc())
-                .limit(500)
-            ).all()
-            matched_items = [item for item in inventory_rows if _inventory_item_matches_query(item, clean_query)]
+            matched_items = _search_inventory_items(session, clean_query, limit=50)
             matched_item_ids = [item.id for item in matched_items if item.id is not None]
             if matched_item_ids:
-                history_rows = session.exec(
+                # Keep the newest points, then put them back in time order.
+                history_rows = list(reversed(session.exec(
                     select(PriceHistory)
                     .where(PriceHistory.item_id.in_(matched_item_ids))
-                    .order_by(PriceHistory.fetched_at.asc())
+                    .order_by(PriceHistory.fetched_at.desc())
                     .limit(250)
-                ).all()
+                ).all()))
                 for row in history_rows:
                     price = _money(row.market_price)
                     if price <= 0:
@@ -2669,7 +2950,9 @@ def register_degen_ops_tools(
     if should_register("get_discord_sales_summary"):
         @mcp.tool(description="Read-only Discord/show sales summary filtered by product keyword, category, or channel text.")
         def get_discord_sales_summary(product_query: str = "", days: HistoryDays = 7, limit: int = 25) -> dict[str, Any]:
-            return ops.get_discord_sales_summary(product_query=product_query, days=days, limit=limit)
+            return ops.get_discord_sales_summary(
+                product_query=product_query, days=days, limit=limit, audience_scope=normalized_scope
+            )
 
     if should_register("get_loan_and_payback_snapshot"):
         @mcp.tool(description="Read-only loan proceeds, owner payback, and payout timing evidence.")

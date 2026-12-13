@@ -11,6 +11,9 @@ from app.ops_chat import (
     tool_schemas_for_scope,
 )
 from app.ops_mcp import DEGEN_OPS_SCOPE_TOOL_NAMES, TIKTOK_MCP_TOOL_NAMES
+from datetime import datetime, timezone
+
+import pytest
 
 
 class FakeHarness:
@@ -55,7 +58,8 @@ class FakeHarness:
     def get_sales_summary(self, days=7):
         return {"summary": {"total_revenue": 220.0}, "range": {"days": days}, "read_only": True}
 
-    def get_discord_sales_summary(self, product_query="", days=7, limit=25):
+    def get_discord_sales_summary(self, product_query="", days=7, limit=25, *, audience_scope="employee"):
+        self.discord_audience_scope = audience_scope
         return {
             "summary": {"matched_sales": 2, "matched_revenue": 100.0},
             "filters": {"product_query": product_query, "days": days, "limit": limit},
@@ -218,23 +222,20 @@ def test_chat_tool_schemas_follow_employee_scope():
     schemas = tool_schemas_for_scope("employee")
     names = {schema["function"]["name"] for schema in schemas}
 
+    # Employees get the sticker-price lookup only. Storewide revenue, top
+    # sellers (including the ranked list the product-sales tools return),
+    # inventory valuation, comps and web search are manager/admin only.
     assert names == {
         "get_ops_agent_manifest",
         "get_ops_memory",
-        "get_inventory_snapshot",
-        "get_channel_velocity",
-        "get_sales_summary",
-        "get_discord_sales_summary",
-        "get_tiktok_product_sales",
-        "get_tiktok_top_products",
-        "get_shopify_product_sales",
-        "get_shopify_top_products",
         "get_price_lookup",
-        "get_market_trend_lookup",
-        "get_web_search",
     }
+    assert "get_tiktok_product_sales" not in names
+    assert "get_shopify_product_sales" not in names
     assert "get_cash_snapshot" not in names
     assert "evaluate_inventory_buy" not in names
+    assert "get_sales_summary" not in names
+    assert "get_web_search" not in names
 
 
 def test_chat_system_prompt_names_partner_cash_redaction():
@@ -314,7 +315,9 @@ def test_chat_role_scopes_are_hierarchical_for_employee_manager_owner():
 
     assert employee.issubset(manager)
     assert manager.issubset(owner)
-    assert {"get_price_lookup", "get_market_trend_lookup"}.issubset(employee)
+    assert "get_price_lookup" in employee
+    assert "get_market_trend_lookup" in manager
+    assert "get_market_trend_lookup" not in employee
     assert set(TIKTOK_MCP_TOOL_NAMES).issubset(manager)
 
 
@@ -437,10 +440,12 @@ def test_chat_runner_dispatches_scoped_ops_memory_lookup():
 
 
 def test_chat_runner_dispatches_discord_sales_summary():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    harness = FakeHarness()
+    runner = DegenOpsChatToolRunner(scope="manager", harness=harness)
 
     result = runner.call_tool("get_discord_sales_summary", {"product_query": "151 packs", "days": 7, "limit": 5})
 
+    assert harness.discord_audience_scope == "manager"
     assert result["summary"] == {"matched_sales": 2, "matched_revenue": 100.0}
     assert result["filters"] == {"product_query": "151 packs", "days": 7, "limit": 5}
     assert result["read_only"] is True
@@ -470,7 +475,7 @@ def test_chat_runner_dispatches_owner_employee_ops_status():
 
 
 def test_chat_runner_dispatches_sales_summary():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_sales_summary", {"days": 7})
 
@@ -489,7 +494,7 @@ def test_chat_runner_dispatches_tiktok_orders_with_filters():
 
 
 def test_chat_runner_dispatches_tiktok_product_sales():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_tiktok_product_sales", {"product_query": "151 packs", "days": 7, "limit": 10})
 
@@ -499,7 +504,7 @@ def test_chat_runner_dispatches_tiktok_product_sales():
 
 
 def test_chat_runner_dispatches_tiktok_top_products():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_tiktok_top_products", {"days": 7, "limit": 5, "sort_by": "quantity"})
 
@@ -509,7 +514,7 @@ def test_chat_runner_dispatches_tiktok_top_products():
 
 
 def test_chat_runner_dispatches_shopify_product_sales():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_shopify_product_sales", {"product_query": "151 pack", "days": 7, "limit": 5})
 
@@ -519,7 +524,7 @@ def test_chat_runner_dispatches_shopify_product_sales():
 
 
 def test_chat_runner_dispatches_shopify_top_products():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_shopify_top_products", {"days": 7, "limit": 5, "sort_by": "revenue"})
 
@@ -539,7 +544,7 @@ def test_chat_runner_dispatches_price_lookup():
 
 
 def test_chat_runner_dispatches_market_trend_lookup():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_market_trend_lookup", {"query": "151 packs", "days": 7, "limit": 5})
 
@@ -549,7 +554,7 @@ def test_chat_runner_dispatches_market_trend_lookup():
 
 
 def test_chat_runner_dispatches_web_search():
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     result = runner.call_tool("get_web_search", {"query": "pokemon 151 booster pack market price", "limit": 3})
 
@@ -591,7 +596,7 @@ def test_run_chat_turn_returns_tool_error_for_invalid_json_arguments():
             _final_response("The tool arguments were invalid, so I cannot use that result."),
         ]
     )
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     _, history = run_chat_turn(
         client=client,
@@ -611,7 +616,7 @@ def test_run_chat_turn_returns_tool_error_for_non_object_json_arguments():
             _final_response("The tool arguments were invalid, so I cannot use that result."),
         ]
     )
-    runner = DegenOpsChatToolRunner(scope="employee", harness=FakeHarness())
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FakeHarness())
 
     _, history = run_chat_turn(
         client=client,
@@ -650,19 +655,9 @@ def test_preflight_report_lists_scope_tools_without_model_call():
     assert report["api_key_configured"] is True
     assert report["read_check"] == "skipped"
     assert report["tools"] == [
-        "get_channel_velocity",
-        "get_discord_sales_summary",
-        "get_inventory_snapshot",
-        "get_market_trend_lookup",
         "get_ops_agent_manifest",
         "get_ops_memory",
         "get_price_lookup",
-        "get_sales_summary",
-        "get_shopify_product_sales",
-        "get_shopify_top_products",
-        "get_tiktok_product_sales",
-        "get_tiktok_top_products",
-        "get_web_search",
     ]
 
 
@@ -728,11 +723,11 @@ def test_chat_script_defaults_to_employee_scope(monkeypatch):
 
 def test_preflight_report_read_check_redacts_database_errors():
     report = build_preflight_report(
-        scope="employee",
+        scope="manager",
         provider="nvidia",
         model="aws/anthropic/claude-haiku-4-5-v1",
         api_key_configured=True,
-        runner=DegenOpsChatToolRunner(scope="employee", harness=FailingHarness()),
+        runner=DegenOpsChatToolRunner(scope="manager", harness=FailingHarness()),
         read_check=True,
     )
 
@@ -741,3 +736,49 @@ def test_preflight_report_read_check_redacts_database_errors():
     assert report["read_checks"]
     assert "secret" not in report["read_check_error"]
     assert "postgresql+psycopg://***:***@db.example.com/degen" in report["read_check_error"]
+
+
+def test_run_chat_turn_turns_tool_exceptions_into_unavailable_data_when_enabled():
+    client = FakeClient(
+        [
+            _tool_call_response("get_inventory_snapshot", "{}"),
+            _final_response("Inventory data is unavailable right now."),
+        ]
+    )
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FailingHarness())
+
+    answer, history = run_chat_turn(
+        client=client,
+        model="fake-model",
+        messages=[{"role": "user", "content": "Check inventory"}],
+        runner=runner,
+        tool_error_fallback=True,
+    )
+
+    assert answer == "Inventory data is unavailable right now."
+    tool_messages = [message for message in history if message["role"] == "tool"]
+    assert "get_inventory_snapshot lookup failed (RuntimeError)" in tool_messages[0]["content"]
+    # The raw exception text (which can carry a database URL) never reaches the model.
+    assert "secret" not in tool_messages[0]["content"]
+
+
+def test_run_chat_turn_still_raises_tool_exceptions_by_default():
+    client = FakeClient([_tool_call_response("get_inventory_snapshot", "{}")])
+    runner = DegenOpsChatToolRunner(scope="manager", harness=FailingHarness())
+
+    with pytest.raises(RuntimeError):
+        run_chat_turn(
+            client=client,
+            model="fake-model",
+            messages=[{"role": "user", "content": "Check inventory"}],
+            runner=runner,
+        )
+
+
+def test_initial_chat_messages_include_pacific_shop_time():
+    messages = initial_chat_messages(now=datetime(2026, 12, 10, 7, 30, tzinfo=timezone.utc))
+
+    content = messages[0]["content"]
+    assert content.startswith(DEGEN_OPS_CHAT_SYSTEM_PROMPT)
+    assert "Current shop time (Pacific): Wednesday 2026-12-09 23:30 PST" in content
+    assert "days=1 means today since midnight Pacific" in content

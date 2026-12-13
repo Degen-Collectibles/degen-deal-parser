@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 os.environ["LOG_TO_FILE"] = "false"
 
-from app.ops_mcp import DEGEN_OPS_SCOPE_TOOL_NAMES, _normalize_scope
+from app.ops_mcp import DEGEN_OPS_SCOPE_TOOL_NAMES, STOREWIDE_MCP_TOOL_NAMES, _normalize_scope
 from scripts.degen_ops_team_package import build_team_package
 
 
@@ -25,6 +25,8 @@ FORBIDDEN_EMPLOYEE_TOOLS = {
     "get_loan_and_payback_snapshot",
     "evaluate_inventory_buy",
     "generate_partner_update",
+    # Storewide revenue, top sellers, valuation, comps and web search are manager/admin only.
+    *STOREWIDE_MCP_TOOL_NAMES,
 }
 
 FORBIDDEN_PARTNER_TOOLS = {

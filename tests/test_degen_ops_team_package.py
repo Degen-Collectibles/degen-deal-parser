@@ -16,8 +16,9 @@ def test_employee_team_package_uses_employee_scope_only_and_env_reference():
     assert "audience: staff / stream operators" in package
     assert "degen_ops_employee" in package
     assert "DEGEN_OPS_READONLY_DATABASE_URL" in package
-    assert "get_inventory_snapshot" in package
-    assert "get_channel_velocity" in package
+    assert "get_price_lookup" in package
+    assert "get_inventory_snapshot" not in package
+    assert "get_channel_velocity" not in package
     assert "get_cash_snapshot" not in package
     assert "get_loan_and_payback_snapshot" not in package
     assert "degen_ops_owner" not in package

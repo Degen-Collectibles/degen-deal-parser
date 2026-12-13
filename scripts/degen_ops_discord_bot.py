@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 MAX_DISCORD_MESSAGE_CHARS = 1900
 DEFAULT_MAX_PROMPT_CHARS = 4000
 DEFAULT_RATE_LIMIT_PER_MINUTE = 6
+MODEL_CALL_TIMEOUT_SECONDS = 20.0
 DEFAULT_CONTEXT_HISTORY_LIMIT = 8
 DEFAULT_CONTEXT_MAX_CHARS = 3500
 PARTNER_SCOPE = "partner"
@@ -49,6 +50,17 @@ def _normalize_discord_scope(value: Any) -> str:
     if scope not in SCOPE_RANKS:
         raise ValueError(f"Unsupported Discord scope: {value!r}")
     return scope
+
+
+# Only a Discord user with no employee link at all (for example a partner, who
+# stays env-mapped) may fall back to the legacy allowlist. Every other database
+# denial (inactive, wrong role, unmapped channel, DMs off) is final, so it can
+# never be widened to partner scope by a legacy channel mapping.
+LEGACY_FALLBACK_REASONS = frozenset({"discord_user_not_linked"})
+
+
+def legacy_fallback_allowed(config: "BotConfig", reason: str) -> bool:
+    return bool(config.legacy_allowlist_fallback) and reason in LEGACY_FALLBACK_REASONS
 
 
 def sanitize_for_log(value: Any) -> str:
@@ -381,7 +393,7 @@ def determine_message_scope(
         scope, reason = db_scope
         if scope:
             return scope, reason
-        if not config.legacy_allowlist_fallback:
+        if not legacy_fallback_allowed(config, reason):
             return None, reason
     if config.scope_config.has_mappings():
         return resolve_discord_scope(author_id, channel_id, config.scope_config)
@@ -730,7 +742,7 @@ def should_respond(
             if len(content) > config.max_prompt_chars:
                 return False, "prompt_too_long"
             return True, "ok"
-        if not config.legacy_allowlist_fallback:
+        if not legacy_fallback_allowed(config, reason):
             return False, reason
     if config.scope_config.has_mappings():
         scope, reason = resolve_discord_scope(author_id, channel_id, config.scope_config)
@@ -791,12 +803,14 @@ async def answer_prompt_with_audit(
     started = time.perf_counter()
     answer, history = await asyncio.to_thread(
         run_chat_turn,
-        client=get_ai_client(),
+        client=get_ai_client().with_options(timeout=MODEL_CALL_TIMEOUT_SECONDS, max_retries=1),
         model=model or get_fast_model(),
         messages=messages,
         runner=runner,
         temperature=0.2,
         max_tool_rounds=4,
+        finish_on_last_round=True,
+        tool_error_fallback=True,
     )
     tool_summary = summarize_tool_history(history)
     return PromptAnswer(
