@@ -6,9 +6,11 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import openai
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import delete, func, update
@@ -18,7 +20,7 @@ from sqlmodel import Session, select
 from ..agent_cards import verified_reply
 from ..agent_grounding import UNCONFIRMED_ANSWER, collect_evidence, unsupported_claims
 from ..agent_sources import BARCODE_QUERY, CERT_QUERY, OperationsSources
-from ..ai_client import get_ai_client, get_degen_agent_model
+from ..ai_client import get_ai_client as _shared_client, get_degen_agent_model
 from ..config import get_settings
 from ..models import AuditLog, AppSetting, TikTokOrder, TikTokProduct, TikTokReturn, User, utcnow
 from ..ops_chat import run_chat_turn
@@ -38,6 +40,22 @@ PACIFIC = ZoneInfo("America/Los_Angeles")
 TURN_DEADLINE_SECONDS = 45.0
 MODEL_CALL_TIMEOUT_SECONDS = 25.0
 MODEL_CALL_RETRIES = 1
+
+
+def _use_luna() -> bool:
+    settings = get_settings()
+    return (settings.degen_agent_temporary_luna and bool(settings.openai_api_key.strip())
+            and not settings.degen_agent_model.strip())
+
+
+@lru_cache(maxsize=1)
+def _luna_client():
+    # Keep the temporary route independent of the global NVIDIA client and URL.
+    return openai.OpenAI(api_key=get_settings().openai_api_key, base_url="https://api.openai.com/v1", max_retries=0)
+
+
+def get_ai_client():
+    return _luna_client() if _use_luna() else _shared_client()
 
 
 class Arguments(BaseModel):
@@ -90,7 +108,9 @@ class Turn(Arguments):
 
 TOOLS = {
     "shopify_sales": (Period, "Rank paid Shopify products by line revenue in an exact start/end time window, up to 31 days."),
-    "inventory": (Search, "Look up Degen inventory by product name, barcode or SKU."),
+    "inventory": (Search, "Look up Degen inventory by product name, barcode or SKU. Every word must match. "
+                          "Use product and set keywords only, omitting connecting words like 'from' and 'in'. "
+                          "Keep exact identifiers, card numbers and grades."),
     "discord_search": (Search, "Find literal text within approved synced Degen Discord messages."),
     "recheck_shared_records": (Arguments, "Re-read the previously cited Discord and email records for a follow-up after checking current access."),
     "email_search": (Search, "Find shared Degen Gmail message excerpts by keyword within individually approved records. Use a literal search term."),
@@ -144,7 +164,7 @@ Use the applicable sources across the same time window. Identify each source, sh
 Discord and email are limited to shared operational records. Owner-only messages are inaccessible. State this directly if asked. Never imply owner sources were searched or that a restricted record exists or is absent.
 For follow-ups about communications, query the authorized sources again. Report missing coverage explicitly.
 Use tools for shop facts and never invent records, prices, policies, dates, or access.
-Resolve follow-ups from the conversation, including IDs, products and time windows. Re-run the appropriate lookup each turn. The app displays the current lookup results as cards. Check every item separately, preserving card numbers, grades, barcodes and certificates exactly. For mixed requests call each needed source. Use the most specific query available. For a sticker price use inventory, never the products catalog.
+Resolve follow-ups from the conversation, including IDs, products and time windows. Re-run the appropriate lookup each turn. The app displays the current lookup results as cards. Check every item separately, preserving card numbers, grades, barcodes and certificates supplied in the current question exactly. When asked about another set or printing, use the card name and the new set only. Never carry over a previous printing's number, barcode or certificate. For mixed requests call each needed source. Use the most specific query available. For a sticker price use inventory, never the products catalog.
 Use Pacific shop time. This week starts Monday at midnight and runs through now. For a livestream use streams first, then sales(stream_id). Follow-up questions about that stream use the same TikTok Shop stream ID and sales tool. Consult shopify_sales for a stream comparison only when the user explicitly asks about Shopify.
 Distinguish shop sales during a stream from sales officially attributed to it.
 State the time window and meaningful gaps, stale syncs and incomplete result sets.
@@ -479,14 +499,21 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
             runner.call_tool("inventory", {"query": turn.message.strip()})
             answer = UNCONFIRMED_ANSWER
         else:
-            answer, _ = run_chat_turn(client=get_ai_client(), model=get_degen_agent_model(), messages=messages,
+            luna = _use_luna()
+            answer, _ = run_chat_turn(
+                client=get_ai_client(), model="gpt-6-luna" if luna else get_degen_agent_model(),
+                fallback_model="gpt-5.4-mini" if luna else None,
+                reasoning_effort="none" if luna else None, messages=messages,
                 runner=runner, tool_schemas=schemas_for(tools), temperature=None, finish_on_last_round=True,
                 tool_error_fallback=True, deadline=time.monotonic() + TURN_DEADLINE_SECONDS,
-                call_timeout=MODEL_CALL_TIMEOUT_SECONDS, retries=MODEL_CALL_RETRIES)
+                call_timeout=MODEL_CALL_TIMEOUT_SECONDS, retries=0 if luna else MODEL_CALL_RETRIES)
         if not answer.strip():
             raise ValueError("Empty answer")
     except Exception as exc:
         logger.warning("TikTok manager chat failed: %s", type(exc).__name__)
+        if isinstance(exc, (openai.APIError, TimeoutError)):
+            raise HTTPException(503, "The AI service is unavailable. Please retry shortly. "
+                                     "For a price check, enter the exact DGN barcode.") from exc
         raise HTTPException(503, "The shop assistant could not complete this turn. You can retry your message.") from exc
     # Never splice model prose into shop facts. Even a number that appeared
     # in a previous result may belong to a different product, period or metric.

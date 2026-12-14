@@ -755,6 +755,8 @@ def run_chat_turn(
     deadline: float | None = None,
     call_timeout: float | None = None,
     retries: int = 0,
+    fallback_model: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Run one answer through up to ``max_tool_rounds`` model calls.
 
@@ -765,6 +767,29 @@ def run_chat_turn(
     """
     if tool_schemas is None:
         tool_schemas = tool_schemas_for_scope(runner.scope)
+    def complete(request, cutoff):
+        # Switch only the failed completion. Keep tool results and stay on the
+        # backup for this turn, then try the primary again on the next turn.
+        nonlocal model, reasoning_effort
+        if fallback_model and model != fallback_model:
+            import openai
+            timeout = min(call_timeout or 12.0, 12.0)
+            if cutoff is not None:
+                timeout = min(timeout, max(MIN_CALL_SECONDS, (cutoff - time.monotonic()) / 2))
+            try:
+                return _create_completion(
+                    client, deadline=cutoff, call_timeout=timeout, retries=0, model=model,
+                    **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}), **request)
+            except Exception as exc:
+                unavailable = isinstance(exc, openai.APIStatusError) and exc.status_code in {403, 404, 429}
+                if not (unavailable or _retryable_model_error(exc) or _model_timeout(exc)):
+                    raise
+                logger.warning("Model %s failed (%s), switching to %s", model, type(exc).__name__, fallback_model)
+                model, reasoning_effort = fallback_model, None
+        return _create_completion(
+            client, deadline=cutoff, call_timeout=call_timeout, retries=retries, model=model,
+            **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}), **request)
+
     working_messages = list(messages)
     # With a deadline and a forced final answer, every tool round (model call
     # and lookups) must leave FINAL_ROUND_RESERVE_SECONDS for that answer.
@@ -777,7 +802,6 @@ def run_chat_turn(
             or (reserving and deadline - time.monotonic() - FINAL_ROUND_RESERVE_SECONDS < MIN_CALL_SECONDS)
         )
         request = {
-            "model": model,
             "messages": working_messages,
             "tools": tool_schemas,
             "tool_choice": "none" if final_round else "auto",
@@ -785,15 +809,14 @@ def run_chat_turn(
         }
         call_deadline = deadline - FINAL_ROUND_RESERVE_SECONDS if reserving and not final_round else deadline
         try:
-            response = _create_completion(
-                client, deadline=call_deadline, call_timeout=call_timeout, retries=retries, **request)
+            response = complete(request, call_deadline)
         except Exception as exc:
             if call_deadline == deadline or not _model_timeout(exc):
                 raise
             # This tool round used up its share of the time: answer with what we have.
             final_round = True
             request["tool_choice"] = "none"
-            response = _create_completion(client, deadline=deadline, call_timeout=call_timeout, retries=retries, **request)
+            response = complete(request, deadline)
         message = _first_choice_message(response)
         tool_calls = _message_tool_calls(message)
         if tool_calls and final_round:
