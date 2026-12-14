@@ -415,3 +415,47 @@ def test_missing_shared_refs_and_separate_listing_request_are_explained():
                            [{}, dict(items=[], sold_out=[], on_hold=[])], ["separate_draft"])
     assert "No prior shared records" in reply["notice"]
     assert "No draft was saved" in reply["notice"] and "lookup failed" not in reply["notice"]
+
+
+@pytest.mark.parametrize("status", [403, 404, 429, 503, None])
+def test_luna_fallback_continues_with_tool_history(status):
+    error = openai.APIStatusError("unavailable", response=httpx.Response(
+        status, request=httpx.Request("POST", "https://model.invalid")), body=None) if status else timeout_error()
+    model = Model(tool_call("inventory"), error, tool_call("sales"), {"content": "Done."})
+    runner = Runner()
+    answer, _ = ops_chat.run_chat_turn(
+        client=model, model="gpt-6-luna", fallback_model="gpt-5.4-mini", reasoning_effort="none",
+        messages=[], runner=runner, tool_schemas=[], call_timeout=25, temperature=None,
+        max_tool_rounds=3, finish_on_last_round=True)
+    assert answer == "Done."
+    assert runner.calls == ["inventory", "sales"]
+    assert [r["model"] for r in model.requests] == ["gpt-6-luna"] * 2 + ["gpt-5.4-mini"] * 2
+    assert all(r["reasoning_effort"] == "none" for r in model.requests[:2])
+    assert all("reasoning_effort" not in r for r in model.requests[2:])
+    assert model.requests[3]["tool_choice"] == "none"
+    assert [opt["timeout"] for opt in model.options] == [12, 12, 25, 25]
+
+
+def test_luna_backup_stays_inside_deadline(monkeypatch):
+    monkeypatch.setattr(ops_chat.time, "monotonic", lambda: 100)
+    model = Model(timeout_error(), timeout_error())
+    with pytest.raises(openai.APITimeoutError):
+        ops_chat.run_chat_turn(client=model, model="primary", fallback_model="backup", messages=[],
+                               runner=Runner(), tool_schemas=[], deadline=108, call_timeout=25)
+    assert [opt["timeout"] for opt in model.options] == [4, 8]
+
+
+def test_temporary_luna_route_respects_overrides(monkeypatch):
+    settings = SimpleNamespace(degen_agent_temporary_luna=True, openai_api_key="test", degen_agent_model="")
+    monkeypatch.setattr(shop_chat, "get_settings", lambda: settings)
+    monkeypatch.setattr(shop_chat, "_shared_client", lambda: "shared")
+    monkeypatch.setattr(shop_chat, "_luna_client", lambda: "agent")
+    assert shop_chat.get_ai_client() == "agent"
+    settings.degen_agent_model = "custom"
+    assert shop_chat.get_ai_client() == "shared"
+    settings.degen_agent_model = ""
+    settings.degen_agent_temporary_luna = False
+    assert shop_chat.get_ai_client() == "shared"
+    settings.degen_agent_temporary_luna = True
+    settings.openai_api_key = ""
+    assert shop_chat.get_ai_client() == "shared"
