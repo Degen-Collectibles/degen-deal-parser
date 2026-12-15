@@ -6,6 +6,7 @@ from typing import Any, Dict, List
 
 from ..ai_client import get_ai_client, get_model, get_provider, is_nvidia
 from ..config import get_settings
+from . import parser_router
 from .corrections import get_exact_correction_match, get_learned_rule_match, get_relevant_correction_hints
 
 logger = logging.getLogger(__name__)
@@ -2336,7 +2337,6 @@ def parse_deal_with_ai(
     channel_name: str = "",
     model: str | None = None,
 ) -> Dict[str, Any]:
-    model = model or MODEL
     image_urls = image_urls or []
     correction_hints = [] if image_urls else get_relevant_correction_hints(message_text)
     rule_hint = parse_by_rules(message_text, channel_name=channel_name)
@@ -2357,49 +2357,57 @@ def parse_deal_with_ai(
             "image_url": {"url": url, "detail": "auto"},
         })
 
-    client = get_ai_client().with_options(timeout=60.0)
-    if model != MODEL:
-        client = client.with_options(max_retries=0)
-
-    if is_nvidia():
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": content}],
-            response_format={"type": "json_object"},
-            max_tokens=2048,
-        )
-        raw_text = response.choices[0].message.content or "{}"
+    if parser_router.enabled():
+        parsed, response, model = parser_router.complete(content, schema, model=model)
+        provider = "openrouter"
     else:
-        response = client.responses.create(
-            model=model,
-            input=[{
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": prompt}
-                ] + [
-                    {"type": "input_image", "image_url": url, "detail": "auto"}
-                    for url in image_urls
-                ],
-            }],
-            text={
-                "format": {
-                    "type": "json_schema",
-                    "name": "deal_parse",
-                    "schema": schema,
-                    "strict": True,
-                }
-            },
-        )
-        raw_text = response.output_text
+        model = model or MODEL
+        provider = get_provider()
+        client = get_ai_client().with_options(timeout=60.0)
+        if model != MODEL:
+            client = client.with_options(max_retries=0)
 
-    parsed = json.loads(raw_text)
+        if is_nvidia():
+            response = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": content}],
+                response_format={"type": "json_object"},
+                max_tokens=2048,
+            )
+            raw_text = response.choices[0].message.content or "{}"
+        else:
+            response = client.responses.create(
+                model=model,
+                input=[{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": prompt}
+                    ] + [
+                        {"type": "input_image", "image_url": url, "detail": "auto"}
+                        for url in image_urls
+                    ],
+                }],
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": "deal_parse",
+                        "schema": schema,
+                        "strict": True,
+                    }
+                },
+            )
+            raw_text = response.output_text
+
+        parsed = json.loads(raw_text)
     usage_metrics = extract_usage_metrics(response, model=model)
+    if provider == "openrouter":
+        usage_metrics["estimated_cost_usd"] = _get_field(_find_usage_payload(response), "cost")
     return enforce_store_conventions(
         message_text=message_text,
         parsed=parsed,
         rule_hint=rule_hint,
         channel_name=channel_name,
-    ) | {"_photo_opinion": parsed if image_urls else None, "_openai_usage": usage_metrics, "_openai_model": model, "_ai_provider": get_provider()}
+    ) | {"_photo_opinion": parsed if image_urls else None, "_openai_usage": usage_metrics, "_openai_model": model, "_ai_provider": provider}
 
 
 def _normalize_financial_image_parse(parsed: Dict[str, Any]) -> Dict[str, Any]:
@@ -2477,63 +2485,71 @@ Do not invent card inventory details. This is not the normal deal parser.
             "image_url": {"url": url, "detail": "auto"},
         })
 
-    client = get_ai_client().with_options(timeout=60.0)
-    if is_nvidia():
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": content}],
-            response_format={"type": "json_object"},
-            max_tokens=1024,
-        )
-        raw_text = response.choices[0].message.content or "{}"
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "parsed_type": {"type": "string"},
+            "parsed_amount": {"type": ["number", "null"]},
+            "parsed_payment_method": {"type": "string"},
+            "parsed_category": {"type": "string"},
+            "parsed_notes": {"type": "string"},
+            "image_summary": {"type": "string"},
+            "confidence": {"type": "number"},
+        },
+        "required": [
+            "parsed_type",
+            "parsed_amount",
+            "parsed_payment_method",
+            "parsed_category",
+            "parsed_notes",
+            "image_summary",
+            "confidence",
+        ],
+    }
+    if parser_router.enabled():
+        parsed, response, model = parser_router.complete(content, schema)
+        provider = "openrouter"
     else:
-        schema = {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "parsed_type": {"type": "string"},
-                "parsed_amount": {"type": ["number", "null"]},
-                "parsed_payment_method": {"type": "string"},
-                "parsed_category": {"type": "string"},
-                "parsed_notes": {"type": "string"},
-                "image_summary": {"type": "string"},
-                "confidence": {"type": "number"},
-            },
-            "required": [
-                "parsed_type",
-                "parsed_amount",
-                "parsed_payment_method",
-                "parsed_category",
-                "parsed_notes",
-                "image_summary",
-                "confidence",
-            ],
-        }
-        response = client.responses.create(
-            model=MODEL,
-            input=[{
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": prompt}
-                ] + [
-                    {"type": "input_image", "image_url": url, "detail": "auto"}
-                    for url in image_urls
-                ],
-            }],
-            text={
-                "format": {
-                    "type": "json_schema",
-                    "name": "financial_image_parse",
-                    "schema": schema,
-                    "strict": True,
-                }
-            },
-        )
-        raw_text = response.output_text
+        model, provider = MODEL, get_provider()
+        client = get_ai_client().with_options(timeout=60.0)
+        if is_nvidia():
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "user", "content": content}],
+                response_format={"type": "json_object"},
+                max_tokens=1024,
+            )
+            raw_text = response.choices[0].message.content or "{}"
+        else:
+            response = client.responses.create(
+                model=MODEL,
+                input=[{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": prompt}
+                    ] + [
+                        {"type": "input_image", "image_url": url, "detail": "auto"}
+                        for url in image_urls
+                    ],
+                }],
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": "financial_image_parse",
+                        "schema": schema,
+                        "strict": True,
+                    }
+                },
+            )
+            raw_text = response.output_text
 
-    normalized = _normalize_financial_image_parse(json.loads(raw_text))
-    usage_metrics = extract_usage_metrics(response, model=MODEL)
-    normalized.update({"_openai_usage": usage_metrics, "_openai_model": MODEL, "_ai_provider": get_provider()})
+        parsed = json.loads(raw_text)
+    normalized = _normalize_financial_image_parse(parsed)
+    usage_metrics = extract_usage_metrics(response, model=model)
+    if provider == "openrouter":
+        usage_metrics["estimated_cost_usd"] = _get_field(_find_usage_payload(response), "cost")
+    normalized.update({"_openai_usage": usage_metrics, "_openai_model": model, "_ai_provider": provider})
     return normalized
 
 

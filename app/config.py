@@ -127,6 +127,8 @@ class Settings(BaseSettings):
     nvidia_gemini_flash_model: str = Field(default="gcp/google/gemini-3-flash-preview", alias="NVIDIA_GEMINI_FLASH_MODEL")
     discord_channel_ids: str = Field(default="", alias="DISCORD_CHANNEL_IDS")
     discord_ingest_enabled: bool = Field(default=True, alias="DISCORD_INGEST_ENABLED")
+    discord_parser_openrouter_key: SecretStr = Field(
+        default="", repr=False, alias="DISCORD_PARSER_OPENROUTER_KEY")
     parser_worker_enabled: bool = Field(default=True, alias="PARSER_WORKER_ENABLED")
     disable_external_warmups: bool = Field(default=False, alias="DISABLE_EXTERNAL_WARMUPS")
 
