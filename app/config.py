@@ -113,6 +113,8 @@ class Settings(BaseSettings):
     # integrate.api.nvidia.com accepts text-only chat but 404s on multimodal.
     nvidia_base_url: str = Field(default="https://inference-api.nvidia.com/v1", alias="NVIDIA_BASE_URL")
     nvidia_model: str = Field(default="openai/openai/gpt-5.5", alias="NVIDIA_MODEL")
+    degen_agent_openrouter_api_key: SecretStr = Field(
+        default="", repr=False, alias="DEGEN_AGENT_OPENROUTER_API_KEY")
     degen_agent_temporary_luna: bool = Field(default=True, alias="DEGEN_AGENT_TEMPORARY_LUNA")
     degen_agent_model: str = Field(default="", alias="DEGEN_AGENT_MODEL")
     nvidia_fast_model: str = Field(default="aws/anthropic/claude-haiku-4-5-v1", alias="NVIDIA_FAST_MODEL")

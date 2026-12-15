@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
+from pydantic import SecretStr
 
 from app import ops_chat
 from app.agent_grounding import UNCONFIRMED_ANSWER, collect_evidence, unsupported_claims
@@ -446,16 +447,44 @@ def test_luna_backup_stays_inside_deadline(monkeypatch):
 
 
 def test_temporary_luna_route_respects_overrides(monkeypatch):
-    settings = SimpleNamespace(degen_agent_temporary_luna=True, openai_api_key="test", degen_agent_model="")
+    settings = SimpleNamespace(degen_agent_openrouter_api_key=SecretStr(""),
+                               degen_agent_temporary_luna=True, openai_api_key="test", degen_agent_model="")
     monkeypatch.setattr(shop_chat, "get_settings", lambda: settings)
     monkeypatch.setattr(shop_chat, "_shared_client", lambda: "shared")
     monkeypatch.setattr(shop_chat, "_luna_client", lambda: "agent")
     assert shop_chat.get_ai_client() == "agent"
+    settings.degen_agent_openrouter_api_key = SecretStr("router-key")
+    monkeypatch.setattr(shop_chat, "_openrouter_client", lambda: "router")
+    assert shop_chat.get_ai_client() == "router"
+    assert shop_chat._agent_route() == ("openai/gpt-6.2-sol", "anthropic/claude-opus-5.5", "low")
     settings.degen_agent_model = "custom"
     assert shop_chat.get_ai_client() == "shared"
     settings.degen_agent_model = ""
+    settings.degen_agent_openrouter_api_key = SecretStr("")
     settings.degen_agent_temporary_luna = False
     assert shop_chat.get_ai_client() == "shared"
     settings.degen_agent_temporary_luna = True
     settings.openai_api_key = ""
     assert shop_chat.get_ai_client() == "shared"
+
+
+def test_openrouter_keeps_sol_reasoning_off_opus_requests():
+    model = Model(tool_call(), timeout_error(), {"content": "Done."})
+    runner = Runner()
+    primary, backup, effort = shop_chat.OPENROUTER_ROUTE
+    ops_chat.run_chat_turn(client=model, model=primary, fallback_model=backup, reasoning_effort=effort,
+                           runner=runner, tool_schemas=[], messages=[], temperature=None)
+    assert runner.calls == ["inventory"]
+    assert [r["model"] for r in model.requests] == [primary, primary, backup]
+    assert model.requests[0]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in model.requests[-1]
+    assert any(m["role"] == "tool" for m in model.requests[-1]["messages"])
+
+
+def test_seller_academy_article_id_is_not_a_count_before_a_heading():
+    link = "https://seller-us.tiktok.com/university/essay?knowledge_id=2274231656367918"
+    answer = f"{link}\n\n**Product Listing Policy**\n{link}\n\nCustomer Order Cancellation"
+    evidence = collect_evidence()
+    assert unsupported_claims(answer, evidence) == []
+    assert unsupported_claims(answer + "\n999 orders", evidence) == ["999 orders"]
+    assert unsupported_claims("999\nproducts", evidence)
