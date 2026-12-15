@@ -265,3 +265,17 @@ def test_gate_rejects_missing_duplicate_tool_and_reliability_failure():
     assert any("did not use" in p for p in check(case, result))
     access = next(c for c in CASES if c["category"] == "access")
     assert not summarize([(access, [])] * 20 + [(case, ["wrong item"])], live=True)["release_ready"]
+
+
+def test_empty_final_completion_preserves_verified_inventory_only():
+    case = copy.deepcopy(next(c for c in CASES if c["id"] == "stock-08"))
+    case["mock"]["answer"] = ""
+    result = run_case(case)
+    assert result["outcome"] == "answered"
+    assert "No match in inventory" in result["answer"]
+    case["mock"] = {"answer": ""}
+    assert run_case(case)["outcome"] == "failed"
+    draft = copy.deepcopy(next(c for c in CASES if c["id"] == "refund-04"))
+    draft["mock"]["answer"] = ""
+    result = run_case(draft)
+    assert result["outcome"] == "failed" and not result["draft"]

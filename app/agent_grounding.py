@@ -218,7 +218,11 @@ def _money_claims(answer: str) -> Iterable[tuple[str, float, float]]:
 
 
 def _count_claims(answer: str, labels: Iterable[str] = ()) -> Iterable[tuple[str, float]]:
-    text = _clean(answer)
+    # A Seller Academy link followed by a "Product" or "Customer" heading
+    # can otherwise turn its article ID into a count across paragraphs.
+    text = re.sub(r"https://seller-us\.tiktok\.com/university/essay\?knowledge_id=\d+\b",
+                  " <article> ", answer or "")
+    text = _clean(text)
     # Mask explicit prices before looking for counts ("USD 50 per box").
     for pattern in (_DOLLAR_SIGN, _USD_FIRST, _DOLLAR_WORD, _LABELED_PRICE):
         text = pattern.sub(" <price> ", text)

@@ -42,10 +42,26 @@ MODEL_CALL_TIMEOUT_SECONDS = 25.0
 MODEL_CALL_RETRIES = 1
 
 
-def _use_luna() -> bool:
+OPENROUTER_ROUTE = ("openai/gpt-6.2-sol", "anthropic/claude-opus-5.5", "low")
+LUNA_ROUTE = ("gpt-6-luna", "gpt-5.4-mini", "none")
+
+
+def _agent_route() -> tuple[str, str | None, str | None]:
+    """Primary, backup and primary-only reasoning effort for this agent."""
     settings = get_settings()
-    return (settings.degen_agent_temporary_luna and bool(settings.openai_api_key.strip())
-            and not settings.degen_agent_model.strip())
+    if not settings.degen_agent_model.strip():
+        if settings.degen_agent_openrouter_api_key.get_secret_value().strip():
+            return OPENROUTER_ROUTE
+        if settings.degen_agent_temporary_luna and settings.openai_api_key.strip():
+            return LUNA_ROUTE
+    return get_degen_agent_model(), None, None
+
+
+@lru_cache(maxsize=1)
+def _openrouter_client():
+    return openai.OpenAI(
+        api_key=get_settings().degen_agent_openrouter_api_key.get_secret_value().strip(),
+        base_url="https://openrouter.ai/api/v1", max_retries=0)
 
 
 @lru_cache(maxsize=1)
@@ -55,7 +71,12 @@ def _luna_client():
 
 
 def get_ai_client():
-    return _luna_client() if _use_luna() else _shared_client()
+    route = _agent_route()
+    if route == OPENROUTER_ROUTE:
+        return _openrouter_client()
+    if route == LUNA_ROUTE:
+        return _luna_client()
+    return _shared_client()
 
 
 class Arguments(BaseModel):
@@ -499,16 +520,14 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
             runner.call_tool("inventory", {"query": turn.message.strip()})
             answer = UNCONFIRMED_ANSWER
         else:
-            luna = _use_luna()
+            primary, backup, effort = _agent_route()
             answer, _ = run_chat_turn(
-                client=get_ai_client(), model="gpt-6-luna" if luna else get_degen_agent_model(),
-                fallback_model="gpt-5.4-mini" if luna else None,
-                reasoning_effort="none" if luna else None, messages=messages,
+                client=get_ai_client(), model=primary,
+                fallback_model=backup,
+                reasoning_effort=effort, messages=messages,
                 runner=runner, tool_schemas=schemas_for(tools), temperature=None, finish_on_last_round=True,
                 tool_error_fallback=True, deadline=time.monotonic() + TURN_DEADLINE_SECONDS,
-                call_timeout=MODEL_CALL_TIMEOUT_SECONDS, retries=0 if luna else MODEL_CALL_RETRIES)
-        if not answer.strip():
-            raise ValueError("Empty answer")
+                call_timeout=MODEL_CALL_TIMEOUT_SECONDS, retries=0 if backup else MODEL_CALL_RETRIES)
     except Exception as exc:
         logger.warning("TikTok manager chat failed: %s", type(exc).__name__)
         if isinstance(exc, (openai.APIError, TimeoutError)):
@@ -520,6 +539,11 @@ def respond(session: Session, user_id: int, turn: Turn, *, user=None, narrow_to=
     list_streams = bool(re.search(r"\b(?:list|all|show|recent)\b.*\b(?:live)?streams\b", turn.message, re.I))
     reply = verified_reply(runner.evidence, runner.results, [name for name, _, _ in runner.failures],
                            list_streams=list_streams)
+    # Some models finish without prose after a lookup. Use the server's
+    # verified answer, but never let an empty completion authorize a draft.
+    if not answer.strip() and (runner.product_name or not reply or not reply["answer"].strip()):
+        logger.warning("TikTok manager chat failed: empty completion without a usable answer")
+        raise HTTPException(503, "The shop assistant could not complete this turn. You can retry your message.")
     unsupported = []
     if runner.refused:
         runner.product_name = None
