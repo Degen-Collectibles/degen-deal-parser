@@ -10,6 +10,7 @@ uvicorn[standard]
 sqlmodel<0.0.45
 discord.py
 openai
+jsonschema>=4.18
 mcp
 httpx
 pydantic-settings

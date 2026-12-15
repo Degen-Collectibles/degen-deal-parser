@@ -6,7 +6,7 @@ import math
 import re
 
 from ..models import AppSetting
-from . import parser
+from . import parser, parser_router
 
 logger = logging.getLogger(__name__)
 SETTING = "discord_photo_trade_comparison_since"
@@ -57,14 +57,17 @@ def comparable(value):
 
 async def compare(primary, content, images, author, channel):
     base = opinion(primary)
+    shadow_model = SOL
+    if parser_router.enabled():
+        shadow_model = parser_router.SOL if primary.get("_openai_model") == parser_router.OPUS else parser_router.OPUS
     secondary = None
     try:
         async with parser.api_semaphore:
-            result = await asyncio.to_thread(parser.parse_deal_with_ai, author, content, images, channel, SOL)
+            result = await asyncio.to_thread(parser.parse_deal_with_ai, author, content, images, channel, shadow_model)
         secondary = opinion(result)
     except Exception as exc:
-        logger.warning("Sol photo trade comparison failed (%s)", type(exc).__name__)
+        logger.warning("Secondary photo trade comparison failed (%s)", type(exc).__name__)
     fields = [key for key in FIELDS if comparable(base[key]) != comparable(secondary[key])] if base and secondary else []
     status = "incomplete" if not (base and secondary) else "disagree" if fields else "agree"
     return {"status": status, "primary_model": primary.get("_openai_model") or parser.MODEL,
-            "shadow_model": SOL, "primary": base, "shadow": secondary, "fields": fields}
+            "shadow_model": shadow_model, "primary": base, "shadow": secondary, "fields": fields}

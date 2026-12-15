@@ -44,7 +44,7 @@ from ..models import (
     normalize_parse_status,
 )
 from ..ai_client import get_model, get_provider
-from . import photo_trade_comparison
+from . import parser_router, photo_trade_comparison
 from .parser import choose_image_urls, parse_message, TimedOutRowError
 from .reparse_runs import safe_record_reparse_run_outcome
 from ..runtime_logging import structured_log_line
@@ -79,8 +79,8 @@ def build_parse_input_fingerprint(
 ) -> str:
     payload = {
         "version": PARSE_INPUT_FINGERPRINT_VERSION,
-        "provider": provider or get_provider(),
-        "model": model or get_model(),
+        "provider": provider or ("openrouter" if parser_router.enabled() else get_provider()),
+        "model": model or (parser_router.SOL if parser_router.enabled() else get_model()),
         "rows": [
             {
                 "id": item.id,
@@ -897,8 +897,8 @@ async def process_once():
                 ParseAttempt(
                     message_id=row.id,
                     attempt_number=row.parse_attempts,
-                    model_used=get_model(),
-                    provider_used=get_provider(),
+                    model_used=parser_router.SOL if parser_router.enabled() else get_model(),
+                    provider_used="openrouter" if parser_router.enabled() else get_provider(),
                 )
             )
 
