@@ -1,5 +1,5 @@
 """Additive loyalty tables; no customer contact fields or floating point money."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy import BigInteger, CheckConstraint, Column, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
@@ -269,4 +269,20 @@ class RewardsAppMember(SQLModel, table=True):
 
 
 TABLES = [m.__table__ for m in (LoyaltyAccount,LoyaltyEntitlement,LoyaltyLedger,LoyaltyInbox,LoyaltyReconciliation,LoyaltyRedemption,LoyaltyMemberCode,LoyaltyWalletEnrollment,LoyaltyWalletCard,LoyaltyLevelDiscountAudit)]
-CUSTOMER_TABLES = [RewardsAppMember.__table__]
+
+
+class RewardsDeletionRequest(SQLModel, table=True):
+    """Pending account erasure requests, distinct from reversible access closure."""
+    __tablename__ = 'rewards_deletion_request'
+    __table_args__ = (UniqueConstraint('shop', 'customer', name='uq_rewards_deletion_request'),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    shop: str = Field(max_length=255)
+    customer: str = Field(max_length=32)
+    requested_at: datetime = Field(default_factory=now_utc)
+
+    @property
+    def target_at(self) -> datetime:
+        return self.requested_at + timedelta(days=30)
+
+
+CUSTOMER_TABLES = [RewardsAppMember.__table__, RewardsDeletionRequest.__table__]

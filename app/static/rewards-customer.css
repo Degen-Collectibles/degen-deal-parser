@@ -2,3 +2,8 @@
 [hidden]{display:none!important}
 footer{border-top:1px solid #514753;padding-top:.65rem}footer>button+button{margin-left:1rem}
 @supports(padding:env(safe-area-inset-top)){main{padding-top:max(1.25rem,env(safe-area-inset-top));padding-bottom:max(3rem,env(safe-area-inset-bottom))}}
+
+main{overflow-wrap:anywhere}
+a:not(.button){color:#ffda73;text-underline-offset:.15em}
+ol{padding-left:1.45rem}
+ol li{display:list-item;min-height:0;padding:.45rem 0}

@@ -4,6 +4,8 @@ Identity comes exclusively from Shopify's Customer Account API (PKCE OAuth).
 Separate trusted-IP anonymous throttling prevents unauthenticated callers from
 starving authenticated customers.
 """
+import logging
+from zoneinfo import ZoneInfoNotFoundError
 import base64
 import hashlib
 import json
@@ -22,7 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy.exc import SQLAlchemyError
 
-from ..loyalty import customer_account, member_codes
+from ..loyalty import adventure, customer_account, member_codes
 from ..loyalty.config import pilot_allows, policy_from_settings
 from ..loyalty.levels import LEVELS, LevelEvidenceError, customer_level, levels_gates, levels_start_at
 from ..loyalty.queries import ledger_snapshot
@@ -70,6 +72,7 @@ def reward_choices(balance):
 
 
 def build_router(engine, settings):
+    receipts = adventure.event_receipts(settings.loyalty_shop_domain, getattr(settings, 'loyalty_event_orders', ''))
     router = APIRouter(prefix=ROOT)
     anon_budget = ReadBudget()
     member_budget = ReadBudget()
@@ -211,7 +214,7 @@ def build_router(engine, settings):
                 pass
         return result
 
-    def mobile(request: Request, *, closing=False):
+    def mobile(request: Request, *, closing=False, erase=False):
         def denied(status):
             return JSONResponse({}, status_code=status, headers=HEADERS)
 
@@ -239,14 +242,27 @@ def build_router(engine, settings):
             return denied(503)
         shop = settings.loyalty_shop_domain
         try:
+            if erase:
+                customer_account.close_account(engine, shop, customer, request_deletion=True)
+                return JSONResponse({'deletion_requested': True}, status_code=202, headers=HEADERS)
             if customer_account.is_closed(engine, shop, customer):
+                if customer_account.deletion_pending(engine, shop, customer):
+                    return denied(409)
                 return denied(410)
             if closing:
                 customer_account.close_account(engine, shop, customer)
                 return JSONResponse({}, headers=HEADERS)
             data = dashboard(customer)
             data.update(capabilities(redemption_ready=data.pop('redemption_ready')))
+            if not data['snapshot']['needs_review'] and not data['snapshot']['updates_pending']:
+                try:
+                    data['adventure'] = adventure.collection(engine, shop, customer, receipts)
+                except (SQLAlchemyError, ZoneInfoNotFoundError, ValueError, OverflowError) as exc:
+                    logging.getLogger(__name__).warning('Rewards binder unavailable (%s)', type(exc).__name__)
+                    data['adventure'] = None
             data['push_available'] = False
+            if data['snapshot']['needs_review']:
+                data['scan_available'] = data['wallet_available'] = False
             if data['scan_available']:
                 code = customer_account.issue_member_code_if_open(engine, settings, shop, customer)
                 if code is None:
@@ -262,12 +278,22 @@ def build_router(engine, settings):
 
     @router.post('/mobile/delete')
     def mobile_close(request: Request):
+        if request.headers.get('x-confirm-closure') == 'request-rewards-deletion':
+            return mobile(request, erase=True)
         if request.headers.get('x-confirm-closure') != 'close-rewards-account':
             return JSONResponse({}, status_code=400, headers=HEADERS)
         return mobile(request, closing=True)
 
     @router.get('/')
     def home(request: Request):
+        # Stable, signed-out support links on the existing public rewards path.
+        # Never render a session, profile, sign-in state or customer ID here.
+        info = request.query_params.get('info')
+        if info in ('privacy', 'delete', 'support'):
+            return HTMLResponse(
+                views.get_template('rewards_information.html').render(info=info),
+                headers=HEADERS,
+            )
         key = cipher()
         if key is None:
             return unavailable()
@@ -280,6 +306,8 @@ def build_router(engine, settings):
             return unavailable()
         try:
             if customer_account.is_closed(engine, settings.loyalty_shop_domain, customer):
+                if customer_account.deletion_pending(engine, settings.loyalty_shop_domain, customer):
+                    return page(409, error='Account deletion requested. Access is closed. We aim to complete deletion within 30 days of your request and will email you when done.')
                 return page(
                     410,
                     closed_account=True,
@@ -348,7 +376,7 @@ def build_router(engine, settings):
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return page(401, error='We could not complete sign-in. Try again.', retry=True)
         if not pilot_allows(settings, customer):
-            response = page(403, error='Rewards access is currently limited to pilot participants.')
+            response = page(403, retry=True, error='Rewards access is currently limited to pilot participants. Sign in with your invited email. If you usually give a phone number, ask staff to check the existing profile before creating another.')
             response.delete_cookie(FLOW, secure=True, httponly=True)
             response.delete_cookie(SESSION, secure=True, httponly=True)
             return response
@@ -374,6 +402,8 @@ def build_router(engine, settings):
             if code is None:
                 return Response(status_code=403, headers=HEADERS)
             return Response(qr_png(code), media_type='image/png', headers=HEADERS)
+        except member_codes.MemberCodeError as exc:
+            return Response(status_code=403 if str(exc) == 'member_access_blocked' else 503, headers=HEADERS)
         except (OSError, SQLAlchemyError, ValueError):
             return Response(status_code=503, headers=HEADERS)
 
@@ -403,12 +433,14 @@ def build_router(engine, settings):
             return too_many()
         if not schema_ready(engine, include_customer=True):
             return unavailable()
+        erase = request.query_params.get('action') == 'request-deletion'
         try:
-            customer_account.close_account(engine, settings.loyalty_shop_domain, customer)
+            customer_account.close_account(engine, settings.loyalty_shop_domain, customer, request_deletion=erase)
         except (SQLAlchemyError, ValueError):
             return unavailable()
         response = page(
-            error='Your rewards web account is closed and your member QR code and wallet cards have been revoked.',
+            error='Account deletion requested. Access is closed. We aim to complete deletion within 30 days of your request and will email you when done.' if erase else
+                  'Your rewards web account is closed and your member QR code and wallet cards have been revoked.',
         )
         response.delete_cookie(SESSION, secure=True, httponly=True)
         return response
@@ -429,7 +461,11 @@ def build_router(engine, settings):
             return unavailable()
         try:
             customer_account.reopen_account(engine, settings.loyalty_shop_domain, customer)
-        except (SQLAlchemyError, ValueError):
+        except ValueError as exc:
+            if str(exc) == 'deletion_pending':
+                return page(409, error='Account deletion requested. Access is closed while your request is pending.')
+            return unavailable()
+        except SQLAlchemyError:
             return unavailable()
         return redirect(ROOT + '/')
 

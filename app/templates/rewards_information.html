@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  {% set title = {'delete': 'Request account deletion', 'privacy': 'Privacy', 'support': 'Help and support'}[info] %}
+  <title>{{ title }} · Degen Rewards</title>
+  <link rel="stylesheet" href="/static/rewards-customer.css">
+</head>
+<body><main>
+<header><img src="/static/degen-logo.png" alt="Degen Collectibles"><b>DEGEN REWARDS</b></header>
+<h1>{{ title }}</h1>
+{% if info == 'privacy' %}
+<section>
+  <h2>How your membership works</h2>
+  <p>Degen Collectibles LLC uses your Shopify customer ID to connect your purchases, refunds, points, rewards and membership level. Shopify handles sign-in. Use the same email as your in-store profile.</p>
+  <p>The app stores sign-in credentials in secure device storage. The website uses cookies to complete sign-in and keep you signed in. Sign out after using a shared device.</p>
+  <p>When available, your member code lets the cashier find your profile. Treat it like a membership card and show it only at checkout. If you add a Wallet pass, the Wallet provider processes that pass.</p>
+  <h2>Your choices</h2>
+  <p>Closing access disables sign-in to your rewards dashboard and revokes your member code and Wallet cards. Purchase and points records remain. To request removal of your account and associated data, use the separate deletion process.</p>
+</section>
+{% elif info == 'support' %}
+<section>
+  <h2>Having trouble signing in?</h2>
+  <p>During the private pilot, use your invited email. If you usually give a phone number at the register, ask staff to check your existing profile before trying another email.</p>
+  <h2>Missing a purchase?</h2>
+  <p>Refresh your balance and check Recent activity. If the purchase is still missing, have your order number ready when you contact the store. If a reward is on hold, check with the cashier before trying again.</p>
+</section>
+{% else %}
+<section>
+  <h2>Delete your Degen Rewards account</h2>
+  <p>Request deletion of your rewards account and its associated data from the app or website. You do not need the app installed.</p>
+  <ol>
+    <li>Sign in with your rewards email.</li>
+    <li>Open Privacy and data deletion.</li>
+    <li>Choose Request account deletion, then Confirm deletion request.</li>
+  </ol>
+  <p><a class="button" href="/rewards/app/">Open Degen Rewards</a></p>
+  <p>After confirmation, access closes and your member code and Wallet cards are revoked. The store reviews your request separately. You cannot reopen access while the request is pending.</p>
+  <p>Your Shopify account stays separate. Contact the store for a status update.</p>
+  <p>Unable to sign in? Email the store from the address on your membership and ask to delete your Degen Rewards account and associated data.</p>
+</section>
+{% endif %}
+<section>
+  {% if info in ['privacy','delete'] %}{% include 'rewards_deletion_terms.html' %}{% endif %}
+  <h2>Contact Degen Collectibles LLC</h2>
+  <p><a href="mailto:degencollectiblesllc@gmail.com">degencollectiblesllc@gmail.com</a></p>
+  <p>Never send a password, sign-in code or member QR code.</p>
+  <p><a href="?info=support">Get help</a> · <a href="?info=privacy">Privacy</a> · <a href="?info=delete">Request account deletion</a></p>
+</section>
+</main></body></html>

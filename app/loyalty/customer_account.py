@@ -13,9 +13,9 @@ from sqlalchemy import text, update
 from sqlmodel import Session, select
 
 from . import member_codes
-from .models import LoyaltyWalletCard, LoyaltyWalletEnrollment, RewardsAppMember, now_utc
+from .models import LoyaltyWalletCard, LoyaltyWalletEnrollment, RewardsAppMember, RewardsDeletionRequest, now_utc
 from .service import insert_missing
-from .wallet import _write_transaction
+from .wallet import _write_transaction, _lock_key as wallet_lock_key
 
 SHOP_DOMAIN = re.compile(r'[a-z0-9-]+\.myshopify\.com')
 
@@ -88,7 +88,18 @@ def issue_member_code_if_open(engine, settings, shop, customer):
     return _write_transaction(engine, work)
 
 
-def close_account(engine, shop, customer):
+def _pending(session, shop, customer):
+    return session.exec(select(RewardsDeletionRequest.id).where(
+        RewardsDeletionRequest.shop == shop, RewardsDeletionRequest.customer == customer
+    )).first() is not None
+
+
+def deletion_pending(engine, shop, customer):
+    with Session(engine) as session:
+        return _pending(session, shop, customer)
+
+
+def close_account(engine, shop, customer, *, request_deletion=False):
     """Close customer web access and revoke active member codes, cards, and links.
 
     Lock order matches wallet issuance (LoyaltyWalletEnrollment rows first,
@@ -101,6 +112,8 @@ def close_account(engine, shop, customer):
     def work(session):
         if engine.dialect.name == 'postgresql':
             session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, customer)})
+            session.execute(text('SELECT pg_advisory_xact_lock(:key)'),
+                            {'key': wallet_lock_key('loyalty-wallet-create', shop, gid)})
         session.exec(
             update(LoyaltyWalletEnrollment)
             .where(
@@ -122,6 +135,9 @@ def close_account(engine, shop, customer):
         member = _member_row(session, shop, customer)
         member.deletion_requested_at = member.deletion_requested_at or now
         session.add(member)
+        if request_deletion:
+            insert_missing(session, RewardsDeletionRequest,
+                           dict(shop=shop, customer=customer, requested_at=now), ['shop', 'customer'])
         member_codes.revoke_in_session(session, shop, customer)
 
     _write_transaction(engine, work)
@@ -135,6 +151,8 @@ def reopen_account(engine, shop, customer):
         if engine.dialect.name == 'postgresql':
             session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, customer)})
         member = _member_row(session, shop, customer)
+        if _pending(session, shop, customer):
+            raise ValueError('deletion_pending')
         member.deletion_requested_at = None
         session.add(member)
 

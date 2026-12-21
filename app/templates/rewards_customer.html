@@ -5,14 +5,14 @@
 {% if error %}<section><h1>Degen Rewards</h1><p role="status">{{ error }}</p>{% if retry %}<a class="button" href="/rewards/app/login">Sign in again</a>{% endif %}{% if closed_account %}<form method="post" action="/rewards/app/reopen"><button>Reopen my rewards web access</button></form><form method="post" action="/rewards/app/logout"><button>Sign out</button></form>{% endif %}</section>
 {% elif pilot and not snapshot %}
 <section class="card"><p class="label">Private pilot</p><h1>Degen Rewards</h1>
-<p>Only invited customers can earn and redeem points during the pilot. Use the email linked to your participating account.</p>
+<p>Use your invited email. If your in-store profile only has a phone number, ask staff to check it before signing in.</p>
 <a class="button" href="/rewards/app/login">Sign in to see my points</a></section>
 {% else %}
 {% if snapshot %}<section class="card"><p class="label">{% if levels_enabled and level %}{{ level.name }} member{% else %}Degen Collectibles{% endif %}</p><h1>{{ "{:,}".format(snapshot.balance_points|int) }} <small>points</small></h1>
 {% if snapshot.reserved_points %}<p>{{ snapshot.available_points }} points available · {{ snapshot.reserved_points }} reserved at checkout.</p>{% endif %}
 {% if levels_enabled and level %}{% if level.next_name %}<p>${{ "{:,.2f}".format(level.remaining / 100) }} in eligible purchases to reach {{ level.next_name }}.</p>{% else %}<p>You've reached our highest level.</p>{% endif %}{% endif %}
 {% if snapshot.needs_review %}<p role="status">Your balance is under review. Ask the cashier before using a reward.</p>{% elif snapshot.updates_pending %}<p role="status">A purchase is still processing.</p>{% elif earning_paused %}<p role="status">Points earning is currently paused at the register.</p>{% endif %}
-{% if scan_available %}<details><summary>Show my member code</summary><div class="scan"><img width="220" height="220" alt="Member QR code for the cashier" src="/rewards/app/card.png" loading="lazy"><p>Show this code before the cashier takes payment.</p>{% if wallet_available %}<p>To add a Wallet card, ask the cashier for your personal sign-up QR.</p>{% endif %}</div></details>{% endif %}</section>
+{% if scan_available and not snapshot.needs_review %}<details><summary>Show my member code</summary><div class="scan"><img width="220" height="220" alt="Member QR code for the cashier" src="/rewards/app/card.png" loading="lazy"><p>Show this code before the cashier takes payment.</p>{% if wallet_available %}<p>To add a Wallet card, ask the cashier for your personal sign-up QR.</p>{% endif %}</div></details>{% endif %}</section>
 {% else %}<section class="card"><p class="label">Degen Collectibles</p><h1>Degen Rewards</h1><p>Earn 1 point per $1 on eligible in-store merchandise.{% if redemption_available %} Use points for money off at the register.{% endif %}</p>
 {% if earning_paused %}<p role="status">In-store points earning is not active yet.</p>{% endif %}
 <a class="button" href="/rewards/app/login">Sign in to see my points</a></section>{% endif %}
@@ -25,6 +25,16 @@
 {% if announcements or signup_url %}<section><h2>From the store</h2>{% for message in announcements %}<p>{{ message }}</p>{% endfor %}
 {% if signup_url %}<a class="button" href="{{ signup_url }}">View allocation sign-up</a>{% endif %}</section>{% endif %}
 <form method="post" action="/rewards/app/logout"><button>Sign out</button></form>
-<details><summary>Manage web account</summary><p>Closing your rewards web account immediately revokes your current member QR code and wallet cards and ends web access. The store keeps purchase and points records; you can reopen web access later to get a new code.</p>
+<details><summary>Manage web account</summary><p>Closing your rewards web account immediately revokes your current member QR code and wallet cards and ends web access. The store keeps purchase and points records. You can reopen access later to get a new code. For deletion, see Privacy and data deletion below.</p>
 <form method="post" action="/rewards/app/delete"><button>Confirm and close my rewards web account</button></form></details>{% endif %}{% endif %}
+<section id="privacy"><details><summary>Privacy and data deletion</summary>
+<p>Degen Collectibles uses your Shopify customer ID to match in-store purchases, rewards, returns and your member code. Shopify handles sign-in. This site uses cookies to keep you signed in.</p>
+<p>To request deletion of your Degen Rewards account and associated data, sign in and choose Request account deletion. This closes access and revokes your code and Wallet cards immediately. The store must process the request separately. This does not delete your Shopify account. Closing access alone keeps purchase and points records.</p>
+{% include 'rewards_deletion_terms.html' %}
+{% if (snapshot is defined and snapshot) or closed_account %}<details><summary>Request account deletion</summary>
+<p>Access will close now. You cannot reopen it while your request is pending.</p>
+<form method="post" action="/rewards/app/delete?action=request-deletion"><button>Confirm deletion request</button></form></details>
+{% else %}<a href="/rewards/app/login">Sign in to manage your account</a>{% endif %}
+<p>For help or if you cannot sign in, email <a href="mailto:degencollectiblesllc@gmail.com?subject=Degen%20Rewards%20deletion">degencollectiblesllc@gmail.com</a>. Never send your sign-in code.</p></details></section>
+<p><a href="?info=support">Get help</a> · <a href="?info=privacy">Privacy</a> · <a href="?info=delete">Deletion instructions</a></p>
 </main></body></html>

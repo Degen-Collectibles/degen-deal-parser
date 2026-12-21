@@ -240,6 +240,11 @@ def test_account_closure_enforces_origin_revokes_pos_qr_and_wallet_cards_and_sup
 
     # Immediately revoked at POS: old QR code, wallet card, and live enrollment link all stop working.
     assert member_codes.resolve(store.engine, settings, SHOP, original_code) is None
+    import pytest
+    with pytest.raises(wallet.WalletError):
+        wallet.create(store.engine, settings, SHOP, '101', 's' * 64)
+    with pytest.raises(member_codes.MemberCodeError):
+        member_codes.issue(store.engine, settings, SHOP, '101')
     assert not wallet.valid(store.engine, settings, enrollment_token)
     with store.engine.connect() as conn:
         revoked_at = conn.execute(text("SELECT revoked_at FROM loyalty_wallet_card WHERE serial = :s"), {'s': 'c' * 32}).scalar_one()
@@ -280,12 +285,19 @@ def test_schema_and_readiness_validate_customer_web_table_and_settings(store):
     assert not readiness.ready(store.engine, bad_cfg, SimpleNamespace())
     assert 'customer_session_key_invalid' in customer_account.gates(bad_cfg)
 
+    assert not readiness.ready(store.engine, customer_settings(
+        loyalty_native_app_enabled=True, loyalty_pilot_enabled=False,
+        loyalty_processing_enabled=False, loyalty_posting_enabled=False), SimpleNamespace())
+
     # Dropping rewards_app_member must fail readiness when customer web is enabled.
     with store.engine.begin() as conn:
         conn.execute(text('DROP TABLE rewards_app_member'))
     assert not schema_ready(store.engine, include_customer=True)
     assert not readiness.ready(store.engine, valid_cfg, SimpleNamespace())
     assert schema_ready(store.engine, include_customer=False)
+    assert not readiness.ready(store.engine, customer_settings(
+        loyalty_customer_app_enabled=False, loyalty_member_scan_enabled=True,
+        loyalty_processing_enabled=False, loyalty_posting_enabled=False), SimpleNamespace())
 
 
 def test_atomic_card_issuance_cannot_issue_code_for_closed_account_and_races_cleanly_with_closure(store):
@@ -316,3 +328,46 @@ def test_atomic_card_issuance_cannot_issue_code_for_closed_account_and_races_cle
         f_consume.result()
     assert customer_account.is_closed(store.engine, SHOP, '101')
     assert not wallet.valid(store.engine, settings, token)
+
+
+def test_web_deletion_request_is_origin_protected_and_scoped_to_member(store, monkeypatch):
+    settings = customer_settings()
+    mock_shopify_oauth(monkeypatch, customer_id='101')
+    client = make_client(store, settings)
+    url = rewards.ROOT + '/delete?action=request-deletion'
+    assert 'Privacy and data deletion' in client.get(rewards.ROOT + '/').text
+    assert client.post(url, headers={'Origin': BASE}).status_code == 401
+    sign_in(client)
+    assert client.post(url, headers={'Origin': 'https://other.example'}).status_code == 403
+    assert 'Account deletion requested' in client.post(url, headers={'Origin': BASE}).text
+    assert customer_account.deletion_pending(store.engine, SHOP, '101')
+    assert "it's done" in client.get(rewards.ROOT + '/?info=delete').text
+    start = client.get(rewards.ROOT + '/login', follow_redirects=False)
+    state = parse_qs(urlsplit(start.headers['location']).query)['state'][0]
+    assert client.get(rewards.ROOT + '/callback', params={'state': state, 'code': 'abc'}).status_code == 409
+    assert client.post(rewards.ROOT + '/reopen', headers={'Origin': BASE}).status_code == 409
+    assert not customer_account.deletion_pending(store.engine, SHOP, '102')
+
+
+@pytest.mark.parametrize('info,expected', [
+    ('support', 'Missing a purchase?'),
+    ('privacy', 'How your membership works'),
+    ('delete', 'Confirm deletion request'),
+])
+def test_information_links_work_without_session_and_never_reveal_balance(store, monkeypatch, info, expected):
+    mock_shopify_oauth(monkeypatch, customer_id='101')
+    add_entry(store.engine, 7654, customer='101')
+    client = make_client(store, customer_settings())
+    path = rewards.ROOT + '/?info=' + info
+    anonymous = client.get(path)
+    assert anonymous.status_code == 200 and expected in anonymous.text
+    if info in ('privacy','delete'):
+        assert 'within 30 days' in anonymous.text and 'email you' in anonymous.text
+        assert 'required transaction and audit records' in anonymous.text
+    assert 'set-cookie' not in anonymous.headers and 'no-store' in anonymous.headers['cache-control']
+    sign_in(client)
+    assert client.get(path).text == anonymous.text
+    assert '7,654' not in anonymous.text and '<form' not in anonymous.text
+    assert not customer_account.is_closed(store.engine, SHOP, '101')
+    disabled = make_client(store, customer_settings(loyalty_customer_app_enabled=False))
+    assert disabled.get(path).text == anonymous.text

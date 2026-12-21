@@ -40,6 +40,27 @@
 <h1>POS loyalty</h1>
 <p>Earn 1 point per eligible dollar spent in store.</p>
 <p class="muted">Attach an existing customer in Shopify POS using email or phone. Use their Shopify customer ID to check points here.</p>
+<p class="muted">For a missing balance, confirm that the invited email and the in-store profile belong to the same customer. If two profiles match, pause and ask a manager. Do not create another profile or transfer points.</p>
+{% if deletion_requests %}<section class="alert"><h2>Pending rewards deletion requests</h2>
+<p>Jeffrey reviews this queue. Verify the Shopify customer, remove non-required rewards data,
+retain required transaction and audit records, then email confirmation to the verified account address.
+Recording completion only closes the request. It does not erase data, send email or reopen access.</p>
+<p>Jeffrey owns these requests. Target completion within 30 days of receipt. Verify the Shopify customer ID and email before contacting the member. Escalate mismatches before proceeding.</p>
+<p>Keep only required transaction and audit records and remove other rewards data through the approved process. Email confirmation after completion. Do not delete Shopify orders or change points here.</p>
+{% for item in deletion_requests %}<p>Customer #{{ item.customer }} &middot; Received {{ item.requested_at.strftime('%Y-%m-%d %H:%M') }} UTC
+&middot; Target {{ item.target_at.strftime('%Y-%m-%d %H:%M') }} UTC
+{% if item.target_at < as_of %}<strong>Past target</strong>{% endif %}</p>
+<details><summary>Record completed request for #{{ item.customer }}</summary>
+<form method="post" action="/loyalty/deletion-completed">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="request_id" value="{{ item.id }}">
+<input type="hidden" name="received" value="{{ item.requested_at.isoformat() }}">
+<label>Case reference (no personal data) <input name="reference" required maxlength="80" pattern="[a-zA-Z0-9_\-]+"></label>
+<label><input type="checkbox" name="confirmed" value="fulfilled" required>
+I verified erasure and the confirmation email for #{{ item.customer }}.</label>
+<button type="submit">Record completion</button></form></details>{% endfor %}
+{% if deletion_requests|length == 50 %}<a href="?page={{ page + 1 }}">Next deletion requests</a>{% endif %}
+</section>{% endif %}
 {% if gates %}<section class="alert"><strong>Points updates are paused.</strong><p class="small">Displayed balances may be waiting for recent purchases or refunds.</p></section>{% endif %}
 <form method="get" action="/loyalty">
 <label>Shopify customer ID <input name="customer_id" value="{{ customer_id }}" placeholder="Shopify customer ID" maxlength="100"></label>

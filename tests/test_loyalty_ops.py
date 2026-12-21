@@ -202,3 +202,53 @@ def test_navigation_lookup_failure_cannot_break_shared_pages(ops,monkeypatch):
     def broken(*a):raise OperationalError('synthetic',{},Exception())
     monkeypatch.setattr(access,'has_permission',broken)
     assert c.get('/loyalty').status_code==200
+
+
+def test_account_deletion_list_restricted_to_correction_admin_and_current_shop(ops):
+    from datetime import datetime
+    from app.loyalty.models import RewardsDeletionRequest
+    c, store, uid, _ = ops
+    login(c)
+    with Session(store.engine) as s:
+        s.add(RewardsDeletionRequest(shop=POLICY.shop_domain, customer='556677', requested_at=datetime(2024, 2, 1, 14, 30)))
+        s.add(RewardsDeletionRequest(shop='other.myshopify.com', customer='998877'))
+        s.commit()
+    html = c.get('/loyalty').text
+    assert 'Target 2024-03-02 14:30 UTC' in html and 'Past target' in html
+    assert 'Jeffrey owns' in html and 'within 30 days' in html and 'Email confirmation' in html
+    assert 'Customer #556677' in html and 'Customer #998877' not in html
+    assert 'Customer #556677' not in c.get('/loyalty?customer_id=3').text
+    with Session(store.engine) as s:
+        s.add(RolePermission(role='admin',resource_key='admin.loyalty.correct',is_allowed=False))
+        s.commit()
+    assert 'Customer #556677' not in c.get('/loyalty').text
+
+
+def test_complete_deletion_requires_admin_and_manual_confirmation(ops):
+    from app.loyalty import customer_account
+    from app.loyalty.models import RewardsDeletionRequest
+    c, store, uid, _ = ops
+    shop = POLICY.shop_domain
+    customer_account.close_account(store.engine, shop, '101', request_deletion=True)
+    token = login(c)
+    with Session(store.engine) as s:
+        item = s.exec(select(RewardsDeletionRequest)).one()
+        body = dict(request_id=item.id, received=item.requested_at.isoformat(),
+                    reference='case_1', confirmed='fulfilled', csrf_token=token)
+    url = '/loyalty/deletion-completed'
+    for field, value, expected in [('csrf_token','bad',403),('confirmed','no',400),
+                                   ('received','stale',409),('request_id',999,409)]:
+        assert c.post(url, data={**body, field:value}).status_code == expected
+    assert customer_account.deletion_pending(store.engine, shop, '101')
+    assert c.post(url, data=body, follow_redirects=False).status_code == 303
+    assert c.post(url, data=body).status_code == 409
+    assert not customer_account.deletion_pending(store.engine, shop, '101')
+    assert customer_account.is_closed(store.engine, shop, '101')
+    with Session(store.engine) as s:
+        entry = s.exec(select(AuditLog).where(AuditLog.action=='loyalty.deletion_completed')).one()
+        assert entry.actor_user_id == uid
+        user = s.get(User, uid)
+        user.role = 'cashier'
+        s.add(user)
+        s.commit()
+    assert c.post(url, data=body).status_code == 403
