@@ -286,6 +286,9 @@ class Settings(BaseSettings):
     # Configure both on every web/worker process. Partial configuration denies benefits.
     loyalty_native_app_enabled: bool = Field(default=False, alias="LOYALTY_NATIVE_APP_ENABLED")
     loyalty_pilot_enabled: bool = Field(default=False, alias="LOYALTY_PILOT_ENABLED")
+    # Comma-separated shop.myshopify.com:trade-night:123 or shop.myshopify.com:release-day:456.
+    # Use numeric Shopify order IDs (not receipt numbers). Retain prior entries for historical cards.
+    loyalty_event_orders: str = Field(default="", repr=False, alias="LOYALTY_EVENT_ORDERS")
     loyalty_pilot_customer_ids: str | None = Field(default=None, repr=False, alias="LOYALTY_PILOT_CUSTOMER_IDS")
     loyalty_pos_read_enabled: bool = Field(default=False, alias="LOYALTY_POS_READ_ENABLED")
     loyalty_pos_all_staff_enabled: bool = Field(default=False, alias="LOYALTY_POS_ALL_STAFF_ENABLED")

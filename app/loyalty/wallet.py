@@ -103,6 +103,8 @@ def create(engine, settings, shop, customer, session_hash, *, now=None):
         if engine.dialect.name == 'postgresql':
             session.execute(text('SELECT pg_advisory_xact_lock(:key)'),
                             {'key': _lock_key('loyalty-wallet-create', shop, gid)})
+        if member_codes.access_blocked(session, shop, gid):
+            raise WalletError('wallet_enrollment_unavailable')
         session.exec(delete(Enrollment).where(Enrollment.expires_at < now - KEEP))
         session.exec(update(Enrollment).where(Enrollment.shop == shop, Enrollment.customer_id == gid,
                                               Enrollment.used_at.is_(None), Enrollment.expires_at > now)

@@ -16,12 +16,19 @@ def ready(engine, settings, state):
         return False
     flags = ('loyalty_pos_read_enabled', 'loyalty_receiving_enabled',
              'loyalty_processing_enabled', 'loyalty_posting_enabled', 'loyalty_redemption_enabled',
-             'loyalty_customer_app_enabled', 'loyalty_levels_enabled')
+             'loyalty_customer_app_enabled', 'loyalty_levels_enabled',
+             'loyalty_native_app_enabled', 'loyalty_member_scan_enabled', 'loyalty_wallet_enrollment_enabled')
     if not any(getattr(settings, flag, False) for flag in flags):
         return True
     try:
         include_customer = bool(getattr(settings, 'loyalty_customer_app_enabled', False))
-        if not schema_ready(engine, include_customer=include_customer): return False
+        if getattr(settings, 'loyalty_native_app_enabled', False) and (
+            not include_customer or not getattr(settings, 'loyalty_pilot_enabled', False)
+        ):
+            return False
+        uses_member_codes = (getattr(settings, 'loyalty_member_scan_enabled', False)
+                             or getattr(settings, 'loyalty_wallet_enrollment_enabled', False))
+        if not schema_ready(engine, include_customer=include_customer or uses_member_codes): return False
         if include_customer and customer_app_gates(settings): return False
         if getattr(settings, 'loyalty_levels_enabled', False) and levels_gates(settings): return False
         if settings.loyalty_pos_read_enabled:

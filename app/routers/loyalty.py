@@ -10,14 +10,14 @@ from ..auth import has_permission
 from ..config import get_settings
 from ..csrf import CSRFProtectedRoute
 from ..db import engine
-from ..models import User
+from ..models import AuditLog, User
 from ..loyalty.config import posting_gates,processing_gates,policy_from_settings
 from ..loyalty.domain import Review,gid,fingerprint
 from ..loyalty.models import LoyaltyAccount,LoyaltyEntitlement,LoyaltyInbox,LoyaltyLedger,LoyaltyReconciliation
 from ..loyalty.schema import schema_ready
 from ..loyalty.service import Store
 from ..loyalty import ops
-from ..loyalty.models import LoyaltyRedemption
+from ..loyalty.models import LoyaltyRedemption, RewardsDeletionRequest, now_utc
 from ..loyalty.redemption import Redemptions, RedemptionError
 from .. import shared
 
@@ -77,9 +77,18 @@ def loyalty_page(request:Request,customer_id:str=Query(default='',max_length=100
     except Review:raise HTTPException(400,'use_shopify_customer_or_order_id') from None
     ready=schema_ready(store.engine)
     history_orders={};rows=[];history=[];inbox=[];scan=None;balance=None;counts=[];can_correct=False;can_replay=False;rewards=[]
+    deletion_requests=[]
     if ready:
         with Session(store.engine) as s:
             can_correct=has_permission(s,user,'admin.loyalty.correct');can_replay=has_permission(s,user,'admin.loyalty.reconcile')
+            if can_correct and schema_ready(store.engine, include_customer=True):
+                pending = select(RewardsDeletionRequest).where(
+                    RewardsDeletionRequest.shop == settings.loyalty_shop_domain)
+                if customer:
+                    pending = pending.where(RewardsDeletionRequest.customer == customer.rsplit('/', 1)[-1])
+                deletion_requests = s.exec(pending.order_by(
+                    RewardsDeletionRequest.requested_at, RewardsDeletionRequest.id
+                ).offset(page * 50).limit(50)).all()
             if can_correct or can_replay:
                 reward_query=select(LoyaltyRedemption).where(LoyaltyRedemption.shop==settings.loyalty_shop_domain)
                 if customer:reward_query=reward_query.where(LoyaltyRedemption.customer_id==customer)
@@ -104,7 +113,7 @@ def loyalty_page(request:Request,customer_id:str=Query(default='',max_length=100
                 scan=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==settings.loyalty_shop_domain)).first()
     gates=list(dict.fromkeys(posting_gates(settings)+([] if ready else ['schema_not_ready'])))
     response=shared.templates.TemplateResponse(request=request,name='loyalty.html',context=dict(request=request,current_user=user,title='POS loyalty',
-        rows=rows,history=history,history_orders=history_orders,inbox=inbox,scan=scan,balance=balance,counts=counts,customer_id=customer_id,order_id=order_id,
+        deletion_requests=deletion_requests,as_of=now_utc(),rows=rows,history=history,history_orders=history_orders,inbox=inbox,scan=scan,balance=balance,counts=counts,customer_id=customer_id,order_id=order_id,
         page=page,gates=gates,receiving=settings.loyalty_receiving_enabled,processing=settings.loyalty_processing_enabled,posting=settings.loyalty_posting_enabled,
         can_correct=can_correct,can_replay=can_replay,diagnostics=can_correct or can_replay,rewards=rewards,
         evidence_hashes={row.id:fingerprint(json.loads(row.observed_evidence_json)) for row in rows} if can_correct else {},
@@ -177,6 +186,34 @@ def replay_orders(request:Request,ids:str=Form(max_length=300),request_key:str=F
         ops.replay(store,settings.loyalty_shop_domain,[int(v) for v in ids.split(',')],request_key,lambda s,p:authorize(s,request,p))
     except ValueError:raise HTTPException(400,'invalid_replay_request') from None
     return RedirectResponse('/loyalty',status_code=303)
+
+
+@router.post('/loyalty/deletion-completed')
+def record_completed_deletion(request: Request, request_id: int = Form(gt=0),
+                              received: str = Form(max_length=40), confirmed: str = Form(),
+                              reference: str = Form(pattern=r'^[A-Za-z0-9_-]{1,80}$')):
+    """Record manual fulfillment only. This action never deletes customer data or sends mail."""
+    auth(request, 'admin.loyalty.correct')
+    if confirmed != 'fulfilled':
+        raise HTTPException(400, 'manual_confirmation_required')
+    shop = settings.loyalty_shop_domain
+    if not shop or not schema_ready(store.engine, include_customer=True):
+        raise HTTPException(503, 'customer_schema_unavailable')
+
+    def complete(session):
+        actor = authorize(session, request, 'admin.loyalty.correct')
+        item = session.exec(select(RewardsDeletionRequest).where(
+            RewardsDeletionRequest.shop == shop, RewardsDeletionRequest.id == request_id
+        ).with_for_update()).first()
+        if not item or item.requested_at.isoformat() != received:
+            raise HTTPException(409, 'deletion_request_changed')
+        session.add(AuditLog(actor_user_id=actor.id, action='loyalty.deletion_completed',
+            resource_key='admin.loyalty.correct', details_json=json.dumps({
+                'shop': shop, 'request_id': request_id, 'received': received, 'reference': reference,
+                'customer': item.customer, 'manual_erasure_and_email_confirmed': True})))
+        session.delete(item)  # Only the resolved queue entry. Access stays closed.
+    store.transaction(complete)
+    return RedirectResponse('/loyalty', status_code=303)
 
 
 @router.post('/loyalty/correct')
