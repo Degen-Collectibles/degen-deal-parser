@@ -10,7 +10,9 @@ import hashlib
 import json
 import re
 
-RULE_VERSION = 'pos-usd-physical-v2'
+RULE_VERSION = 'pos-usd-physical-v3'
+MAX_POS_TENDER_LEAD = timedelta(seconds=2)
+MAX_POS_CREATION_LAG = timedelta(seconds=1)
 MAX_CENTS = 1_000_000_000_000
 
 
@@ -158,9 +160,16 @@ def _calculate(o, policy, attachment):
     if min(paid_times) < policy.launch_at:
         return Entitlement('excluded', 'prelaunch')
     paid_at = max(paid_times)
-    # POS can record a successful tender one second before Shopify creates the order.
-    same_pos_second = paid_at == processed and created - paid_at <= timedelta(seconds=1)
-    if (paid_at < created and not same_pos_second) or updated < paid_at:
+    # POS records tender, processing, and creation separately. Allow only
+    # the short ordered sequence seen at checkout. Keep the actual tender
+    # time for launch eligibility and the customer attachment deadline.
+    if paid_at < created and not (
+        paid_at <= processed <= created
+        and created - paid_at <= MAX_POS_TENDER_LEAD
+        and created - processed <= MAX_POS_CREATION_LAG
+    ):
+        raise Review('timestamp_conflict')
+    if updated < paid_at:
         raise Review('timestamp_conflict')
     if o['customer_id'] is None:
         return Entitlement('pending', 'customer_unattached')

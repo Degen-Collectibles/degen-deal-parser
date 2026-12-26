@@ -122,12 +122,13 @@ def test_concurrent_creation_recovers_only_verified_same_code(conflicting):
 
 
 @pytest.mark.parametrize('node,provider_id,expected',[
-    ({'codeDiscount':{'title':'Degen reward 1','status':'EXPIRED','asyncUsageCount':0}},'gid://shopify/DiscountCodeNode/1',True),
-    ({'codeDiscount':{'title':'Degen reward 1','status':'ACTIVE','asyncUsageCount':0}},'gid://shopify/DiscountCodeNode/1',False),
-    ({'codeDiscount':{'title':'Degen reward 1','status':'EXPIRED','asyncUsageCount':1}},'gid://shopify/DiscountCodeNode/1',False),
-    ({'codeDiscount':{'title':'Someone else','status':'EXPIRED','asyncUsageCount':0}},'gid://shopify/DiscountCodeNode/1',False),
-    ({'codeDiscount':{'title':'Degen reward 1','status':'EXPIRED'}},'gid://shopify/DiscountCodeNode/1',False),
-    (None,None,True),   # never created at Shopify
+    ({'id':'gid://shopify/DiscountCodeNode/1','codeDiscount':{'title':'Degen reward 1','status':'EXPIRED','asyncUsageCount':0}},'gid://shopify/DiscountCodeNode/1',True),
+    ({'id':'gid://shopify/DiscountCodeNode/1','codeDiscount':{'title':'Degen reward 1','status':'ACTIVE','asyncUsageCount':0}},'gid://shopify/DiscountCodeNode/1',False),
+    ({'id':'gid://shopify/DiscountCodeNode/1','codeDiscount':{'title':'Degen reward 1','status':'EXPIRED','asyncUsageCount':1}},'gid://shopify/DiscountCodeNode/1',False),
+    ({'id':'gid://shopify/DiscountCodeNode/1','codeDiscount':{'title':'Someone else','status':'EXPIRED','asyncUsageCount':0}},'gid://shopify/DiscountCodeNode/1',False),
+    ({'id':'gid://shopify/DiscountCodeNode/1','codeDiscount':{'title':'Degen reward 1','status':'EXPIRED'}},'gid://shopify/DiscountCodeNode/1',False),
+    ({'id':'gid://shopify/DiscountCodeNode/2','codeDiscount':{'title':'Degen reward 1','status':'EXPIRED','asyncUsageCount':0}},'gid://shopify/DiscountCodeNode/1',False),
+    (None,None,False),   # a create could still be in flight
     (None,'gid://shopify/DiscountCodeNode/1',False),   # created, but no longer readable
 ])
 def test_unused_confirmation_requires_deactivated_code_with_zero_uses(node,provider_id,expected):

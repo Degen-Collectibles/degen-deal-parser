@@ -147,13 +147,58 @@ def test_rounding_does_not_disambiguate_two_different_tax_interpretations():
     o['refunds']=[r];o['refund_rounding_cents']=-1
     with pytest.raises(Review,match='refund_allocation'):calculate(o,POLICY,attachment())
 
-@pytest.mark.parametrize('seconds,processed_matches,accepted', [(1,True,True),(2,True,False),(1,False,False)])
-def test_pos_tender_immediately_before_order_creation(seconds, processed_matches, accepted):
-    paid = SALE - timedelta(seconds=seconds)
-    o = order(processed_at=(paid if processed_matches else SALE).isoformat())
-    o['payments'][0]['processed_at'] = paid.isoformat()
-    if accepted:
-        assert calculate(o, POLICY, attachment()).points == 20
-    else:
-        with pytest.raises(Review, match='timestamp_conflict'):
-            calculate(o, POLICY, attachment())
+@pytest.mark.parametrize('created_delay,processed_delay', [
+    # Observed (order creation - payment, processing - payment) in seconds.
+    (2, 1), (1, 1), (2, 2), (0, -1), (0, 0),
+    (1, 0),
+])
+def test_pos_payment_and_order_recorded_in_sequence(created_delay, processed_delay):
+    created = SALE + timedelta(seconds=created_delay)
+    o = order(created_at=created.isoformat(), updated_at=created.isoformat(),
+              processed_at=(SALE + timedelta(seconds=processed_delay)).isoformat())
+    assert calculate(o, POLICY, attachment(at=created)).points == 20
+
+
+@pytest.mark.parametrize('created_delay,processed_delay', [
+    (2, 0), (2.000001, 1), (3, 3), (60, 60), (1, -1), (2, 3),
+])
+def test_early_tender_still_requires_bounded_order_chronology(created_delay, processed_delay):
+    created = SALE + timedelta(seconds=created_delay)
+    o = order(created_at=created.isoformat(), updated_at=created.isoformat(),
+              processed_at=(SALE + timedelta(seconds=processed_delay)).isoformat())
+    with pytest.raises(Review, match='timestamp_conflict'):
+        calculate(o, POLICY, attachment(at=created))
+
+
+def test_early_tender_cannot_cross_cutoff_or_extend_attachment_window():
+    created = SALE + timedelta(seconds=2)
+    o = order(created_at=created.isoformat(), updated_at=created.isoformat(),
+              processed_at=created.isoformat())
+    launch = Policy(POLICY.shop_domain, POLICY.shop_id, POLICY.locations, SALE + timedelta(seconds=1))
+    assert calculate(o, launch, attachment(at=created)).reason == 'prelaunch'
+    with pytest.raises(Review, match='attachment_outside_window'):
+        calculate(o, POLICY, attachment(at=created + timedelta(days=7)))
+    with pytest.raises(Review, match='attachment_outside_window'):
+        calculate(o, POLICY, attachment(at=SALE))
+    o['updated_at'] = SALE.isoformat()
+    with pytest.raises(Review, match='timestamp_conflict'):
+        calculate(o, POLICY, attachment(at=created))
+
+
+def test_split_tender_requires_full_payment_and_all_tenders_after_cutoff():
+    created = SALE + timedelta(seconds=2)
+    o = order(25000, created_at=created.isoformat(), updated_at=created.isoformat(),
+              processed_at=created.isoformat())
+    o['payments'][0]['cents'] = 10000
+    first = dict(o['payments'][0], id='gid://shopify/OrderTransaction/22',
+                 kind='CAPTURE', cents=15000, processed_at=(SALE - timedelta(seconds=10)).isoformat())
+    o['payments'].append(first)
+    assert calculate(o, POLICY, attachment(at=created)).points == 250
+    launch = Policy(POLICY.shop_domain, POLICY.shop_id, POLICY.locations, SALE)
+    assert calculate(o, launch, attachment(at=created)).reason == 'prelaunch'
+    first['cents'] -= 1
+    with pytest.raises(Review, match='payment_unverified'):
+        calculate(o, POLICY, attachment(at=created))
+    first['status'] = 'PENDING'
+    with pytest.raises(Review, match='payment_unverified'):
+        calculate(o, POLICY, attachment(at=created))

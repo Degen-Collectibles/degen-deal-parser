@@ -18,6 +18,26 @@ def pilot_customers(settings):
     return frozenset(gid('Customer', v) for v in ids)
 
 
+def pilot_matches_program(engine, settings):
+    """Check the current shop's pin without creating or migrating program state."""
+    from sqlmodel import Session
+    with Session(engine) as session:
+        return pilot_matches_session(session, settings)
+
+
+def pilot_matches_session(session, settings):
+    from sqlmodel import select
+    from .models import LoyaltyReconciliation
+    try:
+        pilot_customers(settings)
+        shop = shop_domain(settings)
+        pin = session.exec(select(LoyaltyReconciliation.policy_hash).where(
+            LoyaltyReconciliation.shop == shop)).first()
+        return not pin or policy_from_settings(settings).digest() == pin
+    except (Review, AttributeError):
+        return False
+
+
 def pilot_allows(settings, customer):
     try:
         allowed = pilot_customers(settings)

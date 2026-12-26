@@ -200,6 +200,11 @@ class DiscountProvider:
     async def deactivate(self,row):
         node=(await self.query(LOOKUP,{'code':row.code}))['codeDiscountNodeByCode']
         if node is None: return
+        if row.provider_id is None:
+            # A previous create may have succeeded without its ID reaching our database.
+            verify_discount(row, node)
+        elif node.get('id') != row.provider_id:
+            raise RedemptionError('discount_identity_conflict')
         if node['codeDiscount'].get('title')!=f'Degen reward {row.id}':
             raise RedemptionError('discount_identity_conflict')
         result=(await self.query(DEACTIVATE,{'id':node['id']}))['discountCodeDeactivate']
@@ -209,12 +214,13 @@ class DiscountProvider:
     async def confirmed_unused(self,row):
         """True only when Shopify shows this exact code deactivated with zero uses."""
         node=(await self.query(USAGE,{'code':row.code}))['codeDiscountNodeByCode']
-        if node is None:
-            # Never created at Shopify, so it cannot have been used.
-            return not row.provider_id
-        discount=node.get('codeDiscount') or {}
-        return (discount.get('title')==f'Degen reward {row.id}' and discount.get('status')=='EXPIRED'
-                and discount.get('asyncUsageCount')==0)
+        # Absence can race an in-flight create or a delayed readback. Keep the hold.
+        if not node or not row.provider_id or node.get('id') != row.provider_id:
+            return False
+        discount = node.get('codeDiscount') or {}
+        uses = discount.get('asyncUsageCount')
+        return (discount.get('title') == f'Degen reward {row.id}' and discount.get('status') == 'EXPIRED'
+                and type(uses) is int and uses == 0)
 
     async def order_evidence(self,row):
         # Search is a discovery hint only. Canonical evidence and exact code are checked.

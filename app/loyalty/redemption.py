@@ -13,9 +13,11 @@ from sqlalchemy import func, or_, and_
 from sqlmodel import Session, select
 from .domain import gid, fingerprint
 from .models import LoyaltyAccount as Account, LoyaltyEntitlement as Entitlement
-from .models import LoyaltyLedger as Ledger, LoyaltyRedemption as Redemption
-from .service import dump, naive, insert_missing, canonical_evidence
+from .models import LoyaltyInbox, LoyaltyLedger as Ledger, LoyaltyRedemption as Redemption
+from .service import dump, naive, insert_missing, canonical_evidence, pin_program
+from .queries import purchase_under_reversal
 from .reward_policy import Reward
+from .member_codes import discount_blocked
 
 HOLD_STATES = ('reserved', 'ready', 'cancelling', 'review')
 REWARD_REASONS = ('reward_redeemed', 'reward_restored')
@@ -42,15 +44,17 @@ def available(s, account):
 
 
 def disputed_earnings(s, account):
+    # Withhold only the affected purchase. Multiple deliveries for that order
+    # must not subtract its earnings more than once or consume unrelated points.
     return int(s.exec(select(func.coalesce(func.sum(Entitlement.posted_points), 0)).where(
         Entitlement.account_id == account.id, Entitlement.shop == account.shop,
-        Entitlement.status == 'review', Entitlement.posted_points > 0)).one())
+        Entitlement.posted_points > 0,
+        or_(Entitlement.status.in_(('review', 'pending', 'shadow')), purchase_under_reversal()))).one())
 
 
 def receipt_evidence_current(s, row, evidence):
     if evidence is None:
         return row.order_id is None
-    from .models import LoyaltyInbox
     refunds = {r['id'] for r in evidence.get('refunds', [])}
     updated = naive(evidence['updated_at']) if evidence.get('updated_at') else None
     receipts = s.exec(select(LoyaltyInbox).where(LoyaltyInbox.shop == row.shop,
@@ -62,13 +66,30 @@ def receipt_evidence_current(s, row, evidence):
     return True
 
 
+def _lock_checkout(session, shop, redemption_id):
+    # Read only the key before waiting. A cached ORM instance would retain its
+    # pre-lock state even when another transaction settled during the wait.
+    match = (Redemption.shop == shop, Redemption.id == redemption_id)
+    account_id = session.exec(select(Redemption.account_id).where(*match)).first()
+    if account_id is None:
+        raise RedemptionError('redemption_not_found')
+    account = session.exec(select(Account).where(
+        Account.shop == shop, Account.id == account_id).with_for_update()).one()
+    row = session.exec(select(Redemption).where(
+        *match, Redemption.account_id == account.id).with_for_update()).one()
+    if row.customer_id != account.customer_id:
+        raise RedemptionError('identity_review')
+    return account, row
+
+
 class Redemptions:
-    def __init__(self, store, *, posting_allowed=lambda: True, policy_getter=None):
+    def __init__(self, store, *, posting_allowed=lambda: True, policy_getter=None, issuance_allowed=lambda: True):
         self.store = store
+        self.issuance_allowed = issuance_allowed
         self.posting_allowed = posting_allowed
         self.policy_getter = policy_getter
 
-    def require_ready(self, shop, session=None, *, customer=None):
+    def require_ready(self, shop, session=None, *, customer=None, pin=True):
         if not self.posting_allowed():
             raise RedemptionError('posting_paused')
         if self.policy_getter is None:
@@ -79,18 +100,52 @@ class Redemptions:
             if customer is not None and not policy.allows_customer(customer):
                 raise RedemptionError('customer_unavailable')
             # Serialize with earning-policy updates before taking an account lock.
-            insert_missing(s, LoyaltyReconciliation, dict(shop=shop), ['shop'])
+            if pin:
+                insert_missing(s, LoyaltyReconciliation, dict(shop=shop), ['shop'])
             program = s.exec(select(LoyaltyReconciliation).where(
-                LoyaltyReconciliation.shop == shop).with_for_update()).one()
-            if policy.shop_domain != shop or (program.policy_hash and program.policy_hash != policy.digest()):
+                LoyaltyReconciliation.shop == shop).with_for_update()).first()
+            if not program or policy.shop_domain != shop:
                 raise RedemptionError('program_policy_changed')
-            # Initial pin only; an existing digest is never silently migrated.
-            if not program.policy_hash:
-                program.policy_hash = policy.digest(); s.add(program)
+            if pin:
+                if not pin_program(program, policy):
+                    raise RedemptionError('program_policy_changed')
+            elif program.policy_hash != policy.digest():
+                raise RedemptionError('program_policy_changed')
         if session is not None:
             check(session)
         else:
             self.store.transaction(check)
+
+    def _issuable(self, s, reservation, *, now=None):
+        """Revalidate under the same locks used by settlement. No provider I/O here."""
+        if not self.issuance_allowed():
+            raise RedemptionError('redemption_unavailable')
+        self.require_ready(reservation.shop, s, customer=reservation.customer_id, pin=False)
+        account, row = _lock_checkout(s, reservation.shop, reservation.id)
+        if (row.account_id != reservation.account_id or row.customer_id != reservation.customer_id
+                or row.session_hash != reservation.session_hash or row.code != reservation.code
+                or row.eligibility_json != reservation.eligibility_json):
+            raise RedemptionError('redemption_not_found')
+        if row.state not in ('reserved', 'ready'):
+            return row
+        if account.identity_hold or discount_blocked(s, account.shop, account.customer_id, lock=True):
+            raise RedemptionError('customer_unavailable')
+        if not self.issuance_allowed():
+            raise RedemptionError('redemption_unavailable')
+        if row.order_id or row.debit_ledger_id:
+            raise RedemptionError('redemption_not_ready')
+        if naive(now) >= row.expires_at:
+            raise RedemptionError('reward_expired')
+        balance, held = available(s, account)
+        if balance - disputed_earnings(s, account) < held:
+            raise RedemptionError('insufficient_points')
+        return row
+
+    def issuance_snapshot(self, reservation, *, customer=None, session_hash=None):
+        if ((customer is not None and gid('Customer', customer) != reservation.customer_id)
+                or (session_hash is not None and session_hash != reservation.session_hash)):
+            raise RedemptionError('redemption_not_found')
+        return self.store.transaction(lambda s: self._issuable(s, reservation))
 
     def issuance_ready(self, shop):
         # Read-only status: never initialize or change program policy here.
@@ -166,10 +221,14 @@ class Redemptions:
                 raise RedemptionError('invalid_variants')
         current = naive(now).replace(microsecond=0)
         def operation(s):
+            if not self.issuance_allowed():
+                raise RedemptionError('redemption_unavailable')
             self.require_ready(shop, s, customer=customer)
             account = s.exec(select(Account).where(Account.shop == shop, Account.customer_id == customer).with_for_update()).first()
-            if not account or account.identity_hold:
+            if not account or account.identity_hold or discount_blocked(s, shop, customer, lock=True):
                 raise RedemptionError('customer_unavailable')
+            if not self.issuance_allowed():
+                raise RedemptionError('redemption_unavailable')
             previous = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.request_key == request_key)).first()
             if previous:
                 if (previous.customer_id != customer or previous.session_hash != session_hash
@@ -211,14 +270,29 @@ class Redemptions:
             return dict(redemption_id=row.id,state=row.state,request_key=row.request_key,can_cancel=row.debit_ledger_id is None,
                 points=row.points,discount_cents=row.discount_cents,minimum_cents=row.minimum_cents) if row else None
 
-    def transition(self, shop, id, state, *, provider_id=None, reason='', now=None):
+    def transition(self, shop, id, state, *, provider_id=None, reason='', now=None, reservation=None):
         allowed = {'ready': ('reserved', 'ready'), 'cancelling': ('reserved', 'ready', 'cancelling', 'review'),
                    'review': HOLD_STATES + ('committed',)}
         if state not in allowed:
             raise RedemptionError('invalid_transition')
+        if state == 'ready':
+            reservation = reservation or self.get(shop, id)
+            if reservation.shop != shop or reservation.id != id:
+                raise RedemptionError('redemption_not_found')
+
         def operation(s):
-            row = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id).with_for_update()).one()
+            if state == 'ready':
+                # Funding verification and the ready transition must commit together.
+                row = self._issuable(s, reservation, now=now)
+            else:
+                row = s.exec(select(Redemption).where(
+                    Redemption.shop == shop, Redemption.id == id).with_for_update()).one()
             if row.state not in allowed[state]:
+                return row
+            # Deactivation waited on the provider. An observed sale or a debit
+            # under this row lock supersedes an earlier inconclusive lookup.
+            if (state == 'review' and reason == 'unused_code_requires_review'
+                    and (row.order_id or row.debit_ledger_id)):
                 return row
             if state == 'cancelling' and row.debit_ledger_id:
                 raise RedemptionError('reward_already_spent')
@@ -246,7 +320,7 @@ class Redemptions:
                 policy = self.policy_getter()
                 program = s.exec(select(LoyaltyReconciliation).where(
                     LoyaltyReconciliation.shop == shop).with_for_update()).first()
-                if policy.shop_domain != shop or (program and program.policy_hash and program.policy_hash != policy.digest()):
+                if policy.shop_domain != shop or (program and not pin_program(program, policy)):
                     raise RedemptionError('program_policy_changed')
             # Same ordering as the earning worker: entitlement -> account -> reservation.
             insert_missing(s, Entitlement, dict(shop=shop, order_id=order_id), ['shop','order_id'])
@@ -255,9 +329,7 @@ class Redemptions:
                 raise RedemptionError('program_policy_changed')
             if order.lease_token and order.lease_until and order.lease_until > current:
                 raise RedemptionError('order_busy')
-            row0 = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id)).one()
-            account = s.exec(select(Account).where(Account.id == row0.account_id, Account.shop == shop).with_for_update()).one()
-            row = s.exec(select(Redemption).where(Redemption.id == id).with_for_update()).one()
+            account, row = _lock_checkout(s, shop, id)
             if self.policy_getter is not None and not policy.allows_customer(row.customer_id):
                 raise RedemptionError('customer_unavailable')
             if row.manual_decision_hash and row.state != 'restored':
@@ -443,10 +515,7 @@ class Redemptions:
         one reward's value pending review, never a silent loss.
         """
         def operation(s):
-            row0 = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id)).first()
-            if row0 is None: raise RedemptionError('redemption_not_found')
-            s.exec(select(Account).where(Account.id == row0.account_id).with_for_update()).one()
-            row = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id).with_for_update()).one()
+            _, row = _lock_checkout(s, shop, id)
             if row.state == 'cancelled': return row
             if row.state != 'cancelling' or row.debit_ledger_id or row.order_id:
                 raise RedemptionError('reservation_not_releasable')
@@ -462,10 +531,7 @@ class Redemptions:
         key(reference)
         def operation(s):
             actor=authorize(s,'admin.loyalty.correct')
-            row0=s.exec(select(Redemption).where(Redemption.shop==shop,Redemption.id==id)).first()
-            if row0 is None: raise RedemptionError('redemption_not_found')
-            s.exec(select(Account).where(Account.id==row0.account_id).with_for_update()).one()
-            row=s.exec(select(Redemption).where(Redemption.shop==shop,Redemption.id==id).with_for_update()).one()
+            _, row = _lock_checkout(s, shop, id)
             if row.state=='cancelled': return row.id
             if (row.state!='review' or row.reason!='unused_code_requires_review' or
                 row.expires_at>naive() or row.debit_ledger_id or row.order_id):
@@ -485,10 +551,7 @@ class Redemptions:
         key(reference)
         def operation(s):
             actor = authorize(s, 'admin.loyalty.correct')
-            row0 = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id)).first()
-            if row0 is None: raise RedemptionError('redemption_not_found')
-            s.exec(select(Account).where(Account.id == row0.account_id).with_for_update()).one()
-            row = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id).with_for_update()).one()
+            _, row = _lock_checkout(s, shop, id)
             if row.manual_decision_hash: raise RedemptionError('reward_not_resolvable')
             if expected_hash != fingerprint(json.loads(row.evidence_json)):
                 raise RedemptionError('stale_order_snapshot')
@@ -520,13 +583,15 @@ class Redemptions:
         if decision not in ('debit', 'restore'): raise RedemptionError('invalid_decision')
         def operation(s):
             actor = authorize(s, 'admin.loyalty.correct')
-            initial = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id)).first()
+            initial = s.exec(select(Redemption.order_id, Redemption.customer_id).where(
+                Redemption.shop == shop, Redemption.id == id)).first()
             if initial is None or not initial.order_id: raise RedemptionError('reward_not_resolvable')
             self.require_ready(shop, s, customer=initial.customer_id)
             insert_missing(s, Entitlement, dict(shop=shop, order_id=initial.order_id), ['shop','order_id'])
             order = s.exec(select(Entitlement).where(Entitlement.shop == shop, Entitlement.order_id == initial.order_id).with_for_update()).one()
-            account = s.exec(select(Account).where(Account.id == initial.account_id, Account.shop == shop).with_for_update()).one()
-            row = s.exec(select(Redemption).where(Redemption.id == id).with_for_update()).one()
+            account, row = _lock_checkout(s, shop, id)
+            if row.order_id != initial.order_id or row.customer_id != initial.customer_id:
+                raise RedemptionError('stale_order_snapshot')
             canonical = json.loads(row.observed_order_json)
             if not canonical or fingerprint(canonical) != expected_hash:
                 raise RedemptionError('stale_order_snapshot')
@@ -619,12 +684,14 @@ async def prepare(redemptions, provider, row):
     if naive() >= row.expires_at: raise RedemptionError('reward_expired')
     if row.state not in ('reserved','ready'): raise RedemptionError('redemption_not_ready')
     async def issuance_check():
-        await asyncio.to_thread(redemptions.require_ready, row.shop, customer=row.customer_id)
+        current = await asyncio.to_thread(redemptions.issuance_snapshot, row)
+        if current.state not in ('reserved', 'ready'):
+            raise RedemptionError('redemption_not_ready')
     provider.issuance_check = issuance_check
     await issuance_check()
     provider_id = await provider.ensure_discount(row)
-    await issuance_check()
-    return await asyncio.to_thread(redemptions.transition, row.shop, row.id, 'ready', provider_id=provider_id)
+    return await asyncio.to_thread(redemptions.transition, row.shop, row.id, 'ready',
+                                   provider_id=provider_id, reservation=row)
 
 
 async def reconcile(redemptions, provider, row, *, allow_prepare=True, cashier_cancel=False):
@@ -634,6 +701,9 @@ async def reconcile(redemptions, provider, row, *, allow_prepare=True, cashier_c
         if proof is not None and result.order_updated_at:
             proof['updated_at'] = result.order_updated_at.isoformat()+'Z'
         await asyncio.to_thread(redemptions.succeeded, row.shop, row.id, row.work_generation, proof)
+        if result.state == 'ready':
+            # A concurrent cashier may have cancelled while order_evidence awaited I/O.
+            return await asyncio.to_thread(redemptions.get, row.shop, row.id)
         return result
     except Exception as exc:
         await asyncio.to_thread(redemptions.failed, row.shop, row.id, exc, row.work_generation)
