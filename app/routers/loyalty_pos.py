@@ -11,8 +11,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty.pos_auth import POSAccess, AuthenticationRequired
 from ..loyalty.queries import ledger_snapshot, SnapshotChanged
-from ..loyalty.config import pilot_allows
+from ..loyalty.config import pilot_allows, pilot_matches_program, posting_gates
 from ..loyalty.schema import schema_ready
+from ..loyalty.member_codes import discounts_available
 
 log = logging.getLogger(__name__)
 
@@ -127,17 +128,22 @@ def build_router(engine, settings):
             from starlette.concurrency import run_in_threadpool
             def query():
                 if not schema_ready(engine):return None
+                # Staff history remains readable even if no benefits can be issued.
+                participant = pilot_allows(settings, customer_id) and pilot_matches_program(engine, settings)
                 snap, nxt = ledger_snapshot(engine, access.shop, customer_id, limit=int(params.get('limit','25')), cursor=cursor)
                 from ..loyalty.levels import LevelEvidenceError, customer_level, levels_gates, levels_start_at
-                if pilot_allows(settings, customer_id) and not levels_gates(settings) and not snap['needs_review'] and not snap['updates_pending']:
+                if participant and not levels_gates(settings) and not snap['needs_review'] and not snap['updates_pending']:
                     try:
-                        snap['level'] = customer_level(engine, access.shop, customer_id, start_at=levels_start_at(settings))
+                        if discounts_available(engine, access.shop, customer_id):
+                            snap['level'] = customer_level(engine, access.shop, customer_id, start_at=levels_start_at(settings))
+                    except SQLAlchemyError:
+                        log.warning('loyalty benefit checks unavailable; omitting level')
                     except LevelEvidenceError:
                         log.warning('loyalty level evidence invalid; omitting level')
-                return snap, nxt
+                return snap, nxt, participant
             snapshot = await run_in_threadpool(query)
             if snapshot is None:return error('pos_read_unavailable',503)
-            payload, next_page = snapshot
+            payload, next_page, participant = snapshot
         except SnapshotChanged:
             return error('refresh_required',409)
         except SQLAlchemyError:
@@ -145,13 +151,12 @@ def build_router(engine, settings):
             return error('pos_read_unavailable',503)
         payload['next_cursor'] = access.encode_cursor(next_page) if next_page else None
         from ..loyalty.reward_policy import redemption_gates
-        participant = pilot_allows(settings, customer_id)
         payload['rewards_available'] = participant and not bool(redemption_gates(settings, issuing=False))
         if 'level' in payload:
             payload['level_discount_available'] = payload['level']['percent'] > 0
         from ..loyalty.wallet import gates as wallet_gates
         payload['wallet_card_available'] = participant and not bool(wallet_gates(settings))
-        payload['posting_paused'] = not participant or not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled)
+        payload['posting_paused'] = not participant or bool(posting_gates(settings))
         return JSONResponse(payload, headers={'Cache-Control':'no-store'})
 
     @router.options('/api/loyalty/pos/customers/{customer_id}/level-discount', include_in_schema=False)
@@ -230,14 +235,22 @@ def build_router(engine, settings):
             def work():
                 if not schema_ready(engine):
                     return ('unavailable', None)
+                def reauthorize():
+                    fresh = POSAccess.from_settings(settings)
+                    if fresh != access or fresh.authenticate(request.headers.get('authorization')) != session_hash:
+                        raise AuthenticationRequired()
+
                 audit_id, level = authorize_level_discount(
                     engine, settings, access.shop, customer_id, session_hash,
                     expected_level_name=level_name, expected_discount_bps=discount_bps, line_count=line_count,
+                    reauthorize=reauthorize,
                 )
                 return ('ok', {'customer_id': customer_id, 'level': level,
                                'level_discount_available': True, 'audit_id': audit_id})
 
             status_kind, data = await run_in_threadpool(work)
+        except AuthenticationRequired:
+            return error('authentication_required', 401)
         except LevelDiscountBlocked:
             return error('level_discount_unavailable', 409)
         except (SQLAlchemyError, LevelEvidenceError, ValueError):

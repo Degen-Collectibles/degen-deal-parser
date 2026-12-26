@@ -12,17 +12,66 @@ function fixture() {
       lineItems:[{uuid:'line',variantId:11,price:100,quantity:1,discounts:[]}]},subscribe},addCartCodeDiscount:vi.fn(async(code:string)=>{api.cart.current.value.cartDiscounts=[{amount:10,discountDescription:code}];})}};
   return api as unknown as ContextApi;
 }
-const status={customer_id:'101',available_points:500,reserved_points:0,needs_review:false,
+const status={customer_id:'101',available_points:500,reserved_points:0,needs_review:false,issuance_enabled:true,
   rewards:[{points:500,discount_cents:1000,minimum_cents:5000}]};
 const reply=(body:object)=>new Response(JSON.stringify('redemption_id' in body?{eligible_variant_ids:['gid://shopify/ProductVariant/11'],
   points:500,discount_cents:1000,minimum_cents:5000,...body}:body));
-function stubFetch(fetcher:any) {
-  vi.stubGlobal('fetch',(url:any,options:any)=>{
-    if(options?.body && JSON.parse(options.body).action==='eligibility')return Promise.resolve(reply({eligible_variant_ids:['gid://shopify/ProductVariant/11'],taxes_included:false}));
-    return fetcher(url,options);
+function stubFetch(fetcher:any,custom=false) {
+  // Model the register's owned hold for the extra refresh and balance reads.
+  let initial= status;
+  let pending:any;
+  vi.stubGlobal('fetch',async(url:string,options:RequestInit)=>{
+    const body=options.body && JSON.parse(String(options.body));
+    if(!custom && body?.action==='eligibility')
+      return reply({eligible_variant_ids:['gid://shopify/ProductVariant/11'],taxes_included:false});
+    if(pending && body?.action==='refresh')return reply(pending);
+    if(pending && !body) {
+      const points=pending.state==='cancelled'?0:pending.points;
+      return reply({...initial,available_points:initial.available_points-points,reserved_points:points,
+        balance_points:initial.available_points,pending:points?pending:null});
+    }
+    const data=await (await fetcher(url,options)).json();
+    if(!body)initial=data;
+    if(body?.action==='reserve' || body?.action==='cancel')pending={...data,request_key:body.request_key};
+    return reply(data);
   });
 }
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
+test.each([
+  ['other register',{reserved_points:500,pending:null}],
+  ['missing issuance permission',{issuance_enabled:undefined}],
+  ['malformed issuance permission',{issuance_enabled:'true'}],
+  ['review',{needs_review:true}],
+] as const)('never start a second checkout on %s',async(_,override)=>{
+  const api=fixture();
+  const fetcher=vi.fn().mockResolvedValue(reply({...status,...override}));stubFetch(fetcher);
+  render(<RewardView api={api}/>);
+  const button=await screen.findByText('Use 500 points for $10.00 off');
+  fireEvent.click(button);
+  await new Promise(r=>setTimeout(r,0));
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect((button as HTMLElement & {disabled:boolean}).disabled || button.hasAttribute('disabled')).toBe(true);
+  expect(api.cart!.addCartCodeDiscount).not.toHaveBeenCalled();
+});
+test('a temporary basket switch while reserving keeps the hold without adding a discount',async()=>{
+  const api=fixture();
+  const cart=api.cart!.current;
+  let changed!:()=>void;
+  cart.subscribe=(fn)=>{changed=()=>fn(cart.value);return ()=>{};};
+  const fetcher=vi.fn().mockResolvedValueOnce(reply(status)).mockImplementationOnce(async()=>{
+    for (const quantity of [2,1]) {
+      cart.value.lineItems[0].quantity=quantity;
+      changed();
+    }
+    return reply({redemption_id:1,state:'ready',code:'DEGEN-'+'A'.repeat(32)});
+  });
+  stubFetch(fetcher);
+  render(<RewardView api={api}/>);
+  fireEvent.click(await screen.findByText('Use 500 points for $10.00 off'));
+  await screen.findByText(/Reward applied|Cart changed/);
+  expect(api.cart!.addCartCodeDiscount).not.toHaveBeenCalled();
+  expect(await screen.findByText('0 available · 500 reserved')).toBeTruthy();
+});
 test('cart entry requires an attached customer before fetching rewards',()=>{
   const api=fixture();api.cart!.current.value.customer=undefined;
   const fetcher=vi.fn();stubFetch(fetcher);
@@ -52,6 +101,30 @@ test('requires same cart customer, minimum, and no existing discounts',()=>{
   api.cart!.current.value.subtotal='100.00';
   api.cart!.current.value.lineItems[0].discounts.push({amount:1,discountDescription:'sale'});
   expect(canRedeem(api,10000)).toBe(false);
+});
+test('rejects fractional-cent exclusions and unsafe subtotals without rounding the basket up',()=>{
+  const api=fixture(), cart=api.cart!.current.value;
+  cart.subtotal='90071992547409.92';
+  expect(canRedeem(api,5000)).toBe(false);
+  cart.subtotal='100.01';
+  cart.lineItems.push({...cart.lineItems[0],uuid:'gift',isGiftCard:true,price:50.014});
+  expect(canRedeem(api,5000)).toBe(false);
+  cart.lineItems[1].price=50.01;
+  expect(canRedeem(api,5000)).toBe(true);
+});
+test('rejects fractional-cent discount echoes even when they round to the approved value',()=>{
+  const api=fixture(), cart=api.cart!.current.value, line=cart.lineItems[0];
+  const {discounts,discountAllocations,taxLines,...merchandise}=line;
+  const basis=JSON.stringify({customer:cart.customer,lines:[merchandise]});
+  const code='DEGEN-'+'A'.repeat(32);
+  const verify=()=>appliedReward(api,code,1000,basis,undefined,'100.00');
+  cart.cartDiscounts=[{amount:10.004,discountDescription:code}];
+  expect(verify()).toBe(false);
+  cart.cartDiscounts=[];
+  line.discounts=[{amount:10.004,discountDescription:code}];
+  expect(verify()).toBe(false);
+  line.discounts=[{amount:0.29,discountDescription:code}];
+  expect(appliedReward(api,code,29,basis,undefined,'100.00')).toBe(true);
 });
 test('gift-card purchases do not count toward the merchandise minimum',()=>{
   const api=fixture();const cart=api.cart!.current.value;
@@ -298,7 +371,7 @@ test('custom-only reward waits for the cashier and verifies explicit custom scop
   const fetcher=vi.fn().mockResolvedValueOnce(reply(status))
     .mockResolvedValueOnce(reply({eligible_variant_ids:[],custom_sales:true,taxes_included:false}))
     .mockResolvedValueOnce(reply({redemption_id:1,state:'ready',code,eligible_variant_ids:[],custom_sales:true}));
-  vi.stubGlobal('fetch',fetcher);render(<RewardView api={api}/>);
+  stubFetch(fetcher,true);render(<RewardView api={api}/>);
   const button=await screen.findByText('Use 500 points for $10.00 off');
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(api.cart!.addCartCodeDiscount).not.toHaveBeenCalled();
@@ -357,4 +430,121 @@ test('terms above the 20% cap, or duplicated, are refused',async()=>{
   stubFetch(vi.fn().mockResolvedValueOnce(reply({...status,rewards:[status.rewards[0],status.rewards[0]]})));
   render(<RewardView api={fixture()}/>);
   expect(await screen.findByText('Invalid reward terms.')).toBeTruthy();
+});
+
+const ready={...status.rewards[0],redemption_id:17,state:'ready',code:'DEGEN-'+'F'.repeat(32)};
+const use500='Use 500 points for $10.00 off';
+const eligible={eligible_variant_ids:['gid://shopify/ProductVariant/11'],taxes_included:false};
+
+test.each(['cancel','refund','wrong id','wrong code','wrong terms','wrong variants','grant','other session',
+  'funding','wrong member','late cancellation','unknown'] as const)('no application on stale ready response: %s',async change=>{
+  const api=fixture();
+  const actions:string[]=[];
+  let key='';
+  vi.stubGlobal('fetch',vi.fn(async(_url:string,opts:RequestInit)=>{
+    const body=opts.body?JSON.parse(String(opts.body)):{action:'overview'};
+    actions.push(body.action);
+    if(actions.length===1)return reply(status);
+    if(body.action==='eligibility')return reply(eligible);
+    if(body.action==='reserve'){key=body.request_key;return reply(ready);}
+    if(body.action==='refresh') {
+      expect(body).toEqual({action:'refresh',redemption_id:17});
+      if(change==='unknown')throw Error('Transport unavailable');
+      if(change==='refund')return new Response('{"error":"insufficient_points"}',{status:409});
+      if(change==='cancel')return reply({...ready,state:'cancelled',code:null});
+      if(change==='wrong id')return reply({...ready,redemption_id:18});
+      if(change==='wrong code')return reply({...ready,code:'DEGEN-'+'A'.repeat(32)});
+      if(change==='wrong terms')return reply({...ready,points:250});
+      if(change==='wrong variants')return reply({...ready,eligible_variant_ids:[]});
+      return reply(ready);
+    }
+    return reply({...status,available_points:0,reserved_points:500,balance_points:change==='funding'?499:500,
+      customer_id:change==='wrong member'?'102':'101',issuance_enabled:change!=='grant',
+      pending:change==='late cancellation'?null:{...ready,request_key:change==='other session'?'other':key}});
+  }));
+  render(<RewardView api={api}/>);
+  const use=await screen.findByText(use500);
+  use.click();use.click();
+  await screen.findByText(change==='wrong member'?/Cannot confirm the balance/:
+    /Reward changed|Reward could not|Transport unavailable/);
+  expect(actions.slice(0,4)).toEqual(['overview','eligibility','reserve','refresh']);
+  expect(actions.filter(a=>a==='reserve')).toHaveLength(1);
+  expect(api.cart!.addCartCodeDiscount).not.toHaveBeenCalled();
+  expect(screen.queryByText(/Reward applied/)).toBeNull();
+  expect(screen.getByText('Check redemption')).toBeTruthy();
+  expect(actions).not.toContain('cancel');
+});
+
+test('an overview from a previous visit cannot replace another register’s hold',async()=>{
+  const api=fixture();
+  const cart=api.cart!.current;
+  let notify!:()=>void;
+  cart.subscribe=fn=>{notify=()=>fn(cart.value);return ()=>{};};
+  let release!:(response:Response)=>void;
+  const transport=vi.fn().mockImplementationOnce(()=>new Promise<Response>(done=>{release=done;}))
+    .mockResolvedValueOnce(reply({...status,available_points:100,reserved_points:500,pending:null}));
+  vi.stubGlobal('fetch',transport);
+  render(<RewardView api={api}/>);
+  await waitFor(()=>expect(transport).toHaveBeenCalledOnce());
+  for(const quantity of [2,1]){cart.value.lineItems[0].quantity=quantity;notify();}
+  release(reply({...status,available_points:600}));
+  await screen.findByText('100 available · 500 reserved');
+  expect(screen.queryByText('600 available · 0 reserved')).toBeNull();
+  fireEvent.click(screen.getByText(use500));
+  expect(transport).toHaveBeenCalledTimes(2);
+  expect(api.cart!.addCartCodeDiscount).not.toHaveBeenCalled();
+});
+
+test('failed funding check followed by double cancel reads back the actual balance',async()=>{
+  const api=fixture();
+  const transport=vi.fn().mockResolvedValueOnce(reply(status)).mockResolvedValueOnce(reply(eligible))
+    .mockResolvedValueOnce(reply(ready)).mockResolvedValueOnce(new Response('{}',{status:409}))
+    .mockResolvedValueOnce(reply({...ready,state:'cancelled',code:null}))
+    .mockResolvedValueOnce(reply({...status,available_points:0}));
+  vi.stubGlobal('fetch',transport);
+  render(<RewardView api={api}/>);
+  fireEvent.click(await screen.findByText(use500));
+  await screen.findByText(/Reward could not be confirmed/);
+  const cancel=screen.getByText('Cancel this reward');
+  cancel.click();cancel.click();
+  await screen.findByText('0 available · 0 reserved');
+  expect(transport.mock.calls.filter(([,o])=>o?.body && JSON.parse(o.body).action==='cancel')).toHaveLength(1);
+  expect(api.cart!.addCartCodeDiscount).not.toHaveBeenCalled();
+});
+
+test('unmount aborts the last request and a late success cannot apply',async()=>{
+  const api=fixture();
+  let finish!:(r:Response)=>void;
+  const transport=vi.fn().mockResolvedValueOnce(reply(status)).mockResolvedValueOnce(reply(eligible))
+    .mockResolvedValueOnce(reply(ready)).mockImplementationOnce(()=>new Promise<Response>(done=>{finish=done;}));
+  vi.stubGlobal('fetch',transport);
+  const view=render(<RewardView api={api}/>);
+  fireEvent.click(await screen.findByText(use500));
+  await waitFor(()=>expect(transport).toHaveBeenCalledTimes(4));
+  view.unmount();
+  expect(transport.mock.calls[3][1].signal.aborted).toBe(true);
+  finish(reply(ready));
+  await new Promise(r=>setTimeout(r,0));
+  expect(transport).toHaveBeenCalledTimes(4);
+  expect(api.cart!.addCartCodeDiscount).not.toHaveBeenCalled();
+});
+
+test('a remounted modal cannot cancel while a native application is unresolved',async()=>{
+  const api=fixture();
+  let finish!:()=>void;
+  vi.mocked(api.cart!.addCartCodeDiscount).mockImplementation(()=>new Promise<void>(done=>{finish=done;}));
+  stubFetch(vi.fn().mockResolvedValueOnce(reply(status)).mockResolvedValueOnce(reply(ready)));
+  const first=render(<RewardView api={api}/>);
+  fireEvent.click(await screen.findByText(use500));
+  await waitFor(()=>expect(api.cart!.addCartCodeDiscount).toHaveBeenCalledOnce());
+  first.unmount();
+  const transport=vi.fn().mockResolvedValueOnce(reply({...status,available_points:0,reserved_points:500,
+    pending:{...ready,code:undefined,request_key:'previous-request-id'}}));
+  vi.stubGlobal('fetch',transport);
+  try {
+    render(<RewardView api={api}/>);
+    fireEvent.click(await screen.findByText('Cancel this reward'));
+    await screen.findByText(/Discount application is still pending/);
+    expect(transport).toHaveBeenCalledOnce();
+  } finally {finish();await new Promise(r=>setTimeout(r,0));}
 });

@@ -14,7 +14,9 @@ log = logging.getLogger(__name__)
 
 
 async def redemption_loop(stop_event, settings, store):
-    rewards = Redemptions(store, posting_allowed=lambda: not posting_gates(settings), policy_getter=lambda: policy_from_settings(settings))
+    rewards = Redemptions(store, posting_allowed=lambda: not posting_gates(settings),
+                          issuance_allowed=lambda: not redemption_gates(settings),
+                          policy_getter=lambda: policy_from_settings(settings))
     async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=5), follow_redirects=False) as client:
         while not stop_event.is_set():
             if redemption_gates(settings, issuing=False):

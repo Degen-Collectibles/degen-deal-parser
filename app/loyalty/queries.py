@@ -1,7 +1,25 @@
 """Consistent, minimized ledger reads shared by POS API and synthetic preview."""
 from datetime import datetime, timezone
-from sqlalchemy import case, func, select, true
+from sqlalchemy import and_, case, func, or_, select, true
 from .models import LoyaltyAccount as Account, LoyaltyEntitlement as Entitlement, LoyaltyLedger as Ledger
+from .models import LoyaltyInbox, LoyaltyRedemption as Redemption
+
+
+def purchase_under_reversal():
+    """A shop/order may lose funding before the earning worker updates it."""
+    reversal_pending = select(LoyaltyInbox.id).where(
+        LoyaltyInbox.shop == Entitlement.shop, LoyaltyInbox.order_id == Entitlement.order_id,
+        LoyaltyInbox.topic.in_(('refunds/create', 'orders/cancelled')),
+        LoyaltyInbox.status.in_(('queued', 'processing'))).exists()
+    # A full return cannot qualify even if the prior spend is still stored.
+    # For partial returns, let the worker establish the remaining net amount.
+    settled = select(Redemption.id).where(
+        Redemption.shop == Entitlement.shop, Redemption.order_id == Entitlement.order_id,
+        or_(Redemption.restore_ledger_id.is_not(None),
+            and_(Redemption.review_cause == 'partial_refund_review',
+                 or_(Entitlement.source_updated_at.is_(None),
+                     Redemption.order_updated_at > Entitlement.source_updated_at)))).exists()
+    return or_(reversal_pending, settled)
 
 
 class SnapshotChanged(ValueError):

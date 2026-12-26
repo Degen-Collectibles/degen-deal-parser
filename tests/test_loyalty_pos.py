@@ -81,6 +81,33 @@ def read(c, path=PATH, bearer=None):
     return c.get(path, headers={'Authorization':'Bearer ' + (bearer or token())})
 
 
+def test_read_only_history_independent_of_membership_tables(engine):
+    # Simulate a core-only installation. Discounts require the closure checks,
+    # but an unrelated read-only history lookup should still work.
+    from types import SimpleNamespace
+    from app.loyalty.readiness import ready
+
+    with engine.begin() as connection:
+        connection.execute(text('ALTER TABLE rewards_app_member RENAME TO unavailable_app_member'))
+    settings = configuration()
+    assert ready(engine, settings, SimpleNamespace())
+    response = read(client(engine, settings))
+    assert response.status_code == 200 and response.json()['balance_points'] == '19'
+    assert not response.json()['rewards_available']
+    settings.loyalty_levels_enabled = True
+    settings.loyalty_levels_start_at = '2026-01-01T00:00:00Z'
+    assert not ready(engine, settings, SimpleNamespace())
+    history = read(client(engine, settings)).json()
+    assert history['balance_points'] == '19' and 'level' not in history
+
+
+def test_pos_displays_pause_when_posting_configuration_incomplete(engine):
+    settings = configuration(loyalty_processing_enabled=True, loyalty_posting_enabled=True)
+    response = read(client(engine, settings))
+    assert response.status_code == 200
+    assert response.json()['posting_paused'] is True
+
+
 def test_valid_session_without_ops_binding_returns_exact_scoped_read_only_history(engine):
     mutations = []
     def track(conn, cursor, statement, params, context, many):

@@ -7,15 +7,16 @@ every POS authorization is atomically verified and logged in an append-only tabl
 """
 import calendar
 from datetime import datetime, timezone
-import hashlib
 import json
 
-from sqlalchemy import case, func, text
+from sqlalchemy import case, func
 from sqlmodel import Session, select
 
-from .config import pilot_allows
+from .config import pilot_allows, pilot_matches_session
 from .domain import timestamp
+from .member_codes import discount_blocked
 from .models import LoyaltyAccount, LoyaltyEntitlement, LoyaltyLedger, LoyaltyLevelDiscountAudit, now_utc
+from .queries import purchase_under_reversal
 from .reward_policy import PROGRAM
 from .wallet import _write_transaction
 
@@ -96,11 +97,6 @@ def level_details(spend_cents: int) -> dict:
     }
 
 
-def _lock_key(shop: str, customer: str) -> int:
-    digest = hashlib.sha256(f'loyalty-level-discount|{shop}|{customer}'.encode()).digest()
-    return int.from_bytes(digest[:8], 'big', signed=True)
-
-
 def customer_level_in_session(session: Session, shop: str, customer: str, *, start_at: datetime, now=None) -> dict:
     """Compute rolling 12-month eligible spend inside the caller's transaction."""
     now = now or datetime.now(timezone.utc)
@@ -112,6 +108,7 @@ def customer_level_in_session(session: Session, shop: str, customer: str, *, sta
         LoyaltyEntitlement.customer_id == f'gid://shopify/Customer/{customer}',
         LoyaltyEntitlement.status == 'eligible',
         LoyaltyEntitlement.net_cents > 0,
+        ~purchase_under_reversal(),
         LoyaltyEntitlement.manual_hold.is_(False),
         LoyaltyEntitlement.identity_hold.is_(False),
     )
@@ -189,6 +186,7 @@ def authorize_level_discount(
     expected_discount_bps: int,
     line_count: int,
     now=None,
+    reauthorize=None,
 ) -> tuple[int, dict]:
     """Atomically verify eligibility, level match, and record an append-only authorization."""
     if not pilot_allows(settings, customer):
@@ -200,11 +198,15 @@ def authorize_level_discount(
     start_at = levels_start_at(settings)
 
     def work(session):
-        if engine.dialect.name == 'postgresql':
-            # Consistent MVCC snapshot across account flags, balance, and spend
-            # reads; must run before the first query in the transaction.
-            session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'))
-            session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, customer)})
+        gid = f'gid://shopify/Customer/{customer}'
+        # Follow the earning worker's account lock order. A repeatable-read
+        # snapshot taken before a lock wait can miss a completed revocation.
+        session.exec(select(LoyaltyAccount.id).where(
+            LoyaltyAccount.shop == shop, LoyaltyAccount.customer_id == gid,
+        ).with_for_update()).first()
+        if (discount_blocked(session, shop, gid, lock=True) or levels_gates(settings)
+                or not pilot_allows(settings, customer) or not pilot_matches_session(session, settings)):
+            raise LevelDiscountBlocked('account_not_eligible')
         needs_review, updates_pending = _account_flags_in_session(session, shop, customer)
         if needs_review or updates_pending:
             raise LevelDiscountBlocked('account_not_eligible')
@@ -213,6 +215,8 @@ def authorize_level_discount(
                 or level['name'] != expected_level_name
                 or level['rate_bps'] != expected_discount_bps):
             raise LevelDiscountBlocked('level_mismatch')
+        if reauthorize is not None:
+            reauthorize()
         # Construct fresh ORM row inside work() so contention retries never reuse detached state.
         row = LoyaltyLevelDiscountAudit(
             shop=shop,

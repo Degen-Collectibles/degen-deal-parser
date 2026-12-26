@@ -29,6 +29,14 @@ def dump(value):
     return json.dumps(value,sort_keys=True,separators=(',', ':'),allow_nan=False)
 
 
+def pin_program(program, policy):
+    """Caller holds the shop row lock. Never replace an existing launch policy."""
+    if program.shop != policy.shop_domain or (program.policy_hash and program.policy_hash != policy.digest()):
+        return False
+    program.policy_hash = policy.digest()
+    return True
+
+
 def canonical_evidence(value):
     """Allowlist the versioned domain schema before retaining any evidence."""
     keys = ('id','shop_id','source','location_id','created_at','processed_at','updated_at','customer_id',
@@ -178,10 +186,8 @@ class Store:
         def operation(s):
             # A program's activation policy is pinned shop-wide, including first
             # inserts. A later cutoff/location change needs a reviewed migration.
-            insert_missing(s,LoyaltyReconciliation,dict(shop=lease.shop,policy_hash=policy.digest()),['shop'])
+            insert_missing(s,LoyaltyReconciliation,dict(shop=lease.shop),['shop'])
             program=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==lease.shop).with_for_update()).one()
-            if not program.policy_hash:
-                program.policy_hash=policy.digest();s.add(program)
             row,inbox = self.locked(s,lease,current)
             delta=0; result=None; clean=None
             try:
@@ -189,7 +195,7 @@ class Store:
                 if clean['id']!=row.order_id or lease.shop!=policy.shop_domain:
                     raise Review('order_identity_mismatch')
                 row.observed_evidence_json=dump(clean)
-                if program.policy_hash!=policy.digest():
+                if not pin_program(program, policy):
                     raise Review('program_policy_changed')
                 updated = naive(clean['updated_at'])
                 incoming = naive(lease.evidence['updated_at']) if lease.evidence.get('updated_at') else None
@@ -216,7 +222,18 @@ class Store:
                     raise Review('refund_not_visible')
                 if any(incoming_refunds.get(r['id'])!=r for r in previous.get('refunds',[])):
                     raise Review('refund_history_changed')
-                if row.policy_hash and row.policy_hash!=policy.digest():
+                # Settlement can learn of a partial refund before this worker.
+                # Under the shared order lock, do not accept a newer snapshot
+                # that omits or changes an already verified refund.
+                settled = s.exec(select(LoyaltyRedemption.evidence_json).where(
+                    LoyaltyRedemption.shop == row.shop, LoyaltyRedemption.order_id == row.order_id,
+                    LoyaltyRedemption.review_cause == 'partial_refund_review',
+                    LoyaltyRedemption.restore_ledger_id.is_(None))).one_or_none()
+                if settled is not None:
+                    confirmed = json.loads(settled).get('refunds')
+                    if not confirmed or any(incoming_refunds.get(r['id']) != r for r in confirmed):
+                        raise Review('refund_history_changed')
+                if row.policy_hash and row.policy_hash != policy.digest():
                     raise Review('program_policy_changed')
                 if row.manual_hold:
                     raise Review('manual_correction_hold')

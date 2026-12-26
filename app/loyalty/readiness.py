@@ -28,7 +28,11 @@ def ready(engine, settings, state):
             return False
         uses_member_codes = (getattr(settings, 'loyalty_member_scan_enabled', False)
                              or getattr(settings, 'loyalty_wallet_enrollment_enabled', False))
-        if not schema_ready(engine, include_customer=include_customer or uses_member_codes): return False
+        # Both discount paths check member closure, even for an attached POS ID.
+        uses_discounts = (getattr(settings, 'loyalty_levels_enabled', False)
+                          or getattr(settings, 'loyalty_redemption_enabled', False))
+        if not schema_ready(engine, include_customer=include_customer or uses_member_codes or uses_discounts):
+            return False
         if include_customer and customer_app_gates(settings): return False
         if getattr(settings, 'loyalty_levels_enabled', False) and levels_gates(settings): return False
         if settings.loyalty_pos_read_enabled:
