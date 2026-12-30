@@ -1,6 +1,8 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
 
-    <path android:fillColor="#FFFFFF" android:pathData="M54,23 L89,40 L54,57 L19,40 Z"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M19,54 L26,50 L54,64 L82,50 L89,54 L54,72 Z"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M19,69 L26,65 L54,79 L82,65 L89,69 L54,87 Z"/>
+    <!-- Single-color D and curved ribbon for notification and themed icons. -->
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M37,27 L51,25 Q72,23 72,43 Q72,61 53,62 L37,64 Z M48,35 V53 L52,52 Q61,51 61,43 Q61,34 52,35 Z"/>
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M27,70 Q54,61 81,70 L75,74 L78,81 Q54,73 30,81 L33,74 Z"/>
 </vector>

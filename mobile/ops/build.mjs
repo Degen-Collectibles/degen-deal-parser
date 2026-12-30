@@ -16,7 +16,11 @@ const bundle = await build({
   define: { __MODE__: JSON.stringify(mode), __DEMO__: String(mode === 'demo') },
   mainFields: ['module', 'main'],
 })
-const css = await readFile('style.css', 'utf8')
+const badge = await readFile('ops-badge.png')
+const css = (await readFile('style.css', 'utf8')).replace(
+  "url('ops-badge.png')",
+  'url(data:image/png;base64,' + badge.toString('base64') + ')',
+)
 let fonts = ''
 for (const family of ['dm-sans', 'space-grotesk']) {
   const font = await readFile(

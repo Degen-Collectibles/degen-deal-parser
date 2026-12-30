@@ -7,7 +7,7 @@
     "build": "node build.mjs",
     "sync": "npm run build && cap sync",
     "preview": "node build.mjs demo --web-only",
-    "test": "npm run preview && node test.mjs"
+    "test": "node ios-mark.mjs && npm run preview && node test.mjs"
   },
   "dependencies": {
     "@capacitor/android": "8.6.3",

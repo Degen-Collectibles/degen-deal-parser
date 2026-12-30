@@ -241,10 +241,17 @@ header {
   font: bold 19px var(--head);
   letter-spacing: -0.6px;
 }
-.brand .icon {
+.ops-badge {
+  display: block;
+  width: 34px;
+  aspect-ratio: 1;
+  border-radius: 24%;
+  background: #100105 url('ops-badge.png') center / cover;
   margin-right: 8px;
-  color: var(--accent);
-  stroke-width: 2.4;
+}
+.login .ops-badge {
+  width: 60px;
+  margin-right: 12px;
 }
 .brand span {
   margin-left: 4px;

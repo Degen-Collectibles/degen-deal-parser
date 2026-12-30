@@ -1,23 +1,27 @@
-// Render the same three-layer vector as the Android launcher at Apple asset sizes.
-import { chromium } from 'playwright'
-const path = 'ios/App/App/Assets.xcassets'
-const browser = await chromium.launch({ channel: process.env.OPS_BROWSER || 'msedge' })
-try {
-  const p = await browser.newPage()
-  for (const [file, size, mark] of [
-    ['AppIcon.appiconset/Ops.png', 1024, 1024],
-    ['Splash.imageset/Ops.png', 1600, 205],
-  ]) {
-    await p.setViewportSize({ width: size, height: size })
-    await p.setContent(`<body style="margin:0;background:#121416;height:100vh;display:grid;place-items:center">
-      <svg width="${mark}" height="${mark}" viewBox="0 0 108 108">
-        <path fill="#deffa5" d="M54 23L89 40 54 57 19 40Z"/>
-        <path fill="#c1fb61" d="M19 54L26 50 54 64 82 50 89 54 54 72Z"/>
-        <path fill="#91cb37" d="M19 69L26 65 54 79 82 65 89 69 54 87Z"/>
-      </svg>`)
-    const result = await p.screenshot({ path: path + '/' + file })
-    if (result[25] !== 2) throw Error('RGB icon required')
-  }
-} finally {
-  await browser.close()
+// Check the committed artwork without overwriting the approved icon.
+import { readFile } from 'node:fs/promises'
+import assert from 'node:assert/strict'
+
+const assets = 'ios/App/App/Assets.xcassets'
+const android = 'android/app/src/main/res'
+async function checkPng(path, size, colorType = 2) {
+  const bytes = await readFile(path)
+  assert.equal(bytes.toString('hex', 0, 8), '89504e470d0a1a0a', path)
+  assert.equal(bytes.readUInt32BE(16), size, path)
+  assert.equal(bytes.readUInt32BE(20), size, path)
+  assert.equal(bytes[25], colorType, path + ' has the wrong PNG color type')
 }
+await checkPng(assets + '/AppIcon.appiconset/Ops.png', 1024)
+await checkPng(assets + '/Splash.imageset/Ops.png', 1600)
+await checkPng(android + '/drawable-xxxhdpi/ops_foreground.png', 432)
+await checkPng('ops-badge.png', 144)
+for (const [density, size] of Object.entries({ mdpi: 48, hdpi: 72, xhdpi: 96, xxhdpi: 144, xxxhdpi: 192 })) {
+  // Legacy launcher sizes include an inset transparent margin.
+  await checkPng(android + '/mipmap-' + density + '/ops_launcher.png', size, 6)
+}
+const manifest = await readFile('android/app/src/main/AndroidManifest.xml', 'utf8')
+assert.ok(manifest.includes('android:icon="@mipmap/ops_launcher"'))
+const adaptive = await readFile(android + '/mipmap-anydpi-v26/ops_launcher.xml', 'utf8')
+assert.ok(adaptive.includes('@drawable/ops_foreground'))
+assert.ok(adaptive.includes('@drawable/ops_mark'))
+console.log('Verified Degen Ops iOS, Android and in-app brand assets.')

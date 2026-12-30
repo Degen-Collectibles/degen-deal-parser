@@ -394,7 +394,7 @@ const modeButton = (d) =>
   )
 function phone(d) {
   const title = Object.fromEntries(tabs)[page] || { inbox: 'Inbox', shipments: 'Shipments' }[page]
-  const brand = `<div class="brand">${icon('layers', 23)}Degen <span>Ops</span></div>`
+  const brand = `<div class="brand"><i class="ops-badge" aria-hidden="true"></i>Degen <span>Ops</span></div>`
   const head = `<header>${page === 'home' ? brand : btn('home', icon('back'), 'round', 'Back to home') + '<h1>' + title + '</h1>'}<div class="right">${modeButton(d)}${allow('inbox') && page !== 'inbox' ? btn('inbox', icon('bell', 21) + (unread() ? '<i class="new"></i>' : ''), 'round', 'Inbox') : ''}${btn(
     'account',
     esc(
@@ -443,7 +443,7 @@ function showLogin(msg = '') {
   sheet.close()
   sheet.replaceChildren()
   root.className = 'staff'
-  root.innerHTML = `<article class="${theme}"><div class="scroll"><div class="login"><div class="top"><div class="brand">${icon('layers')}Degen Ops</div>${modeButton(theme)}</div>
+  root.innerHTML = `<article class="${theme}"><div class="scroll"><div class="login"><div class="top"><div class="brand"><i class="ops-badge" aria-hidden="true"></i>Degen Ops</div>${modeButton(theme)}</div>
     <h1>Team sign in</h1><p>Use the same username and password as the Degen Team website.</p>${msg ? btn('refresh', 'Retry connection', 'secondary') + btn('reset-session', 'Sign out of this device', 'secondary') : ''}
     <form data-form="login">${field('username', 'Username', 'autocomplete="username" autocapitalize="none" required')}${field('password', 'Password', 'type="password" autocomplete="current-password" required')}
     <div class="error" role="alert">${esc(msg)}</div><button class="primary">Sign in ${icon('go')}</button></form>
