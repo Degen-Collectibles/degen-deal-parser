@@ -1,0 +1,16 @@
+{% extends "team/_auth_shell.html" %}
+{% block auth_sub %}
+<p class="pt-auth-sub">Your existing Team account works on your phone. Your role, shifts and request history stay with you.</p>
+{% endblock %}
+{% block content %}
+{% if downloads %}
+    <p>Choose your phone to install the app.</p>
+    {% for platform, href in downloads %}
+    <p><a class="pt-btn primary" href="{{ href }}" rel="noreferrer noopener">Get Degen Ops for {{ platform }}</a></p>
+    {% endfor %}
+    <p>Open Degen Ops and sign in with your usual username and password. To get shift and delivery alerts, go to <strong>More → Notifications</strong> and allow notifications on this phone.</p>
+{% else %}
+    <p>Phone downloads are not available for this account yet. You can still use the Team website.</p>
+{% endif %}
+<div class="pt-auth-hint"><a href="/team/">Open the Team website</a></div>
+{% endblock %}

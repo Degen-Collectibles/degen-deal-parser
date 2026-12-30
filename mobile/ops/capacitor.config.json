@@ -1,0 +1,9 @@
+{
+  "appId": "com.degencollectibles.ops",
+  "appName": "Degen Ops",
+  "loggingBehavior": "none",
+  "webDir": "www",
+  "plugins": { "PushNotifications": { "presentationOptions": ["badge", "sound", "alert"] } },
+  "android": { "allowMixedContent": false },
+  "ios": { "contentInset": "never" }
+}

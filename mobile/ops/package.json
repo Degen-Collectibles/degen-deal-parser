@@ -1,0 +1,29 @@
+{
+  "name": "degen-ops",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "sync": "npm run build && cap sync",
+    "preview": "node build.mjs demo --web-only",
+    "test": "npm run preview && node test.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.3",
+    "@capacitor/app": "^8",
+    "@capacitor/core": "8.6.3",
+    "@capacitor/ios": "8.6.3",
+    "@capacitor/push-notifications": "8.1.3",
+    "@capacitor/share": "8.0.4",
+    "lucide": "^0.577.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.3",
+    "@fontsource-variable/dm-sans": "^5",
+    "@fontsource-variable/space-grotesk": "^5",
+    "esbuild": "^0.27.3",
+    "playwright": "^1.55.0",
+    "prettier": "^3.10.3"
+  }
+}

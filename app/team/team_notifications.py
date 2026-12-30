@@ -70,6 +70,8 @@ def notify_employee(
     link_path: str = "/team/",
     request: Optional[Request] = None,
     send_text: bool = True,
+    push_guard: str = "",
+    push_expires=None,
 ) -> AuditLog:
     """Queue an employee notification and optional transactional SMS intent.
 
@@ -104,6 +106,10 @@ def notify_employee(
         ip_address=_client_ip(request),
     )
     session.add(row)
+    settings = get_settings()
+    if settings.team_mobile_enabled and settings.team_mobile_push:
+        from .mobile_alerts import enqueue as enqueue_push
+        enqueue_push(session, user_id, kind, link_path, guard=push_guard, expires=push_expires)
     if phone:
         from .sms_outbox import enqueue
         enqueue(session, row, phone)
@@ -193,3 +199,9 @@ def notify_manager_admins(
         )
         count += 1
     return count
+
+
+def mobile_schedule_change(session, uid, actor_id=None):
+    if get_settings().team_mobile_enabled and uid:
+        from .mobile_alerts import schedule_change
+        schedule_change(session, uid, actor_id)

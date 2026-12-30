@@ -47,6 +47,13 @@
 
 <div class="pt-card pt-help-install" id="install">
   <div class="pt-card-title">Install Degen on your phone</div>
+  {% if staff_downloads %}
+    <p>Use your existing Team login. Your schedule, history and permissions stay with your account. Turn on alerts in More → Notifications.</p>
+    {% for platform, href in staff_downloads %}
+      <a class="pt-btn primary" href="{{ href }}" rel="noreferrer noopener">Get Degen Ops for {{ platform }}</a>
+    {% endfor %}
+    <h3>Use the web portal</h3>
+  {% endif %}
   <div class="pt-card-sub">If the portal still opens in a browser, put it on your Home Screen so it acts like an app.</div>
   <div class="onb-ios-card" aria-label="Phone Add to Home Screen instructions">
     <div class="onb-ios-phone" aria-hidden="true">
