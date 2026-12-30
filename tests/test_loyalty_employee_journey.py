@@ -104,6 +104,8 @@ def test_employee_checkout_from_sign_in_to_reconciled_balance(store, monkeypatch
         def scan(image):
             pixels = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_GRAYSCALE)
             code, _, _ = cv2.QRCodeDetector().detectAndDecode(pixels)
+            if not code:  # Some valid masks evade the default detector. Never retry a wrong value.
+                code, _, _ = cv2.QRCodeDetectorAruco().detectAndDecode(pixels)
             assert code
             assert browser.post(loyalty_member.PATH, json={'code': code}).status_code == 401
             match = pos.post(loyalty_member.PATH, json={'code': code})
