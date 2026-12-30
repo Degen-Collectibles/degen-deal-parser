@@ -290,6 +290,9 @@ class Settings(BaseSettings):
     # Use numeric Shopify order IDs (not receipt numbers). Retain prior entries for historical cards.
     loyalty_event_orders: str = Field(default="", repr=False, alias="LOYALTY_EVENT_ORDERS")
     loyalty_pilot_customer_ids: str | None = Field(default=None, repr=False, alias="LOYALTY_PILOT_CUSTOMER_IDS")
+    # Leave the launch cohort above frozen. Append reviewed Customer ID@UTC entries,
+    # e.g. 123@2026-12-23T18:00:00Z,456@2026-12-24T19:00:00Z in effective order.
+    loyalty_pilot_enrollments: str | None = Field(default=None, repr=False, alias="LOYALTY_PILOT_ENROLLMENTS")
     loyalty_pos_read_enabled: bool = Field(default=False, alias="LOYALTY_POS_READ_ENABLED")
     loyalty_pos_all_staff_enabled: bool = Field(default=False, alias="LOYALTY_POS_ALL_STAFF_ENABLED")
     loyalty_pos_client_id: str = Field(default="", alias="LOYALTY_POS_CLIENT_ID")

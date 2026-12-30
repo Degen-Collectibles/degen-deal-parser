@@ -1,9 +1,11 @@
 """Read-only deployment readiness for the features configured on this web process."""
 from .schema import schema_ready
-from .config import pilot_customers, shop_domain, receiving_gates, processing_gates, posting_gates, policy_from_settings
+from .config import pilot_customers, pilot_matches_program, shop_domain, receiving_gates, processing_gates, posting_gates, policy_from_settings
 from .customer_account import gates as customer_app_gates
 from .levels import levels_gates
 from .pos_auth import POSAccess
+from .member_codes import gates as scan_gates
+from .wallet import gates as wallet_gates
 from .redemption import Redemptions
 from .reward_policy import redemption_gates
 from .service import Store
@@ -33,7 +35,10 @@ def ready(engine, settings, state):
                           or getattr(settings, 'loyalty_redemption_enabled', False))
         if not schema_ready(engine, include_customer=include_customer or uses_member_codes or uses_discounts):
             return False
+        if not pilot_matches_program(engine, settings): return False
         if include_customer and customer_app_gates(settings): return False
+        if uses_member_codes and scan_gates(settings): return False
+        if getattr(settings, 'loyalty_wallet_enrollment_enabled', False) and wallet_gates(settings): return False
         if getattr(settings, 'loyalty_levels_enabled', False) and levels_gates(settings): return False
         if settings.loyalty_pos_read_enabled:
             POSAccess.from_settings(settings); shop_domain(settings)

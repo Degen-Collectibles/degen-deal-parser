@@ -66,6 +66,15 @@ def receipt_evidence_current(s, row, evidence):
     return True
 
 
+def _check_order_owner(order, account):
+    # A purchase can have an observed Shopify customer before it ever earns
+    # points. Never let settlement replace that identity, even after a refund.
+    if (account.identity_hold or order.identity_hold
+            or (order.account_id is not None and order.account_id != account.id)
+            or (order.customer_id is not None and order.customer_id != account.customer_id)):
+        raise RedemptionError('identity_review')
+
+
 def _lock_checkout(session, shop, redemption_id):
     # Read only the key before waiting. A cached ORM instance would retain its
     # pre-lock state even when another transaction settled during the wait.
@@ -89,7 +98,7 @@ class Redemptions:
         self.posting_allowed = posting_allowed
         self.policy_getter = policy_getter
 
-    def require_ready(self, shop, session=None, *, customer=None, pin=True):
+    def require_ready(self, shop, session=None, *, customer=None, pin=True, now=None):
         if not self.posting_allowed():
             raise RedemptionError('posting_paused')
         if self.policy_getter is None:
@@ -97,7 +106,7 @@ class Redemptions:
         def check(s):
             from .models import LoyaltyReconciliation
             policy = self.policy_getter()
-            if customer is not None and not policy.allows_customer(customer):
+            if customer is not None and not policy.allows_customer(customer, now=now):
                 raise RedemptionError('customer_unavailable')
             # Serialize with earning-policy updates before taking an account lock.
             if pin:
@@ -109,8 +118,11 @@ class Redemptions:
             if pin:
                 if not pin_program(program, policy):
                     raise RedemptionError('program_policy_changed')
-            elif program.policy_hash != policy.digest():
+            elif not policy.accepts_pin(program.policy_hash):
                 raise RedemptionError('program_policy_changed')
+            elif customer is not None and not policy.for_order(program.policy_hash).allows_customer(customer, now=now):
+                # An in-flight checkout must already belong to the pinned cohort.
+                raise RedemptionError('customer_unavailable')
         if session is not None:
             check(session)
         else:
@@ -120,7 +132,7 @@ class Redemptions:
         """Revalidate under the same locks used by settlement. No provider I/O here."""
         if not self.issuance_allowed():
             raise RedemptionError('redemption_unavailable')
-        self.require_ready(reservation.shop, s, customer=reservation.customer_id, pin=False)
+        self.require_ready(reservation.shop, s, customer=reservation.customer_id, pin=False, now=now)
         account, row = _lock_checkout(s, reservation.shop, reservation.id)
         if (row.account_id != reservation.account_id or row.customer_id != reservation.customer_id
                 or row.session_hash != reservation.session_hash or row.code != reservation.code
@@ -156,7 +168,7 @@ class Redemptions:
             policy = self.policy_getter()
             with Session(self.store.engine) as s:
                 program = s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop == shop)).first()
-                return policy.shop_domain == shop and (not program or not program.policy_hash or program.policy_hash == policy.digest())
+                return policy.shop_domain == shop and (not program or not program.policy_hash or policy.accepts_pin(program.policy_hash))
         except (ValueError, AttributeError):
             return False
 
@@ -223,7 +235,7 @@ class Redemptions:
         def operation(s):
             if not self.issuance_allowed():
                 raise RedemptionError('redemption_unavailable')
-            self.require_ready(shop, s, customer=customer)
+            self.require_ready(shop, s, customer=customer, now=now)
             account = s.exec(select(Account).where(Account.shop == shop, Account.customer_id == customer).with_for_update()).first()
             if not account or account.identity_hold or discount_blocked(s, shop, customer, lock=True):
                 raise RedemptionError('customer_unavailable')
@@ -320,17 +332,18 @@ class Redemptions:
                 policy = self.policy_getter()
                 program = s.exec(select(LoyaltyReconciliation).where(
                     LoyaltyReconciliation.shop == shop).with_for_update()).first()
-                if policy.shop_domain != shop or (program and not pin_program(program, policy)):
+                if not program or not program.policy_hash or not pin_program(program, policy):
                     raise RedemptionError('program_policy_changed')
             # Same ordering as the earning worker: entitlement -> account -> reservation.
             insert_missing(s, Entitlement, dict(shop=shop, order_id=order_id), ['shop','order_id'])
             order = s.exec(select(Entitlement).where(Entitlement.shop == shop, Entitlement.order_id == order_id).with_for_update()).one()
-            if self.policy_getter is not None and order.policy_hash and order.policy_hash != policy.digest():
+            if self.policy_getter is not None and order.policy_hash and not policy.accepts_pin(order.policy_hash):
                 raise RedemptionError('program_policy_changed')
             if order.lease_token and order.lease_until and order.lease_until > current:
                 raise RedemptionError('order_busy')
             account, row = _lock_checkout(s, shop, id)
-            if self.policy_getter is not None and not policy.allows_customer(row.customer_id):
+            if self.policy_getter is not None and not policy.for_order(order.policy_hash).allows_customer(
+                    row.customer_id, now=now):
                 raise RedemptionError('customer_unavailable')
             if row.manual_decision_hash and row.state != 'restored':
                 if row.manual_decision_hash != fingerprint(json.loads(row.observed_order_json)):
@@ -351,8 +364,7 @@ class Redemptions:
                 raise RedemptionError('order_discount_mismatch')
             if evidence['currency'] != 'USD' or evidence['stacked'] or evidence['test'] or not evidence['paid']:
                 raise RedemptionError('order_not_eligible')
-            if account.identity_hold or (order.account_id and order.account_id != account.id):
-                raise RedemptionError('identity_review')
+            _check_order_owner(order, account)
             order.account_id = account.id; order.customer_id = row.customer_id
             clean = {k:evidence[k] for k in ('order_id','customer_id','code','discount_cents','eligible_cents',
                                             'currency','stacked','test','paid','full_refund','partial_refund')}
@@ -596,13 +608,15 @@ class Redemptions:
             if not canonical or fingerprint(canonical) != expected_hash:
                 raise RedemptionError('stale_order_snapshot')
             if (canonical['id'] != row.order_id or canonical['customer_id'] != row.customer_id
-                or canonical['test'] or canonical['currency'] != 'USD' or account.identity_hold
-                or order.identity_hold or (order.account_id and order.account_id != account.id)):
+                or canonical['test'] or canonical['currency'] != 'USD'):
                 raise RedemptionError('identity_review')
+            _check_order_owner(order, account)
             if self.policy_getter is not None:
                 policy = self.policy_getter()
-                if canonical['shop_id'] != policy.shop_id or (order.policy_hash and order.policy_hash != policy.digest()):
+                if canonical['shop_id'] != policy.shop_id or (order.policy_hash and not policy.accepts_pin(order.policy_hash)):
                     raise RedemptionError('program_policy_changed')
+                if not policy.for_order(order.policy_hash).allows_customer(row.customer_id):
+                    raise RedemptionError('customer_unavailable')
             if order.lease_token and order.lease_until and order.lease_until > naive():
                 raise RedemptionError('order_busy')
             if row.manual_decision_hash == expected_hash and ((decision == 'debit' and row.debit_ledger_id and not row.restore_ledger_id)

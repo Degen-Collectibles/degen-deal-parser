@@ -15,13 +15,28 @@ const CUSTOMER = /^[1-9][0-9]{0,15}$/;
 export const REPLAY_MS = 400;
 const unavailable = 'Rewards card scanning is unavailable. Reconnect and scan again, or look up the customer by name.';
 const attachFailed = 'The register could not attach this customer. Check the cart before scanning again.';
+const lockedCart = 'This cart cannot be edited. Return to an open cart and scan again.';
+const discountedCart = 'Cannot switch customers on this discounted cart. Check the original customer and cancel any reserved reward before removing its discount.';
 const messages:Record<number,string> = {
   404:'This card is not active. Look the customer up by name.',
   429:'Please wait a minute, then scan again.',
   401:'Loyalty access is unavailable.',
   403:'Loyalty access is unavailable.',
 };
-const known = [...Object.values(messages), attachFailed];
+const known = [...Object.values(messages), attachFailed, lockedCart, discountedCart];
+
+// A checkout can still carry a previous member's discount after a manual
+// customer removal. A named store promotion on a guest cart is fine.
+function protectsDiscount(cart:ScanApi['cart']['current']['value']) {
+  const discounts=[cart.cartDiscount,...(cart.cartDiscounts??[]),
+    ...cart.lineItems.flatMap(line=>line.discounts??[])].filter(d=>d!==undefined);
+  const allocations=cart.lineItems.some(line=>line.discountAllocations?.length);
+  if (cart.customer) return discounts.length>0 || allocations;
+  return (allocations && !discounts.length) || discounts.some(discount=>{
+    const name=discount.discountDescription?.trim();
+    return !name || /^DEGEN[- ]/i.test(name);
+  });
+}
 
 // A lookup belongs to the original cashier and basket, even for two anonymous carts.
 function register(api:ScanApi) {
@@ -114,6 +129,9 @@ export function MemberScan({api}:{api:ScanApi}) {
           setState({kind:'attached',already:true});
           return;
         }
+        const cart=api.cart.current.value;
+        if (cart.editable===false) throw Error(lockedCart);
+        if (protectsDiscount(cart)) throw Error(discountedCart);
         if (originalCustomer!==undefined && !confirmed) {
           confirming=true;
           setState({kind:'confirm',choose:replace=>{

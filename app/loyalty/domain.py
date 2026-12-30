@@ -3,9 +3,10 @@
 Money is integer USD cents. Rounding happens once on cumulative NET per order.
 No fallback to floats, current subtotals, contact matching or receipt timestamps.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 import hashlib
 import json
 import re
@@ -65,6 +66,15 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
+def active_customers(original, enrollments, *, now=None):
+    if not enrollments:
+        return original
+    if not original:
+        raise Review('invalid_pilot_configuration')
+    current = timestamp(now) if now is not None else datetime.now(timezone.utc)
+    return original.union(customer for customer, cutoff in enrollments if cutoff <= current)
+
+
 @dataclass(frozen=True)
 class Policy:
     shop_domain: str
@@ -72,18 +82,40 @@ class Policy:
     locations: frozenset[str]
     launch_at: datetime
     pilot_customers: frozenset[str] | None = None
+    pilot_enrollments: tuple[tuple[str, datetime], ...] = ()
 
-    def allows_customer(self, customer):
-        return self.pilot_customers is None or (
-            customer is not None and gid('Customer', customer) in self.pilot_customers
-        )
+    def active_customers(self, *, now=None):
+        return active_customers(self.pilot_customers, self.pilot_enrollments, now=now)
 
-    def digest(self):
+    def allows_customer(self, customer, *, now=None):
+        active = self.active_customers(now=now)
+        return active is None or (customer is not None and gid('Customer', customer) in active)
+
+    @cached_property
+    def _pins(self):
+        # The first pin must stay byte-identical for existing stores. Each later
+        # pin commits to all previous entries, including not-yet-active invites.
         basis = [self.shop_domain, self.shop_id, sorted(self.locations), timestamp(self.launch_at).isoformat(), RULE_VERSION]
-        # Preserve existing programs; pin pilot membership to prevent accidental widening on replay.
         if self.pilot_customers is not None:
             basis.append(sorted(self.pilot_customers))
-        return fingerprint(basis)
+        pins = [fingerprint(basis)]
+        for customer, cutoff in self.pilot_enrollments:
+            pins.append(fingerprint(['pilot-enrollment-v1', pins[-1], customer, cutoff.isoformat()]))
+        return tuple(pins)
+
+    def digest(self):
+        return self._pins[-1]
+
+    def accepts_pin(self, pin):
+        return pin in self._pins
+
+    def for_order(self, pin):
+        """Never widen a previously evaluated order, even for a backdated invite."""
+        if not pin or pin == self.digest():
+            return self
+        if not self.accepts_pin(pin):
+            raise Review('program_policy_changed')
+        return replace(self, pilot_enrollments=self.pilot_enrollments[:self._pins.index(pin)])
 
 
 @dataclass(frozen=True)
@@ -95,15 +127,15 @@ class Entitlement:
     basis_hash: str = ''
 
 
-def calculate(order, policy, attachment):
+def calculate(order, policy, attachment, *, now=None):
     """Return entitlement or raise Review. Unsupported cases never imply zero credit."""
     try:
-        return _calculate(order, policy, attachment)
+        return _calculate(order, policy, attachment, now)
     except (KeyError, TypeError, IndexError, AttributeError):
         raise Review('incomplete_evidence') from None
 
 
-def _calculate(o, policy, attachment):
+def _calculate(o, policy, attachment, now):
     if o['shop_id'] != policy.shop_id:
         raise Review('shop_mismatch')
     gid('Order', o['id'])
@@ -111,7 +143,7 @@ def _calculate(o, policy, attachment):
         raise Review('missing_channel')
     if o['source'] != 'pos':
         return Entitlement('excluded', 'channel_excluded')
-    if not policy.allows_customer(o['customer_id']):
+    if not policy.allows_customer(o['customer_id'], now=now):
         return Entitlement('excluded', 'outside_customer_pilot')
     for key in ('test', 'edited', 'returns', 'exchanges', 'taxes_included'):
         if type(o[key]) is not bool:
@@ -124,6 +156,9 @@ def _calculate(o, policy, attachment):
     created, processed, updated = [timestamp(o[k]) for k in ('created_at','processed_at','updated_at')]
     if min(created, processed) < timestamp(policy.launch_at):
         return Entitlement('excluded', 'prelaunch')
+    cutoff = dict(policy.pilot_enrollments).get(gid('Customer', o['customer_id'])) if policy.pilot_enrollments else None
+    if cutoff and min(created, processed) < cutoff:
+        return Entitlement('excluded', 'outside_customer_pilot')
     if updated < created:
         raise Review('timestamp_conflict')
     if o['exchanges'] or (o['edited'] and not full_refund(o)):
@@ -159,6 +194,8 @@ def _calculate(o, policy, attachment):
         raise Review('payment_unverified')
     if min(paid_times) < policy.launch_at:
         return Entitlement('excluded', 'prelaunch')
+    if cutoff and min(paid_times) < cutoff:
+        return Entitlement('excluded', 'outside_customer_pilot')
     paid_at = max(paid_times)
     # POS records tender, processing, and creation separately. Allow only
     # the short ordered sequence seen at checkout. Keep the actual tender

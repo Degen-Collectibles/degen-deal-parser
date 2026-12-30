@@ -30,8 +30,8 @@ def dump(value):
 
 
 def pin_program(program, policy):
-    """Caller holds the shop row lock. Never replace an existing launch policy."""
-    if program.shop != policy.shop_domain or (program.policy_hash and program.policy_hash != policy.digest()):
+    """Caller holds the shop row lock. Only initialize or extend the exact pinned history."""
+    if program.shop != policy.shop_domain or (program.policy_hash and not policy.accepts_pin(program.policy_hash)):
         return False
     program.policy_hash = policy.digest()
     return True
@@ -61,6 +61,41 @@ def canonical_evidence(value):
     for r in result['refunds']:
         r['lines'].sort(key=lambda v:v['id']); r['transactions'].sort(key=lambda v:v['id'])
     return result
+
+
+# Compact only *new* off-list sales or repeats of that exact decision. Keep the
+# customer key once for reassignment checks, the creation time for the read
+# horizon, and the canonical hash, update time and policy pin for replay.
+PILOT_EXCLUSION = '{"pilot_exclusion":true}'
+
+
+def account_or_reward_exists(shop, customer, order_id):
+    return or_(
+        select(LoyaltyAccount.id).where(
+            LoyaltyAccount.shop == shop, LoyaltyAccount.customer_id == customer).exists(),
+        select(LoyaltyRedemption.id).where(
+            LoyaltyRedemption.shop == shop, LoyaltyRedemption.order_id == order_id).exists(),
+    )
+
+
+def _can_minimize_exclusion(session, row, inbox, policy, clean):
+    first = (row.status == 'pending' and row.reason == 'awaiting_canonical' and row.checked_at is None
+             and not row.evidence_hash and row.evidence_json == '{}' and row.observed_evidence_json == '{}')
+    repeat = (row.status == 'excluded' and row.reason == 'outside_customer_pilot'
+              and row.observed_evidence_json == PILOT_EXCLUSION)
+    if not (first or repeat) or row.attachment_json != '{}':
+        return False
+    # Unattached purchases, scheduled invites, corrections and disputes still
+    # need normal evidence and recovery. Preserve any prior account or checkout.
+    if (not row.customer_id or not policy.pilot_customers or row.customer_id in policy.pilot_customers
+            or any(customer == row.customer_id for customer, _ in policy.pilot_enrollments)
+            or row.account_id or row.identity_hold or row.manual_hold or row.basis_hash
+            or row.revision or row.posted_points or row.candidate_points or row.net_cents
+            or inbox.topic not in ('orders/create', 'orders/paid', 'orders/updated', 'reconciliation')
+            or clean['refunds'] or clean['financial_status'] != 'PAID'
+            or any(clean[k] is not False for k in ('test', 'edited', 'returns', 'exchanges'))):
+        return False
+    return not session.exec(select(account_or_reward_exists(row.shop, row.customer_id, row.order_id))).one()
 
 
 def insert_missing(session, model, values, columns):
@@ -189,14 +224,18 @@ class Store:
             insert_missing(s,LoyaltyReconciliation,dict(shop=lease.shop),['shop'])
             program=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==lease.shop).with_for_update()).one()
             row,inbox = self.locked(s,lease,current)
-            delta=0; result=None; clean=None
+            delta=0; observed=None; attached=None
             try:
                 clean = canonical_evidence(evidence)
                 if clean['id']!=row.order_id or lease.shop!=policy.shop_domain:
                     raise Review('order_identity_mismatch')
-                row.observed_evidence_json=dump(clean)
+                observed=dump(clean)
                 if not pin_program(program, policy):
                     raise Review('program_policy_changed')
+                # Pin the first canonical evaluation, even if it enters review.
+                # A later invitation must not change an old order's eligibility.
+                original_policy = policy.for_order(row.policy_hash)
+                row.policy_hash = original_policy.digest()
                 updated = naive(clean['updated_at'])
                 incoming = naive(lease.evidence['updated_at']) if lease.evidence.get('updated_at') else None
                 if (row.source_updated_at and updated<row.source_updated_at) or (incoming and updated<incoming):
@@ -213,9 +252,10 @@ class Store:
                 # The local canonical observation is an upper bound on when
                 # this association existed. Headers and webhook creation dates
                 # cannot backdate it. Preserve the earliest matching observation.
-                if row.customer_id and not json.loads(row.attachment_json):
-                    row.attachment_json=dump({'kind':'canonical_observation',
-                        'customer_id':row.customer_id,'at':current.replace(tzinfo=timezone.utc).isoformat()})
+                attached = json.loads(row.attachment_json)
+                if row.customer_id and not attached:
+                    attached={'kind':'canonical_observation','customer_id':row.customer_id,
+                              'at':current.replace(tzinfo=timezone.utc).isoformat()}
                 previous=json.loads(row.evidence_json)
                 incoming_refunds={r['id']:r for r in clean['refunds']}
                 if lease.evidence.get('refund_id') and lease.evidence['refund_id'] not in incoming_refunds:
@@ -233,12 +273,9 @@ class Store:
                     confirmed = json.loads(settled).get('refunds')
                     if not confirmed or any(incoming_refunds.get(r['id']) != r for r in confirmed):
                         raise Review('refund_history_changed')
-                if row.policy_hash and row.policy_hash != policy.digest():
-                    raise Review('program_policy_changed')
                 if row.manual_hold:
                     raise Review('manual_correction_hold')
-                attached = json.loads(row.attachment_json)
-                result = calculate(clean,policy,attached)
+                result = calculate(clean,original_policy,attached,now=current.replace(tzinfo=timezone.utc))
                 if row.basis_hash and result.basis_hash and row.basis_hash!=result.basis_hash:
                     raise Review('original_basis_changed')
                 if row.posted_points and result.state!='eligible':
@@ -250,12 +287,21 @@ class Store:
                     if account.identity_hold:
                         raise Review('identity_merge_review')
                     row.account_id=account.id; row.customer_id=customer
-                    row.attachment_json=dump(attached)
                     row.basis_hash=result.basis_hash
+                if result.reason == 'outside_customer_pilot' and _can_minimize_exclusion(
+                        s, row, inbox, original_policy, clean):
+                    row.evidence_json = dump({'created_at': clean['created_at']})
+                    observed, attached = PILOT_EXCLUSION, {}
+                    # Keep the event timestamp for later freshness checks. IDs,
+                    # topic and payload hash remain in the delivery columns.
+                    inbox.evidence_json = dump({k:v for k,v in lease.evidence.items()
+                                                if k not in ('customer_id', 'event_id', 'order_id')})
+                else:
+                    row.evidence_json=observed
                 row.status=result.state if posting or result.state!='eligible' else 'shadow'
                 row.reason=result.reason; row.candidate_points=result.points; row.net_cents=result.net_cents
-                row.rule_version=RULE_VERSION; row.policy_hash=policy.digest()
-                row.evidence_hash=digest; row.evidence_json=dump(clean); row.source_updated_at=updated
+                row.rule_version=RULE_VERSION
+                row.evidence_hash=digest; row.source_updated_at=updated
                 if posting and result.state=='eligible':
                     delta=result.points-row.posted_points
                     if delta:
@@ -264,6 +310,10 @@ class Store:
                 row.status='review'; row.reason=str(exc)
             except (ValueError,TypeError,KeyError):
                 row.status='review'; row.reason='incomplete_evidence'
+            # Delay assignments until after the exclusion check to avoid
+            # autoflushing an unneeded purchase snapshot on intervening reads.
+            if observed is not None: row.observed_evidence_json=observed
+            if attached is not None: row.attachment_json=dump(attached)
             row.checked_at=current; row.next_check_at=current+timedelta(hours=6)
             row.lease_token=None; row.lease_until=None
             inbox.status='review' if row.status=='review' else 'done'

@@ -318,7 +318,7 @@ def test_correction_replay_and_worker_share_order_fence(store):
     lease=claim(store,current)
     def worker():return finish(store,lease,now=current)
     def correction():
-        try:return ops.correct(store,POLICY.shop_domain,1,1,19,'concurrent-correction','refund_review','case-1',authorize)
+        try:return ops.correct(store,POLICY.shop_domain,1,1,19,'concurrent-correction','refund_review','case-1',authorize,policy=POLICY)
         except Review as exc:return str(exc)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results=list(pool.map(lambda f:f(),[worker,correction]))

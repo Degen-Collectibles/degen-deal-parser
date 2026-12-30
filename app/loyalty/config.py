@@ -1,21 +1,50 @@
 """Policy/activation gates. Unset business decisions are never synthesized."""
 import re
-from .domain import Policy, Review, gid, timestamp
+from .domain import Policy, Review, active_customers, gid, timestamp
 
 
-def pilot_customers(settings):
-    """None means unrestricted. Never interpret malformed pilot settings as unrestricted."""
+def _pilot(settings):
+    """Keep the launch list separate from reviewed additions, including future dates."""
     enabled = getattr(settings, 'loyalty_pilot_enabled', False)
     raw = getattr(settings, 'loyalty_pilot_customer_ids', None)
-    if enabled is False and raw is None:
-        return None
+    additions = getattr(settings, 'loyalty_pilot_enrollments', None)
+    if enabled is False and raw is None and additions is None:
+        return None, ()
     if enabled is not True or not isinstance(raw, str) or len(raw) > 512:
         raise Review('invalid_pilot_configuration')
     ids = [part.strip() for part in raw.split(',')]
-    if len(ids) > 20 or any(not re.fullmatch(r'[1-9][0-9]{0,15}', v)
-                            or int(v) > 9007199254740991 for v in ids):
+    dated = []
+    if additions is not None:
+        if not isinstance(additions, str) or len(additions) > 1024:
+            raise Review('invalid_pilot_configuration')
+        try:
+            launch = getattr(settings, 'loyalty_launch_at', None)
+            if not isinstance(launch, str) or not launch.endswith(('Z', '+00:00')):
+                raise Review('invalid_pilot_configuration')
+            previous = timestamp(launch)
+            for entry in additions.split(','):
+                value, _, date = entry.strip().partition('@')
+                if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', date):
+                    raise Review('invalid_pilot_configuration')
+                cutoff = timestamp(date)
+                if cutoff < previous:
+                    raise Review('invalid_pilot_configuration')
+                dated.append((value, cutoff))
+                previous = cutoff
+        except (Review, OverflowError):
+            raise Review('invalid_pilot_configuration') from None
+    all_ids = ids + [value for value, _ in dated]
+    if len(all_ids) > 20 or len(set(all_ids)) != len(all_ids) or any(
+        not re.fullmatch(r'[1-9][0-9]{0,15}', v) or int(v) > 9007199254740991 for v in all_ids
+    ):
         raise Review('invalid_pilot_configuration')
-    return frozenset(gid('Customer', v) for v in ids)
+    return (frozenset(gid('Customer', v) for v in ids),
+            tuple((gid('Customer', v), cutoff) for v, cutoff in dated))
+
+
+def pilot_customers(settings, *, now=None):
+    """None means unrestricted. Never interpret malformed pilot settings as unrestricted."""
+    return active_customers(*_pilot(settings), now=now)
 
 
 def pilot_matches_program(engine, settings):
@@ -29,18 +58,18 @@ def pilot_matches_session(session, settings):
     from sqlmodel import select
     from .models import LoyaltyReconciliation
     try:
-        pilot_customers(settings)
+        _pilot(settings)
         shop = shop_domain(settings)
         pin = session.exec(select(LoyaltyReconciliation.policy_hash).where(
             LoyaltyReconciliation.shop == shop)).first()
-        return not pin or policy_from_settings(settings).digest() == pin
+        return not pin or policy_from_settings(settings).accepts_pin(pin)
     except (Review, AttributeError):
         return False
 
 
-def pilot_allows(settings, customer):
+def pilot_allows(settings, customer, *, now=None):
     try:
-        allowed = pilot_customers(settings)
+        allowed = pilot_customers(settings, now=now)
         return allowed is None or gid('Customer', customer) in allowed
     except Review:
         return False
@@ -63,7 +92,7 @@ def policy_from_settings(settings):
     if not settings.loyalty_launch_at.endswith(('Z','+00:00')):
         raise Review('loyalty_launch_must_be_utc')
     locations=frozenset(gid('Location',s.strip()) for s in settings.loyalty_location_ids.split(','))
-    return Policy(domain,gid('Shop',settings.loyalty_shop_id),locations,launch,pilot_customers(settings))
+    return Policy(domain,gid('Shop',settings.loyalty_shop_id),locations,launch,*_pilot(settings))
 
 
 def receiving_gates(settings):
