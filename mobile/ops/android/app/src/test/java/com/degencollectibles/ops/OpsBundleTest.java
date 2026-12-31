@@ -12,7 +12,7 @@ public class OpsBundleTest {
         assertEquals(preview, html.contains("Preview role"));
         assertEquals(preview, html.contains("Jamie Park"));
         if (!preview) assertTrue(html.contains("https://ops.degencollectibles.com"));
-        assertTrue(html.contains("After Hours"));
-        assertTrue(html.contains("Horizon"));
+        assertTrue(html.contains("Graphite"));
+        assertTrue(html.contains("Paper"));
     }
 }

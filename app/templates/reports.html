@@ -116,7 +116,21 @@
 <body>
     <div class="page">
         {% include "_linear_sidebar.html" %}
-        <section class="hero">
+        {% if ops_mobile %}
+        <div class="ow-report-title"><h1>Reports</h1><a href="#report-controls">Filters &amp; export ↓</a></div>
+        <div class="ops-work" data-ops-report>
+          <script type="application/json">{{ {
+            "start": selected_start, "end": selected_end, "total": report_totals.combined_revenue,
+            "filtered": (selected_channel_id or selected_entry_kind or "") != "",
+            "channels": [
+                ["TikTok Shop", report_totals.tiktok_net, tiktok_daily_totals|map(attribute="date")|list, tiktok_daily_totals|map(attribute="net")|list],
+                ["Shopify", report_totals.shopify_net, shopify_daily_totals|map(attribute="date")|list, shopify_daily_totals|map(attribute="net")|list],
+                ["Discord", report_totals.discord_gross, summary.timeline|map(attribute="date")|list, summary.timeline|map(attribute="sales")|list]
+            ]
+          }|tojson }}</script>
+        </div>
+        {% endif %}
+        <section class="hero"{% if ops_mobile %} id="report-controls"{% endif %}>
 <div>
                 <div class="eyebrow">Degen Collectibles Reporting</div>
                 <h1>{{ title }}</h1>

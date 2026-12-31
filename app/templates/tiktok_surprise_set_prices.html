@@ -101,6 +101,7 @@
       .price-input { width: 100%; }
     }
   </style>
+{% if ops_skin %}{% include '_ops_phone.html' %}{% endif %}
 </head>
 <body>
   <main class="page">
@@ -194,11 +195,15 @@
             <div class="item-value{% if not chase.unit_value %} missing{% endif %}">
               {% if chase.unit_value %}${{ "%.2f"|format(chase.total_value or 0) }}{% else %}Needs price{% endif %}
             </div>
+            {% if not ops_mobile or phone_stream_edit %}
             <div class="price-actions">
               <input class="price-input" type="number" min="0" step="0.01" value="{% if chase.unit_value %}{{ "%.2f"|format(chase.unit_value) }}{% endif %}" placeholder="{% if chase.unit_value %}{{ "%.2f"|format(chase.unit_value) }}{% else %}0.00{% endif %}">
               <button type="button" class="save-btn">Save</button>
               <button type="button" class="clear-btn">Clear</button>
             </div>
+            {% else %}
+            <div class="item-meta">View only</div>
+            {% endif %}
             <div>
               <span class="tag {% if chase.seen_in_current_sets %}current{% else %}saved{% endif %}">{% if chase.seen_in_current_sets %}Current{% else %}Saved{% endif %}</span>
               <div class="status-text"></div>

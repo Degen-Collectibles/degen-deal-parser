@@ -1,0 +1,6 @@
+{% if phone_viewport|default(false) %}<meta name="viewport" content="width=device-width,initial-scale=1">{% endif %}
+<script>document.documentElement.dataset.opsSkin = {{ ops_skin | tojson }};</script>
+<link rel="stylesheet" href="/static/ops-work.css?v=1">
+<link rel="stylesheet" href="/static/ops-phone.css?v=2">
+<script defer src="/static/ops-work.js?v=1"></script>
+<script defer src="/static/ops-phone.js?v=2"></script>

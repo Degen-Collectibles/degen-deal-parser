@@ -116,7 +116,7 @@
         <div class="card">
             <h2>Users ({{ users|length }})</h2>
             {% if users %}
-            <table>
+            <table{% if ops_mobile %} class="ow-users"{% endif %}>
                 <thead>
                     <tr>
                         <th>Username</th>

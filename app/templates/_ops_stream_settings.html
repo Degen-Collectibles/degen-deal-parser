@@ -1,0 +1,73 @@
+<script>
+(() => {
+  const field = id => document.getElementById(id);
+  document.querySelector('.card').classList.add('ops-config');
+  const config = "/tiktok/streamer/config";
+  for (const [id, value] of [["start", {{ start | tojson }}], ["end", {{ end | tojson }}]]) {
+    const input = field(id);
+    input.type = "datetime-local";
+    input.readOnly = false;
+    input.removeAttribute("placeholder");
+    input.value = value;
+    input.previousElementSibling.htmlFor = id;
+  }
+  function message(el, text, ok = false) {
+    el.setAttribute("role", "status");
+    el.style.display = "block";
+    el.style.color = ok ? "var(--ow-fg)" : "var(--ow-signal)";
+    el.textContent = text;
+  }
+  async function send(url, body, status, success) {
+    const buttons = document.querySelectorAll(".card button");
+    buttons.forEach(b => { b.disabled = true; });
+    message(status, "Saving…", true);
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-CSRF-Token": {{ csrf_token | tojson }}},
+        body: JSON.stringify(body)
+      });
+      if (response.status === 403) throw new Error("Reopen Stream Config and try again.");
+      if (!response.ok || response.redirected) throw new Error("Save failed. Reopen Stream Config to check.");
+      const result = await response.json();
+      if (!result.ok) throw new Error(result.error || "Save failed. Try again.");
+      message(status, success, true);
+      return true;
+    } catch (err) {
+      message(status, err.message || "Save failed. Check your connection.");
+      return false;
+    } finally {
+      buttons.forEach(b => { b.disabled = false; });
+    }
+  }
+  async function manual(start, end) {
+    const status = field("status");
+    if (end && (!start || start >= end)) return message(status, "Choose a start before the end time.");
+    if (await send(config, {start, end}, status, start ? "Saved (manual)!" : "Cleared!")) {
+      field("start").value = start;
+      field("end").value = end;
+      const badge = document.querySelector(".source-badge");
+      badge.className = "source-badge source-manual";
+      badge.textContent = "manual";
+    }
+  }
+  window.save = () => manual(field("start").value, field("end").value);
+  window.clearRange = () => manual("", "");
+  window.useAuto = async () => {
+    if (await send(config + "/auto", {}, field("status"), "Switched to auto mode!")) location.reload();
+  };
+  window.saveGoalSettings = () => {
+    const status = field("goal-status");
+    const values = {
+      goal: field("gmv-goal").valueAsNumber,
+      high_value_threshold: field("hv-threshold").valueAsNumber,
+      vip_buyer_threshold: field("vip-threshold").valueAsNumber,
+      vip_presence_timeout_min: field("vip-presence-timeout").valueAsNumber
+    };
+    if (Object.values(values).some(n => !Number.isFinite(n) || n < 0) || values.vip_presence_timeout_min < 1) {
+      return message(status, "Enter nonnegative amounts and a timeout of at least one minute.");
+    }
+    return send("/tiktok/streamer/goal", values, status, "Saved!");
+  };
+})();
+</script>

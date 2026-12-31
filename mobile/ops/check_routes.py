@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from app import runtime_logging
 from app.models import User
 from app.routers import team, team_admin
+from app.team.mobile_access import mobile_tool_allowed
 from app.team.mobile_tools import OPS, SCOPED
 
 env = mobile_db
@@ -79,12 +80,17 @@ def test_directory(env, mounted, uid, checks):
     tools = dashboard["tools"]
     paths = {t["href"] for t in tools}
     assert len(paths) == len(tools)
+    # The phone directory intentionally excludes stock tools and narrows website grants.
+    assert all(mobile_tool_allowed(actor.role, path) for path in paths)
+    assert not any(re.search(r"inventory|buylist|degen[-_]eye|tiktok/products|team/agent", p) for p in paths)
+    assert ("/team/admin/schedule" in paths) == (uid > 1)
+    assert ("/reports" in paths) == (uid == 3)
     nav = team._nav_context(session, actor)
     for key in ("tools_nav_items", "admin_nav_items", "nav_items"):
-        assert all(r["href"] in paths for r in nav[key])
+        assert all((r["href"] in paths) == mobile_tool_allowed(actor.role, r["href"]) for r in nav[key])
     if uid > 1:
         for section in team_admin._build_team_admin_nav(session, actor):
-            assert all(t["href"] in paths for t in section["items"])
+            assert all((t["href"] in paths) == mobile_tool_allowed(actor.role, t["href"]) for t in section["items"])
     else:
         assert not any(p.startswith("/team/admin") for p in paths)
     if uid != 3:
@@ -93,7 +99,7 @@ def test_directory(env, mounted, uid, checks):
         sidebar = (Path("app/templates/_linear_sidebar.html")).read_text(encoding="utf-8")
         ops_links = set(re.findall(r'_ls_item\("([^"]+)"', sidebar))
         reachable = {urlsplit(p).path for p in paths}
-        assert not ops_links - reachable - {"/team/agent"}, ops_links - reachable
+        assert {p for p in ops_links if mobile_tool_allowed(actor.role, p)} <= reachable
         assert {p for _, _, entries in OPS for p, _, _ in entries} <= paths
         assert {p for _, p, _, _ in SCOPED} <= paths
     errors = []
@@ -111,6 +117,36 @@ def test_directory(env, mounted, uid, checks):
             ):
                 errors.append((path, result.status_code, result.url.path))
             else:
+                assert "/static/ops-phone.css" in result.text, "Missing phone styles"
+                if path == "/team/admin/schedule":
+                    assert "data-ops-calendar" in result.text
+                if path.startswith("/tiktok/streamer?"):
+                    assert ('title="Edit stream goal"' in result.text) == (uid == 3)
+                if path == "/tiktok/streamer/surprise-set-prices":
+                    from app.routers.tiktok_streamer import _save_surprise_set_manual_price
+
+                    _save_surprise_set_manual_price(session, "Test Cards", 42)
+                    prices = phone.get(path)
+                    assert "Test Cards" in prices.text
+                    assert ('class="price-input"' in prices.text) == (uid == 3)
+                    assert ('class="clear-btn"' in prices.text) == (uid == 3)
+                    if uid != 3:
+                        headers = {"X-CSRF-Token": phone.get(mobile + "/session").json()["csrf"]}
+                        for suffix in ("goal", "surprise-set-price"):
+                            denied = phone.post("/tiktok/streamer/" + suffix, json={}, headers=headers,
+                                                follow_redirects=False)
+                            assert denied.status_code == 403
+                if path == "/tiktok/streamer/config":
+                    assert uid == 3 and "datetime-local" in result.text
+                    token = re.search(r'"X-CSRF-Token": "([A-Za-z0-9_-]+)"', result.text)
+                    assert token and result.headers.get("cache-control") == "no-store"
+                    goal = "/tiktok/streamer/goal"
+                    assert phone.post(goal, json={"goal": 2800}).status_code == 403
+                    saved = phone.post(goal, json={"goal": 2800}, headers={"X-CSRF-Token": token[1]})
+                    assert saved.json()["ok"]
+                    assert 'value="2800"' in phone.get(path).text
+                if path == "/reports":
+                    assert "data-ops-report" in result.text
                 audit[actor.role] = f"HTTP {result.status_code}"
         except Exception as exc:  # noqa: BLE001 - report every broken destination together
             errors.append((path, type(exc).__name__, str(exc)[:120]))

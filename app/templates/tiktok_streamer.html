@@ -1737,6 +1737,7 @@
         }
 
     </style>
+{% if ops_skin %}{% include '_ops_phone.html' %}{% endif %}
 </head>
 <body>
     <div class="split-layout">
@@ -1873,7 +1874,7 @@
                             <span class="goal-bar-amounts">
                                 <span class="goal-current" id="goal-current">$0</span>
                                 <span> / </span>
-                                <span class="goal-edit-target" id="goal-edit-target" title="Edit stream goal">$<span id="goal-target-text">0</span></span>
+                                <span {% if not ops_mobile or phone_stream_edit %}class="goal-edit-target" title="Edit stream goal" {% endif %}id="goal-edit-target">$<span id="goal-target-text">0</span></span>
                             </span>
                         </div>
                         <div class="goal-bar-track">
@@ -1901,7 +1902,7 @@
                             <div class="surprise-sets-scope" id="surprise-sets-scope">{{ surprise_sets_scope_label }}</div>
                         </div>
                         <div class="surprise-sets-actions">
-                            <a class="surprise-sets-edit-link" href="{{ surprise_set_price_editor_url }}">Edit prices</a>
+                            <a class="surprise-sets-edit-link" href="{{ surprise_set_price_editor_url }}">{% if ops_mobile and not phone_stream_edit %}View prices{% else %}Edit prices{% endif %}</a>
                             <div class="surprise-sets-total" id="surprise-sets-total">$0.00</div>
                         </div>
                     </div>
@@ -3068,6 +3069,31 @@
 
         function saveGoalEdit(editor, input) {
             var val = parseFloat(input.value) || 0;
+            {% if ops_mobile %}
+            if (input.disabled) return;
+            if (val < 0 || !Number.isFinite(val) || input.validity.badInput) {
+                input.focus();
+                input.reportValidity();
+                return;
+            }
+            editor.querySelectorAll('input,button').forEach(function(control) { control.disabled = true; });
+            fetch('/tiktok/streamer/goal', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ goal: val }),
+            }).then(function(response) {
+                if (!response.ok || response.redirected) throw Error('Save failed');
+                return response.json();
+            }).then(function(result) {
+                if (!result.ok) throw Error('Save failed');
+                _gmvGoal = val;
+                finishGoalEdit(editor, val);
+            }).catch(function() {
+                editor.querySelectorAll('input,button').forEach(function(control) { control.disabled = false; });
+                input.setCustomValidity('Could not confirm the goal. Check the value and retry.');
+                input.reportValidity();
+                input.setCustomValidity('');
+            });
+            {% else %}
             _gmvGoal = val;
             fetch('/tiktok/streamer/goal', {
                 method: 'POST',
@@ -3075,6 +3101,7 @@
                 body: JSON.stringify({ goal: val }),
             });
             finishGoalEdit(editor, val);
+            {% endif %}
         }
 
         function initGoalEditOn(el) {
@@ -3123,8 +3150,10 @@
             });
         }
 
+        {% if not ops_mobile or phone_stream_edit %}
         var initialGoalTarget = document.getElementById('goal-edit-target');
         if (initialGoalTarget) initGoalEditOn(initialGoalTarget);
+        {% endif %}
         var _lastStreamGmv = 0;
 
         /* ---- Velocity Sparkline ---- */

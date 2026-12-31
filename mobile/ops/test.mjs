@@ -28,7 +28,7 @@ try {
       .click()
   await click('account')
   await p.locator('dialog [data-do=design]').click()
-  await p.locator('dialog').getByText('Horizon').waitFor()
+  await p.locator('dialog').getByText('Paper').waitFor()
   await p.locator('dialog [data-do="theme:b"]').click()
   await click('compare')
   await p.locator('.gallery').screenshot({ path: 'dist/modes.png' })
@@ -45,7 +45,10 @@ try {
         await click(tab)
         assert.equal(await p.locator('article').count(), 1)
         if (tab === 'more') {
-          assert.doesNotMatch(await p.locator('#tool-list').innerText(), /inventory|stock|buylist|degen eye|scanner/i)
+          assert.doesNotMatch(
+            await p.locator('#tool-list').innerText(),
+            /inventory|stock|buylist|degen eye|scanner/i,
+          )
         }
         assert.ok(
           await p.evaluate(() =>
@@ -110,7 +113,69 @@ try {
   await click('request:0')
   await click('cancel:0')
   await click('withdraw:0')
-  await p.locator('article').getByText('cancelled').waitFor()
+  await p
+    .locator('article .tag[data-status=cancelled]')
+    .filter({ hasText: /^cancelled$/ })
+    .waitFor()
+  await click('filter:cancelled')
+  assert.equal(await p.locator('article section .line').count(), 1)
+  await click('save-view')
+  await click('home')
+  await click('requests')
+  assert.equal(await p.locator('article section .line').count(), 1)
+  await p.getByLabel('Clear saved view').click()
+  await click('home')
+  await click('search')
+  await p.locator('[data-do="pin:0"]').click()
+  await p.locator('#tool-list h3').getByText('Pinned').waitFor()
+  await p.selectOption('#role', 'Manager')
+  await click('more')
+  assert.equal(await p.locator('.pin.pinned').count(), 0)
+  await p.getByText('Team schedule', { exact: true }).click()
+  assert.equal(await p.locator('.ow-shift').count(), 3)
+  await p.locator('.ow-shift').first().click()
+  assert.match(await p.locator('.ow-detail').innerText(), /Jamie Park/)
+  await p.getByRole('button', { name: 'Week', exact: true }).click()
+  assert.equal(await p.locator('.ow-week').count(), 7)
+  await p.selectOption('#role', 'Admin')
+  await p.getByText('Financial reports', { exact: true }).click()
+  assert.equal(await p.locator('.ow-money').innerText(), '$24,860.00')
+  await p.locator('.ow-channel').nth(1).click()
+  await p.getByText('Shopify · Daily net revenue').waitFor()
+  await p.locator('.ow-period button').first().click()
+  assert.equal(await p.locator('.ow-money').innerText(), '$4,730.00')
+  await p.keyboard.press('Control+k')
+  await p.locator('#find').fill('pay')
+  assert.equal(await p.locator('#tool-list .line').count(), 1)
+  // Reproduce the WebKit sequence observed after a shift opens on pointerup.
+  // A follow-up click can land on the backdrop or even an editor control.
+  const edit = await browser.newPage()
+  edit.on('pageerror', (error) => errors.push(error.message))
+  await edit.setContent(`
+    <button class="sch-cell">Shift</button><div id="sch-modal-backdrop"></div>
+    <div id="sch-modal"><button>Clear</button></div>
+  `)
+  await edit.addScriptTag({ path: '../../app/static/ops-phone.js' })
+  const clicks = await edit.evaluate(() => {
+    const cell = document.querySelector('.sch-cell')
+    const modal = document.querySelector('#sch-modal')
+    const backdrop = document.querySelector('#sch-modal-backdrop')
+    const received = []
+    cell.onpointerup = () => modal.classList.add('is-open')
+    backdrop.onclick = () => received.push('dismiss')
+    modal.querySelector('button').onclick = () => received.push('clear')
+    function tap(start, end) {
+      for (const name of ['pointerdown', 'pointerup'])
+        start.dispatchEvent(new PointerEvent(name, { pointerType: 'touch', bubbles: true }))
+      end.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true, cancelable: true }))
+    }
+    tap(cell, backdrop)
+    tap(cell, modal.querySelector('button'))
+    tap(backdrop, backdrop)
+    modal.querySelector('button').click() // Keyboard activation
+    return received
+  })
+  assert.deepEqual(clicks, ['dismiss', 'clear'])
   assert.deepEqual(errors, [])
   console.log(
     'Passed offline UI checks for 2 themes, saved appearance, tool search, 6 widths, 6 screens, role changes, inbox, requests and delivery workflows.',

@@ -179,6 +179,7 @@ def admin_logs_page(
 
     return HTMLResponse(
         f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Logs — {log_filename}</title>
+{embedded_phone_head(request, viewport=True)}
 <style>
 body {{ margin:0; padding:20px; background:#0a0c10; color:#c8d0da; font-family:monospace; font-size:13px; }}
 nav {{ margin-bottom:16px; font-size:14px; }}

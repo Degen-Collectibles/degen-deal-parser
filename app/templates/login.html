@@ -114,6 +114,7 @@
             line-height: 1.5;
         }
     </style>
+{% if ops_skin %}{% include '_ops_phone.html' %}{% endif %}
 </head>
 <body>
     <form class="login-card" method="post" action="/login">
