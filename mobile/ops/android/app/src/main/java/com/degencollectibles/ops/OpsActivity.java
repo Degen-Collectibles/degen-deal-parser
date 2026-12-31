@@ -147,6 +147,7 @@ public final class OpsActivity extends AppCompatActivity {
         root.addView(web, new LinearLayout.LayoutParams(-1,0,1));
         setContentView(root);
         WebSettings settings = web.getSettings();
+        settings.setUserAgentString(settings.getUserAgentString() + " DegenOpsMobile/3");
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);

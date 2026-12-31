@@ -34,6 +34,7 @@ from ..team.mobile import (
     shifts,
 )
 from ..team.mobile_alerts import PROVIDER_ERRORS, screen
+from ..team.mobile_access import mobile_tool_allowed
 from ..team.mobile_tools import directory
 from ..team.pii import encrypt_pii
 from ..team.team_notifications import notify_employee
@@ -126,6 +127,7 @@ async def mobile_login(request: Request, form: Login, session: Database):
     detach_installation(session, form.installation)
     session.commit()
     request.session.pop("ops_phone", None)
+    request.session["ops_app_user"] = request.session["user_id"]
     return {"ok": True, "csrf": issue_token(request)}
 
 
@@ -263,7 +265,7 @@ def dashboard(request: Request, user: CurrentStaff, session: Database):
         for row in box["rows"]:
             note = {k: row.get(k) for k in ("key", "kind", "title", "snippet", "when_label", "unread")}
             href = row.get("href") or "/team/inbox"
-            note["href"] = href if href.startswith("/") and not href.startswith("//") else "/team/inbox"
+            note["href"] = href if mobile_tool_allowed(user.role, href) else "/team/inbox"
             note["page"] = screen_for(note["href"])
             inbox.append(note)
     hours, clock = None, "Unavailable"

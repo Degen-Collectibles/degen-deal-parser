@@ -1,3 +1,9 @@
+{% if ops_mobile %}
+  {% set tools_nav_items = phone_items(tools_nav_items|default([])) %}
+  {% set admin_nav_items = phone_items(admin_nav_items|default([])) %}
+  {% set tiktok_employee_allowed = false %}
+  {% set degen_agent_enabled = false %}
+{% endif -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -108,7 +114,7 @@
             {% endfor %}
           {% endif %}
         {% endfor %}
-        {% set can_photo_listing = current_user and current_user.role in ('admin', 'manager') %}
+        {% set can_photo_listing = not ops_mobile and current_user and current_user.role in ('admin', 'manager') %}
         {% if tools_nav_items or can_photo_listing or tiktok_employee_allowed %}
           <div class="pt-side-group">Ops</div>
           {% for item in tools_nav_items|default([]) %}

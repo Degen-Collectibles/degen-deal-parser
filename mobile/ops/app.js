@@ -561,7 +561,7 @@ async function refreshDashboard(nextRole) {
         .concat(updated.unconfirmedShifts.map((s) => ({ ...s, uncertain: true })))
         .sort((a, b) => a.day.localeCompare(b.day) || Number(!!b.uncertain) - Number(!!a.uncertain))
     }
-    const switching = !data || updated.user !== data.user
+    const switching = !data || updated.user !== data.user || updated.role !== data.role
     if (switching) {
       review = null
       sheet.close()
@@ -665,7 +665,7 @@ function shipmentForm(s) {
     ${field('day', 'Expected arrival', `type="date" required value="${esc(d)}"`)}
     ${field('detail', 'Receiving notes', `maxlength="300" value="${esc(s?.detail)}"`)}
     ${s ? '<label>Status<select name="status"><option value="expected">Expected</option><option value="arrived">Arrived</option><option value="cancelled">Cancelled</option></select></label>' : `<fieldset><legend>Notify</legend>${data.people.map((p) => `<label><input name="people" type="checkbox" value="${p.id}" ${data.people.length === 1 ? 'checked' : ''}>${esc(p.name)}</label>`).join('')}</fieldset>`}
-    <p>${data.testRole ? 'Only the selected test accounts will see this delivery.' : 'Updates notify the selected staff. Stock levels stay unchanged.'}</p>`,
+    <p>${data.testRole ? 'Only the selected test accounts will see this delivery.' : 'Updates notify the selected staff.'}</p>`,
     'shipment',
   )
 }
@@ -926,7 +926,7 @@ async function action(cmd) {
     if (data.testRole)
       return popup(
         item.label,
-        '<p>The website grants this tool to the test role. Return to your real account to use live website tools.</p>' +
+        '<p>This tool is available to this role in the app. Return to your real account to use live website tools.</p>' +
           btn('accounts', 'Switch account', 'secondary'),
       )
     if (!__DEMO__) return openTool(item.href)

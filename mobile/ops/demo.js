@@ -84,15 +84,15 @@ function sample(role) {
       : [],
     queue: [],
     tools: [
-      ['Inventory', 'boxes'],
-      ['Degen Eye', 'scan'],
-      ['Buylist', 'list'],
+      ['Live Stream', 'play'],
+      ['Live Hits', 'play'],
+      ['Surprise set prices', 'list'],
+      ['New live hit', 'plus'],
       ...(lead
         ? [
             ['Team schedule', 'calendar'],
             ['Shift Tracker', 'clock'],
             ['Team requests', 'requests'],
-            ['Live stream', 'play'],
             ['Employees', 'users'],
           ]
         : []),
@@ -112,7 +112,7 @@ function sample(role) {
       icon,
       group: ['Help', 'Profile', 'Policies'].includes(label)
         ? 'My team'
-        : ['Inventory', 'Buylist', 'Degen Eye', 'Live stream'].includes(label)
+        : ['Live Stream', 'Live Hits', 'Surprise set prices', 'New live hit'].includes(label)
           ? 'Operations'
           : 'Team admin',
     })),

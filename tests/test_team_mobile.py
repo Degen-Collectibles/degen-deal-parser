@@ -63,7 +63,13 @@ def env(monkeypatch):
 
     @app.middleware("http")
     async def attach(request, call_next):
+        from app.team.mobile_access import phone_page_blocked
+
         request.state.current_user = shared.get_request_user(request)
+        if phone_page_blocked(request):
+            from fastapi.responses import Response
+
+            return Response(status_code=403)
         return await call_next(request)
 
     app.add_middleware(SessionMiddleware, secret_key="unit-test-only")
@@ -272,6 +278,84 @@ def test_expired_schedule_change_skips_sender(env):
     assert session.get(Push, job.id).state == "skipped"
 
 
+@pytest.mark.parametrize("uid", (1, 2, 3))
+def test_phone_directory_and_embedded_navigation(env, uid):
+    session, app = env
+    from app.routers import team_admin
+
+    app.include_router(team.router)
+    app.include_router(team_admin.router)
+
+    @app.get("/inventory/scan")
+    @app.get("/team/admin/buylist/submissions")
+    @app.get("/degen_eye/v2/training")
+    @app.post("/inventory/sealed/receive")
+    @app.get("/tiktok/products/assistant")
+    @app.get("/team/admin/payroll/export.csv")
+    @app.get("/team/admin/schedule")
+    def sentinel():
+        return {"ok": True}
+
+    phone = client(env, uid)
+    data = phone.get("dashboard").json()["data"]
+    assert_mobile_tools(data)
+    assert ("shipments" in data["actions"]) == (uid != 1)
+    assert bool(data["people"]) == (uid != 1)
+    phone.base_url = "http://testserver/"
+    assert phone.get("/team/admin/schedule").status_code == (403 if uid == 1 else 200)
+    assert phone.get("/team/admin/payroll/export.csv").status_code == (200 if uid == 3 else 403)
+    for target in ("/inventory/scan", "/team/admin/buylist/submissions",
+                   "/degen_eye/v2/training?team_shell=1", "/tiktok/products/assistant"):
+        assert phone.get(target).status_code == 403
+    assert phone.post("/inventory/sealed/receive").status_code == 403
+
+    more = phone.get("/team/more")
+    assert more.status_code == 200
+    assert 'href="/hits"' in more.text
+    for href in ("/inventory", "/team/buylist", "/team/admin/buylist", "/degen_eye", "/tiktok/products"):
+        assert 'href="' + href not in more.text
+
+    # The ordinary Team menu and role matrix must still offer web-only tools.
+    user = session.get(User, uid)
+    site_menu = team._nav_context(session, user)
+    assert {"inventory", "add-stock", "buylist", "degen-eye"} <= {
+        t["name"] for t in site_menu["tools_nav_items"]
+    }
+    assert not any(t["href"].startswith(("/inventory", "/degen_eye", "/team/buylist",
+                                        "/team/admin/buylist", "/tiktok/products"))
+                   for t in data["tools"])
+
+
+def assert_mobile_tools(data):
+    labels = {tool["label"] for tool in data["tools"]}
+    assert {"Live Stream", "Live Hits", "Profile", "Help"} <= labels
+    assert not any(word in label.lower() for label in labels for word in (
+        "inventory", "stock", "buylist", "degen eye", "scan", "barcode", "shopify sync", "batch review"
+    ))
+    assert ("Team schedule" in labels) == (data["role"] != "Employee")
+    assert ("Employees" in labels) == (data["role"] != "Employee")
+    for label in ("Permissions", "Payroll Export", "Ledger", "Finance", "User management"):
+        assert (label in labels) == (data["role"] == "Admin")
+
+
+def test_phone_guard_keeps_browser_sessions_separate(env):
+    from starlette.requests import Request
+    from app.team.mobile_access import mobile_tool_allowed, phone_page_blocked
+
+    user = env[0].get(User, 3)
+    scope = {"type": "http", "path": "/inventory", "headers": [],
+             "session": {"user_id": user.id}, "state": {"current_user": user}}
+    assert not phone_page_blocked(Request(scope))
+    scope["headers"] = [(b"user-agent", b"WebKit DegenOpsMobile/3")]
+    assert phone_page_blocked(Request(scope))
+    assert not mobile_tool_allowed("admin", "/team/tools/inventory")
+    assert not mobile_tool_allowed("admin", "/team/tools/degen-eye")
+    assert not mobile_tool_allowed("admin", "/team/admin/%62uylist?from=inbox")
+    assert not mobile_tool_allowed("admin", "/team/../inventory/new")
+    assert not mobile_tool_allowed("admin", "//example.invalid")
+    assert mobile_tool_allowed("employee", "/team/requests?tab=supply")
+
+
 def test_permissions_follow_website(env):
     emp = client(env).get("dashboard").json()["data"]
     manager = client(env, 2).get("dashboard").json()["data"]
@@ -456,18 +540,18 @@ def test_directory_rechecks_permission_changes(env):
     session, _ = env
     employee = client(env)
     hrefs = lambda: {item["href"] for item in employee.get("dashboard").json()["data"]["tools"]}
-    assert "/inventory/scan" in hrefs()
+    assert "/hits/new" in hrefs() and "/hits" in hrefs()
     permission = session.exec(
         select(RolePermission).where(
-            RolePermission.role == "employee", RolePermission.resource_key == "ops.degen_eye.view"
+            RolePermission.role == "employee", RolePermission.resource_key == "ops.live_hits.view"
         )
     ).one()
     permission.is_allowed = False
     session.add(permission)
     session.commit()
     remaining = hrefs()
-    assert "/inventory" in remaining
-    assert not any(p.startswith(("/inventory/scan", "/degen_eye")) for p in remaining)
+    assert "/tiktok/streamer?team_shell=1" in remaining
+    assert not any(p.startswith("/hits") for p in remaining)
 
 
 @pytest.mark.parametrize("kind", ["supply", "timeoff"])
@@ -616,6 +700,7 @@ def test_private_accounts_and_test_team_workflow(env, monkeypatch):
     for prefix, role in zip(prefixes, ("employee", "manager", "admin"), strict=True):
         user = admin.get(prefix + "dashboard").json()["data"]
         assert user["testRole"] == role and user["name"] == "ops-test-" + role
+        assert_mobile_tools(user)
         assert all("href" not in tool for tool in user["tools"])
         assert all(p["id"] < 0 for p in user["people"])
     assert admin.get(emp + "queue/supply").status_code == 403

@@ -8,7 +8,7 @@
 {% set _mbn_hits = _mbn_path.startswith("/hits") %}
 {% set _mbn_deals = _mbn_path.startswith("/deals") %}
 {% set _mbn_review = _mbn_path.startswith("/review") %}
-<nav class="mobile-bottom-nav" aria-label="Primary">
+<nav class="mobile-bottom-nav" aria-label="Primary"{% if ops_mobile %} style="grid-template-columns:repeat({{ 4 if _mbn_is_ops else 3 }},1fr)"{% endif %}>
     {% if _mbn_is_ops %}
     <a href="/dashboard" class="mbn-item{% if _mbn_dashboard %} is-active{% endif %}" aria-label="Dashboard">
         <svg class="mbn-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -37,6 +37,7 @@
         </svg>
         <span class="mbn-label">Streamer</span>
     </a>
+    {% if not ops_mobile %}
     <a href="/degen_eye" class="mbn-item mbn-item-center{% if _mbn_eye %} is-active{% endif %}" aria-label="Degen Eye" data-center="true"{% if _mbn_eye %} aria-current="page"{% endif %}>
         <span class="mbn-eye-fab">
             <svg class="mbn-icon" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -47,6 +48,7 @@
         </span>
         <span class="mbn-label">Eye</span>
     </a>
+    {% endif %}
     {% if _mbn_is_ops %}
     <a href="/deals" class="mbn-item{% if _mbn_deals %} is-active{% endif %}" aria-label="Deals">
         <svg class="mbn-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -63,6 +65,7 @@
         <span class="mbn-label">Review</span>
     </a>
     {% else %}
+    {% if not ops_mobile %}
     <a href="/inventory" class="mbn-item{% if _mbn_inventory %} is-active{% endif %}" aria-label="Inventory">
         <svg class="mbn-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
             <path d="M21 16V8l-9-5-9 5v8l9 5 9-5z"></path>
@@ -70,6 +73,7 @@
         </svg>
         <span class="mbn-label">Inventory</span>
     </a>
+    {% endif %}
     <a href="/hits" class="mbn-item{% if _mbn_hits %} is-active{% endif %}" aria-label="Live Hits">
         <svg class="mbn-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>

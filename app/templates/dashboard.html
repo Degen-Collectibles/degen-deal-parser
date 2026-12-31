@@ -39,7 +39,7 @@
         </div>
         {% endif %}
 
-        {% if manager_chat %}
+        {% if manager_chat and not ops_mobile %}
         <a class="db-agent-entry" href="/team/agent">Ask Degen Agent <span aria-hidden="true">&rarr;</span></a>
         {% endif %}
 
@@ -299,11 +299,13 @@
                                 <span class="db-wsm">{{ review_summary["needs_review"] }} waiting</span>
                             </a>
                             {% endif %}
+                            {% if not ops_mobile %}
                             <a class="db-wsc" href="/degen_eye">
                                 <span class="db-wsk">Card scanner</span>
                                 <span class="db-wst">Degen Eye</span>
                                 <span class="db-wsm">All major TCGs</span>
                             </a>
+                            {% endif %}
                             <a class="db-wsc" href="/deals">
                                 <span class="db-wsk">Browse ledger</span>
                                 <span class="db-wst">Deals</span>

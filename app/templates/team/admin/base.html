@@ -223,7 +223,7 @@
         {% set nav_sections = team_admin_nav_sections if team_admin_nav_sections is defined else request.state.team_admin_nav_sections|default([]) %}
         {% for section in nav_sections %}
           {% if section["group"] %}<div class="ta-nav-group">{{ section["group"] }}</div>{% endif %}
-          {% for item in section["items"] %}
+          {% for item in section["items"] if not ops_mobile or phone_tool(item.href) %}
             <a class="ta-nav-link pt-link {% if active == item['active'] %}active{% endif %}" href="{{ item['href'] }}">{{ item["label"] }}</a>
           {% endfor %}
         {% endfor %}
