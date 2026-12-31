@@ -1803,9 +1803,9 @@
                                 {% set _is_admin_like = current_user and current_user.role in ("reviewer", "admin") %}
                                 <div class="nav-dropdown-label">Workspace</div>
                                 <a href="/team/">Team Portal</a>
-                                <a href="/inventory">Inventory</a>
+                                {% if not ops_mobile %}<a href="/inventory">Inventory</a>{% endif %}
                                 <a href="/hits">Live Hits</a>
-                                <a href="{% if team_shell %}/degen_eye?team_shell=1{% else %}/degen_eye{% endif %}">Degen Eye</a>
+                                {% if not ops_mobile %}<a href="{% if team_shell %}/degen_eye?team_shell=1{% else %}/degen_eye{% endif %}">Degen Eye</a>{% endif %}
                                 {% if _is_ops %}
                                 <a href="/dashboard">Dashboard</a>
                                 <a href="/tiktok/orders">TikTok Orders</a>

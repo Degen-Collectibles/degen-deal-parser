@@ -104,6 +104,7 @@ private final class OpsPage: UIViewController, WKNavigationDelegate, WKUIDelegat
         self.onClose = onClose
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.applicationNameForUserAgent = "DegenOpsMobile/3"
         config.allowsInlineMediaPlayback = true
         web = WKWebView(frame: .zero, configuration: config)
         super.init(nibName: nil, bundle: nil)

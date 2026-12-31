@@ -1,10 +1,8 @@
 """Phone directory. Team supplies its own menu. Ops routes retain the same GET guards."""
 
-import os
-
 from ..auth import has_legacy_role, has_permission
 from ..routers.team_admin import _build_team_admin_nav
-from ..tiktok import employee_access
+from .mobile_access import mobile_tool_allowed
 
 # Include direct entry points even when the desktop sidebar is collapsed.
 # Do not expose action endpoints, OAuth callbacks or record-specific URLs.
@@ -26,7 +24,6 @@ OPS = (
         (
             ("/shopify/orders", "Shopify orders", "box"),
             ("/tiktok/orders", "TikTok orders", "box"),
-            ("/tiktok/products", "TikTok products", "boxes"),
             ("/tiktok/analytics", "Live analytics", "chart"),
             ("/tiktok/clients", "Customers & products", "users"),
         ),
@@ -45,7 +42,6 @@ OPS = (
         (
             ("/review", "Review", "list"),
             ("/review/history", "Review history", "clock"),
-            ("/degen_eye/v2/training", "Scanner training", "scan"),
         ),
     ),
     (
@@ -62,7 +58,6 @@ OPS = (
         "admin",
         "Orders & live sales",
         (
-            ("/tiktok/products/new", "New product", "plus"),
             ("/tiktok/streamer/config", "Stream settings", "prefs"),
         ),
     ),
@@ -90,17 +85,6 @@ OPS = (
 )
 
 SCOPED = (
-    ("ops.inventory.view", "/inventory/labels", "Barcode labels", "scan"),
-    ("ops.inventory.receive", "/inventory/sealed", "Sealed inventory", "boxes"),
-    ("ops.inventory.manage", "/inventory/new", "New inventory item", "plus"),
-    ("ops.inventory.manage", "/inventory/shopify-sync", "Shopify sync", "refresh"),
-    ("ops.degen_eye.view", "/inventory/scan", "Scan cards", "scan"),
-    ("ops.degen_eye.view", "/inventory/scan/singles", "Singles scanner", "scan"),
-    ("ops.degen_eye.view", "/inventory/scan/slabs", "Slab scanner", "scan"),
-    ("ops.degen_eye.view", "/inventory/scan/batch-review", "Batch review", "list"),
-    ("ops.degen_eye.view", "/degen_eye/v2", "Degen Eye v2", "scan"),
-    ("ops.degen_eye.view", "/degen_eye/debug", "Scan history", "clock"),
-    ("ops.degen_eye.view", "/degen_eye/v2/debug", "Scan history v2", "clock"),
     (
         "ops.live_stream.view",
         "/tiktok/streamer/surprise-set-prices",
@@ -112,10 +96,6 @@ SCOPED = (
 )
 
 ICONS = {
-    "inventory": "boxes",
-    "add-stock": "plus",
-    "degen-eye": "scan",
-    "buylist": "list",
     "live-stream": "play",
     "live-hits": "play",
     "profile": "user",
@@ -137,17 +117,11 @@ def directory(session, user, nav, cache):
     tools = {}
 
     def add(group, href, label, icon):
-        tools.setdefault(href, {"group": group, "href": href, "label": label, "icon": icon})
+        if mobile_tool_allowed(user.role, href):
+            tools.setdefault(href, {"group": group, "href": href, "label": label, "icon": icon})
 
     for row in nav["tools_nav_items"]:
         add("Operations", row["href"], row["label"], ICONS.get(row["name"], "file"))
-    if nav["degen_agent_enabled"]:
-        add("Operations", "/team/agent", "Degen Agent", "send")
-    if nav["tiktok_employee_allowed"] or (
-        employee_access.manager(user)
-        and os.getenv("TIKTOK_LISTING_ASSISTANT_ENABLED", "true").lower() not in {"0", "false", "off"}
-    ):
-        add("Operations", "/tiktok/products/assistant", "Photo to listing", "scan")
     for row in nav["admin_nav_items"]:
         add("Team admin", row["href"], row["label"], ICONS.get(row["name"], "file"))
     if user.role in ("manager", "admin", "reviewer"):
@@ -164,12 +138,7 @@ def directory(session, user, nav, cache):
 
     for key, href, label, icon in SCOPED:
         if has_permission(session, user, key, cache=cache):
-            add(
-                "Inventory" if key.startswith(("ops.inventory", "ops.degen_eye")) else "Operations",
-                href,
-                label,
-                icon,
-            )
+            add("Operations", href, label, icon)
     for role, group, items in OPS:
         if has_legacy_role(session, user, role, cache=cache):
             for href, label, icon in items:

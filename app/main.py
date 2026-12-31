@@ -887,6 +887,14 @@ async def attach_current_user(request: Request, call_next):
         request.state.current_user = None
         return await call_next(request)
     request.state.current_user = get_request_user(request)
+    if settings.team_mobile_enabled and request.state.current_user:
+        from .team.mobile_access import phone_page_blocked
+
+        if phone_page_blocked(request):
+            return JSONResponse(
+                {"detail": "This tool is unavailable in the app."}, status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
     return await call_next(request)
 
 

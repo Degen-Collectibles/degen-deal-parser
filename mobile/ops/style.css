@@ -246,7 +246,7 @@ header {
   width: 34px;
   aspect-ratio: 1;
   border-radius: 24%;
-  background: #100105 url('ops-badge.png') center / cover;
+  background: #121419 url('ops-badge.png') center / cover;
   margin-right: 8px;
 }
 .login .ops-badge {

@@ -10,10 +10,12 @@
 {% set _ls_is_reviewer = _ls_role in ("reviewer", "admin") %}
 {% set _ls_is_employee_tool_user = current_user and _ls_role in ("employee", "viewer", "manager", "reviewer", "admin") %}
 {% macro _ls_item(href, label, active, icon) -%}
+{% if not ops_mobile or phone_tool(href) -%}
 <a href="{{ href }}" class="linear-sidebar-item{% if active %} is-active{% endif %}"{% if active %} aria-current="page"{% endif %}>
     <span class="linear-sidebar-icon" aria-hidden="true">{{ icon|safe }}</span>
     <span class="linear-sidebar-label">{{ label }}</span>
 </a>
+{%- endif %}
 {%- endmacro %}
 <aside class="linear-sidebar" id="linear-sidebar" aria-label="Primary">
     <div class="linear-sidebar-head">

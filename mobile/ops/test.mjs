@@ -44,6 +44,9 @@ try {
       for (const tab of ['home', 'schedule', 'hours', 'requests', 'more', 'inbox']) {
         await click(tab)
         assert.equal(await p.locator('article').count(), 1)
+        if (tab === 'more') {
+          assert.doesNotMatch(await p.locator('#tool-list').innerText(), /inventory|stock|buylist|degen eye|scanner/i)
+        }
         assert.ok(
           await p.evaluate(() =>
             [...document.querySelectorAll('article,.scroll,nav,.line,.studio,body,.hero')].every(
