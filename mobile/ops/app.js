@@ -40,7 +40,17 @@ import {
   Inbox as inbox,
 } from 'lucide'
 import { fixture, reviewSample, decideSample, deliverySample } from './demo.js'
-import { call, listen, register, site, unregister, shareInstall, installLink } from './api.js'
+import {
+  call,
+  listen,
+  register,
+  site,
+  unregister,
+  shareInstall,
+  installLink,
+  phonePermission,
+  noteTap,
+} from './api.js'
 
 const icons = {
   home,
@@ -135,6 +145,25 @@ let theme = only(localStorage.getItem('ops.appearance')),
   data = __DEMO__ ? fixture() : null,
   page = 'home',
   role = 'Employee'
+const installation = () => {
+  let id = localStorage.getItem('ops.installation')
+  if (!/^[0-9a-f]{64}$/.test(id || '')) {
+    id = Array.from(crypto.getRandomValues(new Uint8Array(32)), (n) => n.toString(16).padStart(2, '0')).join(
+      '',
+    )
+    localStorage.setItem('ops.installation', id)
+  }
+  return id
+}
+const savedRole = localStorage.getItem('ops.testRole')
+let sessionGeneration = 0,
+  signingOut = false
+let desiredRole = ['employee', 'manager', 'admin'].includes(savedRole) ? savedRole : ''
+let permission = 'unknown',
+  toolOpen = false,
+  retrying = false,
+  refreshAfter = false,
+  confirmedPage = ''
 let pending = '',
   pendingReceipt = '',
   lastRegistration = '',
@@ -156,7 +185,7 @@ function toast(msg) {
 function popup(title, content, form = '', label = '') {
   sheet.className = theme
   sheet.innerHTML = `<div class="top"><h2>${esc(title)}</h2>${btn('close', icon('close'), 'round', 'Close')}</div>${form ? `<form data-form="${form}">${content}<div class="error" role="alert"></div><button class="primary">${label || (form === 'shipment' ? 'Save shipment' : 'Submit request')} ${icon('go')}</button></form>` : content}`
-  sheet.showModal()
+  if (!sheet.open) sheet.showModal()
 }
 function art(d) {
   if (d === 'b')
@@ -185,8 +214,23 @@ const allow = (p) => data?.pages.includes(p)
 const can = (a) => data?.actions.includes(a)
 const unread = () => data.inbox.filter((n) => n.unread).length
 function hero(d) {
-  let s = data.shifts.find((s) => Date.parse(s.until) > Date.parse(data.now))
+  let s = data.shifts.find((s) =>
+    s.uncertain ? s.day >= data.today : Date.parse(s.until) > Date.parse(data.now),
+  )
   if (!allow('schedule')) return ''
+  if (s?.uncertain)
+    return btn(
+      'schedule',
+      art(d) +
+        '<span class="over">Check schedule · ' +
+        date(s.day) +
+        '</span><div class="shift-time uncertain">' +
+        esc(s.label) +
+        '</div><span class="hero-link">Confirm time with your manager ' +
+        icon('arrow', 16) +
+        '</span>',
+      'hero',
+    )
   const current = s && Date.parse(s.at) <= Date.parse(data.now)
   const label = !s
     ? 'Schedule'
@@ -290,14 +334,16 @@ function detail() {
   if (page === 'schedule') {
     const rows = data.shifts
       .map((s, i) => ({ ...s, i }))
-      .filter((s) => (tabDay ? s.day === tabDay : s.day >= data.today))
+      .filter((s) =>
+        tabDay ? s.day === tabDay : s.day >= data.today || Date.parse(s.until) > Date.parse(data.now),
+      )
     return (
       week() +
       heading(
         tabDay ? date(tabDay, { weekday: 'long', day: 'numeric', month: 'short' }) : 'Upcoming shifts',
         tabDay ? btn('all', 'All shifts', 'link') : '',
       ) +
-      `<section>${rows.map((s) => line('shift:' + s.i, 'calendar', time(s.start) + ' – ' + time(s.end), date(s.day) + ' · ' + s.area + (s.start >= s.end ? ' · Overnight' : ''))).join('') || empty('No shifts posted for this period.')}</section>` +
+      `<section>${rows.map((s) => (s.uncertain ? line('shift:' + s.i, 'calendar', s.label, date(s.day) + ' · Confirm time with your manager') : line('shift:' + s.i, 'calendar', time(s.start) + ' – ' + time(s.end), date(s.day) + ' · ' + s.area + (s.start >= s.end ? ' · Overnight' : '')))).join('') || empty('No shifts posted for this period.')}</section>` +
       portal('/team/schedule', 'Full team schedule')
     )
   }
@@ -407,13 +453,13 @@ function phone(d) {
     'avatar',
     'Account',
   )}</div></header>`
-  return `<article class="${d}" data-theme="${d}">${head}${data.testRole ? btn('accounts', 'Test account · ' + esc(data.role) + ' &nbsp; / &nbsp; Switch', 'test-team') : ''}<div class="scroll">${page === 'home' ? homePage(d) : detail()}</div><nav>${tabs
+  return `<article class="${d}" data-theme="${d}">${head}${data.testRole ? btn('accounts', 'Test account · ' + esc(data.role) + ' &nbsp; / &nbsp; Switch', 'test-team') : ''}<div class="scroll">${needsRenewal() || (!data.testRole && permission === 'denied' && data.pushReady) ? line('prefs', 'bell', permission === 'denied' ? 'Notifications blocked in phone settings' : 'Enable notifications again', 'Check phone settings') : ''}${page === 'home' ? homePage(d) : detail()}</div><nav>${tabs
     .filter(([p]) => allow(p))
     .map(([p, label, k]) => btn(p, icon(k, 21) + label, page === p ? 'active' : ''))
     .join('')}</nav></article>`
 }
 function render() {
-  if (!data) return
+  if (!data || retrying) return
   if (!allow(page)) page = 'home'
   const gallery = compare && view.matches
   const studio = __DEMO__
@@ -449,19 +495,74 @@ function showLogin(msg = '') {
     <div class="error" role="alert">${esc(msg)}</div><button class="primary">Sign in ${icon('go')}</button></form>
     ${portal('/team/password/forgot', 'Forgot password?')}</div></div></article>`
 }
+function rememberRole(next) {
+  desiredRole = next || ''
+  if (desiredRole) localStorage.setItem('ops.testRole', desiredRole)
+  else localStorage.removeItem('ops.testRole')
+}
+function forgetPhone() {
+  localStorage.removeItem('ops.alertOwner')
+  lastRegistration = ''
+  tokenUser = null
+}
+function needsRenewal() {
+  return (
+    data &&
+    !data.testRole &&
+    data.pushReady &&
+    !data.push &&
+    (data.renewPush || localStorage.getItem('ops.alertOwner') === String(data.user))
+  )
+}
 function workCall(route, body) {
   return call(data?.testRole ? 'pilot/roles/' + data.testRole + '/' + route : route, body)
 }
-async function load(nextRole = data?.testRole) {
-  if (refreshing || __DEMO__) return
+function showRetry(message) {
+  retrying = true
+  sheet.close()
+  sheet.replaceChildren()
+  const label = desiredRole ? 'Test account · ' + desiredRole : 'Degen Ops'
+  root.innerHTML = `<article class="${theme}"><div class="scroll"><div class="login"><h1>${esc(label)}</h1><p role="alert">${esc(message)}</p>${btn('refresh', 'Retry connection', 'primary')}${btn('reset-session', 'Sign out of this device', 'secondary')}</div></div></article>`
+}
+
+let currentRefresh
+async function load(nextRole = desiredRole) {
+  if (__DEMO__ || signingOut) return
+  if (refreshing) {
+    refreshAfter = true
+    return currentRefresh
+  }
+  currentRefresh = refreshDashboard(nextRole)
+  return currentRefresh
+}
+
+async function refreshDashboard(nextRole) {
   refreshing = true
+  const generation = sessionGeneration
+  rememberRole(nextRole)
   try {
     const { signed } = await call('session')
-    if (!signed) return showLogin()
+    if (generation !== sessionGeneration) return
+    if (!signed) {
+      if (localStorage.getItem('ops.alertOwner')) {
+        await call('device/release', { installation: installation() })
+        await unregister().catch(() => {})
+      }
+      retrying = false
+      return showLogin()
+    }
     const result = await call(nextRole ? 'pilot/roles/' + nextRole + '/dashboard' : 'dashboard')
+    if (generation !== sessionGeneration) return
     if ((result.data.testRole || '') !== (nextRole || ''))
-      throw Error('Could not verify account. Sign in again.')
-    if (data && result.data.user !== data.user) {
+      throw Error('Could not verify this account. Please retry.')
+    const updated = result.data
+    if (updated.unconfirmedShifts?.length) {
+      updated.shifts = updated.shifts
+        .concat(updated.unconfirmedShifts.map((s) => ({ ...s, uncertain: true })))
+        .sort((a, b) => a.day.localeCompare(b.day) || Number(!!b.uncertain) - Number(!!a.uncertain))
+    }
+    const switching = !data || updated.user !== data.user
+    if (switching) {
       review = null
       sheet.close()
       sheet.replaceChildren()
@@ -469,22 +570,68 @@ async function load(nextRole = data?.testRole) {
       page = 'home'
       tokenUser = null
     }
-    data = result.data
-    unconfirmed = false
-    if (pending && !data.testRole) {
+    if (!updated.testRole && updated.pushReady) {
+      permission = await phonePermission()
+      if (updated.push && permission === 'denied') {
+        tokenUser = null
+        await call('device', { enable: false, installation: installation() })
+        await unregister().catch(() => {})
+        updated.push = false
+        lastRegistration = ''
+      }
+    }
+    if (generation !== sessionGeneration) return
+    // A sheet may still reference an index in the previous dashboard.
+    if (sheet.open && !switching && !pending) {
+      sheet.addEventListener(
+        'close',
+        () => {
+          if (!sheet.open && !working && !refreshing) load()
+        },
+        { once: true },
+      )
+      return
+    }
+    const samePage = !switching && !pending && !retrying
+    const scroll = samePage && document.querySelector('article .scroll')?.scrollTop
+    const search = samePage && $('find')?.value
+    data = updated
+    retrying = unconfirmed = false
+    if (pending && !data.testRole && !toolOpen) {
       page = allow(pending) ? pending : 'home'
+      confirmedPage = page === pending ? page : ''
       pending = ''
+      tabDay = ''
     }
-    if (!data.testRole) await confirmOpened()
-    if (data.push && lastRegistration !== data.user) {
+    render()
+    if (search && $('find')) {
+      $('find').value = search
+      $('tool-list').innerHTML = toolList(search)
+    }
+    if (scroll) document.querySelector('article .scroll').scrollTop = scroll
+    if (!data.testRole && !toolOpen && !sheet.open) await confirmOpened()
+    if (generation !== sessionGeneration) return
+    if (
+      data.push &&
+      permission === 'granted' &&
+      lastRegistration !== data.user &&
+      Capacitor.isNativePlatform()
+    ) {
       lastRegistration = tokenUser = data.user
-      register(false).catch(() => toast('Could not refresh notifications.'))
+      localStorage.setItem('ops.alertOwner', String(data.user))
+      register(false).catch(() => {
+        lastRegistration = ''
+        toast('Could not refresh notifications.')
+      })
     }
-    if (!sheet.open) render()
   } catch (e) {
-    showLogin(e.message)
+    if (generation === sessionGeneration) showRetry(e.message)
   } finally {
     refreshing = false
+    if (refreshAfter) {
+      refreshAfter = false
+      if (!sheet.open && !retrying) await load()
+    }
   }
 }
 async function save(route, body, simulate) {
@@ -565,8 +712,13 @@ async function openTool(path) {
   root.inert = true
   root.setAttribute('aria-busy', 'true')
   try {
-    await site(path)
-    const offset = document.querySelector('article .scroll')?.scrollTop || 0
+    toolOpen = true
+    try {
+      await site(path)
+    } finally {
+      toolOpen = false
+    }
+    const offset = pending ? 0 : document.querySelector('article .scroll')?.scrollTop || 0
     const query = $('find')?.value
     await load()
     if (data && previous === data.user) {
@@ -589,10 +741,26 @@ async function action(cmd) {
     sheet.close()
     return load()
   }
-  if (a === 'reset-session' && !__DEMO__) {
-    await call('session')
-    await call('logout', {})
-    return showLogin()
+  if ((a === 'reset-session' || a === 'logout') && !__DEMO__) {
+    signingOut = true
+    sessionGeneration++
+    tokenUser = null
+    refreshAfter = false
+    try {
+      await call('session')
+      await call('logout', { installation: installation() })
+      forgetPhone()
+      rememberRole('')
+      pending = pendingReceipt = confirmedPage = ''
+      retrying = false
+      showLogin()
+      await unregister().catch(() => toast('Signed out. Check phone settings.'))
+    } catch {
+      showRetry('Sign-out could not be confirmed. Reconnect and sign out again.')
+    } finally {
+      signingOut = false
+    }
+    return
   }
   if (a === 'compare') {
     compare = true
@@ -677,7 +845,6 @@ async function action(cmd) {
     sheet.close()
     sheet.replaceChildren()
     review = null
-    lastRegistration = ''
     return load(k === 'live' ? '' : k)
   }
   if (a === 'account') {
@@ -709,6 +876,16 @@ async function action(cmd) {
   }
   if (a === 'shift') {
     const s = data.shifts[k]
+    if (s.uncertain)
+      return popup(
+        s.area,
+        '<p>' +
+          date(s.day) +
+          '</p><h2>' +
+          esc(s.label) +
+          '</h2><p>Check the full schedule or ask your manager to confirm the time. No reminder is set for this entry.</p>' +
+          portal('/team/schedule', 'Full team schedule'),
+      )
     return popup(
       s.area,
       `<p>${date(s.day, { weekday: 'long', day: 'numeric', month: 'long' })}</p><h2>${time(s.start)} – ${time(s.end)}${s.start >= s.end ? ' next day' : ''}</h2><p>Store local time</p>` +
@@ -830,11 +1007,30 @@ async function action(cmd) {
       'Phone notifications',
       '<p>Phone delivery is unavailable. Updates are still available in your inbox.</p>',
     )
-  if (a === 'prefs')
+  if (a === 'prefs') {
+    permission = await phonePermission()
+    const blocked = permission === 'denied'
+    const status = blocked
+      ? 'Blocked in phone settings. Allow notifications for Degen Ops there, then return here.'
+      : permission === 'unknown'
+        ? 'Could not read notification permission. Check phone settings.'
+        : data.push && permission === 'granted'
+          ? 'Notifications enabled on this device.'
+          : needsRenewal()
+            ? data.pushIssue || 'Your phone registration needs to be renewed. Enable alerts again.'
+            : 'Shift reminders, schedule changes, clock-out checks, requests and deliveries.'
     return popup(
       'Phone notifications',
-      `<p>Shift reminders, schedule changes, clock-out checks, requests and deliveries. Details stay in your inbox.</p>${__DEMO__ ? '<p>This switch only changes the preview.</p>' : ''}${btn('push', data.push ? 'Turn off on this device' : 'Enable on this device', 'primary')}`,
+      '<p>' +
+        esc(status) +
+        '</p>' +
+        (__DEMO__ ? '<p>This switch only changes the preview.</p>' : '') +
+        (blocked || permission === 'unknown' ? btn('prefs', 'Check again', 'secondary') : '') +
+        (data.push || !blocked
+          ? btn('push', data.push ? 'Turn off on this device' : 'Enable on this device', 'primary')
+          : ''),
     )
+  }
   if (a === 'push') {
     if (!__DEMO__ && !data.pushReady) return
     sheet.close()
@@ -843,9 +1039,10 @@ async function action(cmd) {
       return toast(data.push ? 'Preview alerts on' : 'Preview alerts off')
     }
     if (data.push) {
-      await call('device', { enable: false })
       tokenUser = null
-      await unregister()
+      await call('device', { enable: false, installation: installation() })
+      forgetPhone()
+      await unregister().catch(() => toast('Delivery stopped. Check phone settings.'))
       await load()
     } else {
       tokenUser = data.user
@@ -853,14 +1050,7 @@ async function action(cmd) {
     }
     return
   }
-  if (a === 'logout') {
-    const enabled = data.push
-    await call('logout', {})
-    lastRegistration = pendingReceipt = ''
-    showLogin()
-    if (enabled) await unregister()
-    return
-  }
+  if (a === 'logout') return showLogin()
   if (allow(a)) goto(a)
 }
 async function submit(form) {
@@ -870,7 +1060,7 @@ async function submit(form) {
   if (kind === 'login') {
     const { signed } = await call('session')
     if (signed) throw Error('A session already exists. Refresh or sign out before changing accounts.')
-    await call('login', body)
+    await call('login', { ...body, installation: installation() })
     return load()
   }
   if (kind === 'decision') {
@@ -928,6 +1118,12 @@ async function guard(run, form) {
   try {
     await run()
   } catch (e) {
+    if (e.renewPhone) {
+      sheet.close()
+      await load()
+      if (!retrying && data && !data.testRole) await action('prefs')
+      return
+    }
     if (e.message === 'Sign in again.') {
       sheet.close()
       await load()
@@ -980,21 +1176,39 @@ else {
   listen({
     fail: toast,
     open: (p, receipt) => {
-      if (/^[a-f0-9]{32}$/.test(receipt || '')) pendingReceipt = receipt
+      pendingReceipt = /^[a-f0-9]{32}$/.test(receipt || '') ? receipt : ''
+      confirmedPage = ''
       pending = ['schedule', 'hours', 'requests', 'shipments'].includes(p) ? p : 'inbox'
-      if (data?.testRole) return toast('Return to your real account to open this notification.')
+      if (toolOpen) return noteTap()
+      if (desiredRole || data?.testRole)
+        return toast('Return to your real account to open this notification.')
       sheet.close()
       load()
     },
     back: () => (sheet.open ? sheet.close() : data && goto('home')),
     resume: () => {
-      if (data && !working && !sheet.open) load()
+      if (!data || working || toolOpen || retrying) return
+      lastRegistration = ''
+      if (!sheet.open) load()
+      else if (
+        sheet.querySelector('[data-do="push"],[data-do="prefs"]') &&
+        !data.testRole &&
+        sheet.querySelector('h2')?.textContent === 'Phone notifications'
+      ) {
+        sheet.close()
+        load().then(() => {
+          if (data && !retrying && !sheet.open) action('prefs')
+        })
+      }
     },
     registered: async (token, platform) => {
-      if (!tokenUser || data?.user !== tokenUser) return
+      if (signingOut || !tokenUser || data?.user !== tokenUser) return
+      const generation = sessionGeneration
       const first = !data.push
       lastRegistration = tokenUser
-      await call('device', { enable: true, platform, token })
+      localStorage.setItem('ops.alertOwner', String(data.user))
+      await call('device', { enable: true, platform, token, installation: installation() })
+      if (generation !== sessionGeneration) return
       await load()
       if (first) toast('Phone notifications enabled')
     },
@@ -1002,8 +1216,16 @@ else {
   load()
 }
 
-async function confirmOpened() {
-  if (!pendingReceipt) return
+async function confirmOpened(retry = false) {
+  if (
+    signingOut ||
+    !pendingReceipt ||
+    pending ||
+    toolOpen ||
+    !confirmedPage ||
+    (!retry && (page !== confirmedPage || sheet.open))
+  )
+    return
   if (!data.ownerPilot || !data.push) {
     pendingReceipt = ''
     return
@@ -1013,13 +1235,18 @@ async function confirmOpened() {
     await call('pilot/opened', { receipt })
     if (pendingReceipt === receipt) pendingReceipt = ''
     toast('Test opened on this phone')
-  } catch {
+  } catch (e) {
+    if (e.message === 'Test is no longer available.') {
+      pendingReceipt = ''
+      return
+    }
     toast('Could not confirm the tap. Refresh test results to retry.')
   }
 }
 
 async function pilotPanel(kind) {
-  if (!data.push || !data.pushReady) return action('prefs')
+  permission = await phonePermission()
+  if (!data.push || !data.pushReady || permission !== 'granted') return action('prefs')
   const choices = [
     ['pilot_upcoming', 'calendar', 'Upcoming shift'],
     ['pilot_change', 'change', 'Shift change'],
@@ -1030,7 +1257,7 @@ async function pilotPanel(kind) {
     if (!choices.some(([id]) => id === kind)) return
     await call('pilot/test', { kind })
   }
-  await confirmOpened()
+  await confirmOpened(true)
   const { platform, tests } = await call('pilot/status')
   const provider = platform === 'ios' ? 'Apple' : 'Google'
   const states = {
@@ -1056,7 +1283,7 @@ async function pilotPanel(kind) {
           tests
             .map(
               (t) =>
-                `<div class="line"><span class="tile">${icon(t.state === 'opened' ? 'check' : 'bell', 19)}</span><span class="grow"><b>${esc(t.label)}</b><small>${esc(t.state === 'pending' && t.attempts ? 'Retry scheduled' : states[t.state] || 'Unknown')} · ${esc(new Date(t.queued).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}</small></span></div>`,
+                `<div class="line"><span class="tile">${icon(t.state === 'opened' ? 'check' : 'bell', 19)}</span><span class="grow"><b>${esc(t.label)}</b><small>${esc(t.state === 'pending' && t.attempts ? 'Retry scheduled' : states[t.state] || 'Unknown')} · ${esc(new Date(t.queued).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}${t.reason ? ' · ' + esc(t.reason) : ''}</small></span></div>`,
             )
             .join('') +
           '</section>'

@@ -414,8 +414,12 @@ async def team_login_post(
     next_url = _safe_next(next)
     next_qs = f"&next={_urlencode({'next': next_url})[5:]}" if next_url else ""
 
+    # Release only this request's address hit on success. Failed attempts
+    # and the separate username limit still apply across the shared Wi-Fi.
+    address_hit = []
     if limited := rate_limited_or_429(
-        request, key_prefix="team:login", max_requests=5, window_seconds=900.0
+        request, key_prefix="team:login", max_requests=5, window_seconds=900.0,
+        reservation=address_hit,
     ):
         session.add(
             AuditLog(
@@ -448,6 +452,12 @@ async def team_login_post(
             status_code=303,
         )
 
+    if address_hit:
+        from ..models import RateLimitHit
+        from sqlalchemy import delete as delete_hit
+
+        session.exec(delete_hit(RateLimitHit).where(RateLimitHit.id == address_hit[0]))
+        session.commit()
     request.session["user_id"] = user.id
     request.session["password_changed_at"] = _password_changed_session_value(user)
     request.session["session_invalidated_at"] = _session_invalidated_session_value(user)

@@ -3,7 +3,10 @@ import UIKit
 import WebKit
 
 final class OpsBridgeController: CAPBridgeViewController {
+    private static let initializeExports: Void = OpsPage.prepareExports()
+
     override func capacitorDidLoad() {
+        _ = Self.initializeExports
         bridge?.registerPluginInstance(OpsTools())
     }
 }
@@ -12,7 +15,18 @@ final class OpsBridgeController: CAPBridgeViewController {
 final class OpsTools: CAPPlugin, CAPBridgedPlugin {
     let identifier = "OpsTools"
     let jsName = "OpsTools"
-    let pluginMethods: [CAPPluginMethod] = [CAPPluginMethod(name: "open", returnType: CAPPluginReturnPromise)]
+    let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "open", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "pendingAlert", returnType: CAPPluginReturnPromise)
+    ]
+    private weak var activePage: OpsPage?
+
+    @objc func pendingAlert(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            self.activePage?.navigationItem.prompt = "Notification waiting · Tap Done to view"
+            call.resolve()
+        }
+    }
 
     @objc func open(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
@@ -20,6 +34,7 @@ final class OpsTools: CAPPlugin, CAPBridgedPlugin {
                   let url = URL(string: call.getString("url") ?? ""), OpsPage.trusted(url)
             else { call.reject("Cannot open this page."); return }
             let page = OpsPage(url: url, onClose: { call.resolve() })
+            self.activePage = page
             let nav = UINavigationController(rootViewController: page)
             nav.modalPresentationStyle = .fullScreen
             nav.overrideUserInterfaceStyle = call.getBool("light") == true ? .light : .dark
@@ -37,6 +52,46 @@ private final class OpsPage: UIViewController, WKNavigationDelegate, WKUIDelegat
     let web: WKWebView
     private var closing = false
     private var exports: [ObjectIdentifier: URL] = [:]
+    private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
+    private var readyFiles: [URL] = []
+    private static let exportRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("DegenOpsExports", isDirectory: true)
+
+    // Only remove this app's previous temporary exports on cold launch.
+    static func prepareExports() {
+        let manager = FileManager.default
+        let root = exportRoot
+        do {
+            try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            for file in try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                where file.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path &&
+                UUID(uuidString: String(file.lastPathComponent.prefix(36))) != nil {
+                try? manager.removeItem(at: file)
+            }
+        } catch {
+            NSLog("Degen Ops could not prepare the export directory")
+        }
+    }
+    private var sharing = false
+    private var sharingFile: URL?
+    private var waitingToShare = false
+
+    private func discardExports() {
+        for (id, download) in activeDownloads {
+            let file = exports[id]
+            download.cancel { _ in
+                if let file = file { try? FileManager.default.removeItem(at: file) }
+            }
+        }
+        activeDownloads.removeAll()
+        if let file = sharingFile { try? FileManager.default.removeItem(at: file) }
+        sharingFile = nil
+        for file in readyFiles { try? FileManager.default.removeItem(at: file) }
+        exports.removeAll()
+        readyFiles.removeAll()
+    }
+
+    deinit { discardExports() }
 
     static func trusted(_ url: URL?) -> Bool {
         guard let url = url else { return false }
@@ -92,6 +147,7 @@ private final class OpsPage: UIViewController, WKNavigationDelegate, WKUIDelegat
     @objc private func closePage() {
         guard !closing else { return }
         closing = true
+        discardExports()
         web.stopLoading()
         // Reflect server sign-out and session rotation into the app's native HTTP client.
         web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [self] cookies in
@@ -106,7 +162,8 @@ private final class OpsPage: UIViewController, WKNavigationDelegate, WKUIDelegat
                 }
             }
             jar.setCookies(firstParty, for: url, mainDocumentURL: url)
-            dismiss(animated: true, completion: onClose)
+            let presenter = navigationController?.presentingViewController ?? presentingViewController
+            presenter?.dismiss(animated: true, completion: onClose)
         }
     }
 
@@ -160,8 +217,18 @@ private final class OpsPage: UIViewController, WKNavigationDelegate, WKUIDelegat
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code != NSURLErrorCancelled {
-            alert("Could not open this page. Check your connection and try again.")
+        let failure = error as NSError
+        // Switching a navigation to WKDownload can interrupt the provisional load.
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        if failure.domain == "WebKitErrorDomain" && failure.code == 102 { return }
+        alert("Could not open this page. Check your connection and try again.")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard !closing else { return }
+        alert("This page needs to reload. Check for unsaved work before retrying any action.") { [weak self] in
+            guard let self = self, !self.closing else { return }
+            self.web.load(URLRequest(url: self.url))
         }
     }
 
@@ -202,25 +269,75 @@ private final class OpsPage: UIViewController, WKNavigationDelegate, WKUIDelegat
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        guard Self.trusted(response.url) || (response.url?.scheme == "blob" && Self.trusted(web.url)) else {
+        guard !closing, Self.trusted(response.url) || (response.url?.scheme == "blob" && Self.trusted(web.url)) else {
             completionHandler(nil)
             return
         }
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent(
+        activeDownloads[ObjectIdentifier(download)] = download
+        let dest = Self.exportRoot.appendingPathComponent(
             UUID().uuidString + "-" + (suggestedFilename as NSString).lastPathComponent)
         exports[ObjectIdentifier(download)] = dest
         completionHandler(dest)
     }
 
     func downloadDidFinish(_ download: WKDownload) {
+        activeDownloads.removeValue(forKey: ObjectIdentifier(download))
         guard let file = exports.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        guard !closing else {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        readyFiles.append(file)
+        presentNextExport()
+    }
+
+    private func presentNextExport() {
+        guard !closing, !readyFiles.isEmpty, !sharing, !waitingToShare else { return }
+        guard viewIfLoaded?.window != nil, presentedViewController == nil,
+              navigationController?.presentedViewController == nil, transitionCoordinator == nil,
+              view.window?.windowScene?.activationState == .foregroundActive else {
+            waitingToShare = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.waitingToShare = false
+                self?.presentNextExport()
+            }
+            return
+        }
+        sharing = true
+        let file = readyFiles.removeFirst()
         let share = UIActivityViewController(activityItems: [file], applicationActivities: nil)
         share.popoverPresentationController?.barButtonItem = navigationItem.rightBarButtonItem
-        share.completionWithItemsHandler = { _,_,_,_ in try? FileManager.default.removeItem(at: file) }
+        sharingFile = file
+        share.completionWithItemsHandler = { [weak self, weak share] _, _, _, error in
+            DispatchQueue.main.async {
+                self?.finishSharing(share, file: file, failed: error != nil)
+            }
+        }
         present(share, animated: true)
+        if share.presentingViewController == nil {
+            finishSharing(nil, file: file, failed: true)
+        }
+    }
+
+    private func finishSharing(_ sheet: UIActivityViewController?, file: URL, failed: Bool) {
+        guard sharingFile == file else { return }
+        // A cancelled activity can return to the same chooser. Keep its
+        // file until the chooser actually leaves the presentation stack.
+        if let sheet = sheet, sheet.presentingViewController != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak sheet] in
+                self?.finishSharing(sheet, file: file, failed: failed)
+            }
+            return
+        }
+        try? FileManager.default.removeItem(at: file)
+        sharingFile = nil
+        sharing = false
+        if failed { alert("Export failed. Try again.") }
+        presentNextExport()
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        activeDownloads.removeValue(forKey: ObjectIdentifier(download))
         if let file = exports.removeValue(forKey: ObjectIdentifier(download)) {
             try? FileManager.default.removeItem(at: file)
         }

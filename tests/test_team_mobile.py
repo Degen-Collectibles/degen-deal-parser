@@ -257,6 +257,21 @@ def test_outbox_eligibility(env, revoke, monkeypatch):
     assert sent == (["schedule"] if revoke == "none" else [])
 
 
+def test_expired_schedule_change_skips_sender(env):
+    session, _ = env
+    register(client(env))
+    alerts.schedule_change(session, 1, 2)
+    session.commit()
+    job = session.exec(select(Push)).one()
+    now = team._portal_now()
+    job.due = now.astimezone(UTC) - timedelta(minutes=1)
+    job.expires = now.astimezone(UTC)
+    session.add(job)
+    session.commit()
+    alerts.dispatch(session, job.id, now, lambda *_: pytest.fail("expired schedule change"))
+    assert session.get(Push, job.id).state == "skipped"
+
+
 def test_permissions_follow_website(env):
     emp = client(env).get("dashboard").json()["data"]
     manager = client(env, 2).get("dashboard").json()["data"]
@@ -750,3 +765,156 @@ def test_share_existing_accounts_only(env, monkeypatch):
         assert apple not in page.text and google not in page.text
     monkeypatch.setattr(cfg, "team_mobile_enabled", False)
     assert viewer.get(link).status_code == 404
+
+
+def test_wifi_successes_do_not_charge_or_reset_failed_attempts(env):
+    s, api = env
+    first = s.get(User, 1)
+    for uid in (5, 6):
+        s.add(User(id=uid, username=f"user{uid}", role="employee", is_active=True,
+                   password_hash=first.password_hash, password_salt=first.password_salt))
+    s.commit()
+
+    def wrong():
+        with TestClient(api, base_url="http://testserver" + BASE + "/") as phone:
+            csrf = phone.get("session").json()["csrf"]
+            return phone.post("login", json={"username": "user1", "password": "wrong"},
+                              headers={"X-CSRF-Token": csrf}).status_code
+
+    assert wrong() == 401
+    for uid in range(1, 7):
+        assert client(env, uid).get("dashboard").is_success
+    assert [wrong() for _ in range(5)] == [401, 401, 401, 401, 429]
+
+
+def test_lost_session_release_and_installation_rebinding(env):
+    from app.team.mobile import Installation
+    s, api = env
+    first, other = client(env), client(env, 2)
+    install = "c" * 64
+
+    def bind(phone, token):
+        return phone.post("device", json=dict(enable=True, platform="ios", token=token * 64,
+                                               installation=install))
+    assert bind(first, "a").is_success
+    assert bind(first, "b").is_success
+    assert bind(other, "e").is_success
+    assert s.exec(select(Device.user_id).where(Device.enabled == True)).all() == [2]
+    anonymous = TestClient(api, base_url="http://testserver" + BASE + "/")
+    assert anonymous.post("device/release", json={"installation": install}).status_code == 403
+    anonymous.headers.update({"X-CSRF-Token": anonymous.get("session").json()["csrf"]})
+    for key, count in (("d" * 64, 1), (install, 0), (install, 0)):
+        assert anonymous.post("device/release", json={"installation": key}).json() == {"ok": True}
+        s.expire_all()
+        assert len(s.exec(select(Installation)).all()) == count
+        assert len(s.exec(select(Device).where(Device.enabled == True)).all()) == count
+    assert all(not d.encrypted for d in s.exec(select(Device)).all())
+
+
+def test_fresh_login_retires_previous_registration_and_signals_renewal(env):
+    s, api = env
+    phone = client(env)
+    installation = "c" * 64
+    assert phone.post("device", json=dict(enable=True, platform="ios", token="a" * 64,
+                                          installation=installation)).is_success
+    uid = s.get(User, 1)
+    uid.role = "manager"
+    s.commit()
+    dash = phone.get("dashboard").json()["data"]
+    assert dash["renewPush"] and not dash["push"]
+    other = TestClient(api, base_url="http://testserver" + BASE + "/")
+    assert other.post("login", json={"username": "user2", "password": PASS, "installation": installation},
+                      headers={"X-CSRF-Token": other.get("session").json()["csrf"]}).is_success
+    s.expire_all()
+    assert not s.exec(select(Device)).one().enabled
+
+
+def test_pilot_failures_finish_before_expiry_with_safe_reason(env, monkeypatch):
+    from app.team.mobile_transport import apple_result
+    s, _ = env
+    monkeypatch.setattr(get_settings(), "team_mobile_pilot_user_id", 3)
+    phone = client(env, 3)
+    register(phone)
+    assert apple_result(410, b"") == "retire"
+    assert apple_result(200, b"") == "accepted"
+    for status, body, explanation in [
+        (400, b'{"reason":"BadDeviceToken"}', "registration"),
+        (403, b'{"reason":"secret-test-string"}', "credentials"),
+        (503, b"", "15 minutes"),
+        (429, b"", "limited"),
+        (413, b"", "rejected")
+    ]:
+        if not phone.get("dashboard").json()["data"]["push"]:
+            register(phone)
+        assert phone.post("pilot/test", json={"kind": "pilot_clock"}).is_success
+        job = s.exec(select(Push).order_by(Push.id.desc())).first()
+        for _ in range(3):
+            assert job.due.replace(tzinfo=UTC) < job.expires.replace(tzinfo=UTC)
+            alerts.dispatch(s, job.id, job.due.replace(tzinfo=UTC) + timedelta(seconds=42),
+                            lambda *_: apple_result(status, body))
+            if job.state != "pending":
+                break
+        s.refresh(job)
+        if status == 400:
+            dashboard = phone.get("dashboard").json()["data"]
+            assert not dashboard["push"] and explanation in dashboard["pushIssue"]
+            register(phone)
+        latest = phone.get("pilot/status").json()["tests"][0]
+        assert latest["state"] == "failed" and explanation in latest["reason"]
+        assert "secret-test-string" not in str(latest)
+        assert latest["attempts"] == (3 if status == 429 else 1)
+
+
+def test_uncertain_times_visible_but_never_scheduled(env):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    s, _ = env
+    for month, day, label in [(3, 14, "2:30 AM - 8 AM"), (11, 7, "1:30 AM - 8 AM"), (5, 9, "Opening team")]:
+        now = datetime(2027, month, day, tzinfo=ZoneInfo("America/Los_Angeles"))
+        add_shift(s, label, now.date())
+        uncertain = []
+        assert not shifts(s, 1, now, uncertain=uncertain)
+        assert uncertain[0]["label"] == label
+        assert not shifts(s, 1, now)
+
+
+def test_logout_drops_install_even_if_phone_cookie_was_lost(env):
+    s, _ = env
+    first = client(env)
+    install = "a" * 64
+    assert first.post("device", json={"platform": "ios", "token": "c" * 64,
+                                      "installation": install, "enable": True}).is_success
+    fresh = client(env)
+    assert fresh.post("logout", json={"installation": install}).is_success
+    assert not fresh.get("session").json()["signed"]
+    s.expire_all()
+    assert not s.exec(select(Device)).one().enabled
+
+
+def test_token_rejection_requires_renewal(env):
+    s, _ = env
+    phone = client(env)
+    register(phone)
+    alerts.schedule_change(s, 1)
+    s.commit()
+    job = s.exec(select(Push)).one()
+    alerts.dispatch(s, job.id, team._portal_now() + timedelta(seconds=2), lambda *_: "apple_token")
+    dash = phone.get("dashboard").json()["data"]
+    assert not dash["push"] and dash["renewPush"] and "registration" in dash["pushIssue"]
+    assert not s.exec(select(Device)).one().encrypted
+
+
+def test_role_renewal_does_not_show_an_old_provider_outage(env, monkeypatch):
+    s, _ = env
+    monkeypatch.setattr(get_settings(), "team_mobile_pilot_user_id", 3)
+    phone = client(env, 3)
+    register(phone)
+    assert phone.post("pilot/test", json={"kind": "pilot_clock"}).is_success
+    job = s.exec(select(Push)).one()
+    alerts.dispatch(s, job.id, team._portal_now() + timedelta(seconds=25), lambda *_: "apple_outage")
+    user = s.get(User, 3)
+    user.role = "manager"
+    s.commit()
+    dash = phone.get("dashboard").json()["data"]
+    assert dash["renewPush"] and not dash["pushIssue"]

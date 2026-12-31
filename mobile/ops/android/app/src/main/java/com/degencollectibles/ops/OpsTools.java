@@ -18,6 +18,15 @@ public class OpsTools extends Plugin {
     }
 
     @PluginMethod
+    public void pendingAlert(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            android.widget.Toast.makeText(getContext(), "Notification waiting. Close this page to view.",
+                android.widget.Toast.LENGTH_LONG).show();
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void open(PluginCall call) {
         String url = call.getString("url", "");
         if (!trusted(Uri.parse(url))) {
