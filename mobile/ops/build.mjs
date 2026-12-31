@@ -48,9 +48,12 @@ for (const pkg of [
   notices.push(pkg + '\n' + (await readFile('node_modules/' + pkg + '/LICENSE', 'utf8')))
 }
 const credits = notices.join('\n\n').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
-const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#121416">
+// Preview includes the same two views that are served by Ops in embedded mode.
+const sampleScript = mode === 'demo' ? await readFile('../../app/static/ops-work.js', 'utf8') : ''
+const sampleStyle = mode === 'demo' ? await readFile('../../app/static/ops-work.css', 'utf8') : ''
+const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#0e1015">
 <title>Degen Ops · ${mode === 'demo' ? 'Preview' : 'Team'}</title>
-<style>${fonts + css}</style></head><body><template id="third-party-licenses"><pre>${credits}</pre></template><main id="root"></main><dialog id="sheet"></dialog><div id="toast" role="status"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`
+<style>${fonts + css + sampleStyle}</style></head><body><template id="third-party-licenses"><pre>${credits}</pre></template><main id="root"></main><dialog id="sheet"></dialog><div id="toast" role="status"></div><script>${sampleScript}</script><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`
 if (mode !== 'demo' && /Jamie Park|Penny sleeves|Preview role|This preview stays offline/.test(html))
   throw Error('Preview controls found in staff build')
 if (mode === 'staff' && html.includes('ops-integration-push')) throw Error('Test listener in staff build')

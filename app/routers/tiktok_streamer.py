@@ -3299,10 +3299,17 @@ def tiktok_streamer_config(request: Request, session: Session = Depends(get_sess
     else:
         auto_end_str = ""
 
+    phone_head = embedded_phone_head(request)
+    if phone_head:
+        from html import escape
+        auto_title = escape(auto_title)
+        source = "auto" if _get_app_setting(session, "stream_range_source", source) == "auto" else "manual"
+
     html = f"""<!DOCTYPE html>
 <html><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stream Config</title>
+{phone_head}
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/themes/dark.css">
 <style>
@@ -3379,7 +3386,16 @@ def tiktok_streamer_config(request: Request, session: Session = Depends(get_sess
     <a href="/tiktok/streamer">&larr; Back to Streamer Dashboard</a>
   </p>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
+"""
+    if phone_head:
+        # Native phone pickers and session-bound saves. Keep the desktop picker separate.
+        from ..csrf import issue_token
+        controls = templates.get_template("_ops_stream_settings.html").render(
+            start=start_val, end=end_val, csrf_token=issue_token(request),
+        )
+        return HTMLResponse(html + controls + "</body></html>", headers={"Cache-Control": "no-store"})
+
+    html += f"""<script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
 <script>
 var fpOpts = {{
   enableTime: true,

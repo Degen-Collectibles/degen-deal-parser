@@ -23,6 +23,7 @@
     <link rel="stylesheet" href="/static/safe-area.css?v=2026042026">
     <link rel="stylesheet" href="/static/portal.css?v=2026092504">
     {% block extra_head %}{% endblock %}
+{% if ops_skin %}{% include '_ops_phone.html' %}{% endif %}
 </head>
 <body class="pt-body">
 {% from "team/_icons.html" import icon %}

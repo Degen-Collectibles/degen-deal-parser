@@ -52,17 +52,48 @@ def phone_page_blocked(request):
     return not mobile_tool_allowed(user.role, request.url.path)
 
 
+def _timeline(areas):
+    """Use only the visible schedule grid. No extra staff, pay or account fields."""
+    from .shift_labels import parse_shift_ranges
+
+    rows = []
+    for area, ctx in areas:
+        stream = area == "Stream"
+        lookup = ctx.get("stream_hint_map" if stream else "entry_map", {})
+        for day in ctx.get("week_days", ()):
+            iso = day.isoformat()
+            for user in ctx.get("users", ()):
+                for entry in lookup.get((user.id, iso), ()):
+                    label = entry.get("label") if stream else entry.label
+                    kind = "stream" if stream else entry.kind
+                    slots = parse_shift_ranges(label) if kind in {"work", "show", "stream"} else []
+                    rows.append({
+                        "name": user.display_name or user.username,
+                        "area": area,
+                        "day": iso,
+                        "label": label or kind,
+                        "slots": slots,
+                    })
+    return rows
+
+
 def mobile_template_context(request):
     """Only embedded Team pages get phone navigation. Browser templates keep their defaults."""
     role = getattr(getattr(request, "state", None), "ops_mobile_role", None)
-    if not role:
+    agent = getattr(request, "headers", {}).get("user-agent", "")
+    if not role and "DegenOpsMobile/" not in agent:
         return {}
+    style = "paper" if "OpsPaper/1" in agent else "graphite"
+    if not role:
+        return {"ops_skin": style}
 
     def phone_tool(href):
         return mobile_tool_allowed(role, href)
 
     return {
         "ops_mobile": True,
+        "ops_skin": style,
+        "phone_timeline": _timeline,
         "phone_tool": phone_tool,
         "phone_items": lambda items: [item for item in items if phone_tool(item["href"])],
     }

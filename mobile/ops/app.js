@@ -17,6 +17,8 @@ import {
   Wallet as wallet,
   Boxes as boxes,
   MapPin as pin,
+  Bookmark as bookmark,
+  Pin as tack,
   ChartNoAxesColumn as chart,
   RefreshCw as refresh,
   Check as check,
@@ -39,7 +41,7 @@ import {
   Send as send,
   Inbox as inbox,
 } from 'lucide'
-import { fixture, reviewSample, decideSample, deliverySample } from './demo.js'
+import { fixture, sampleView, reviewSample, decideSample, deliverySample } from './demo.js'
 import {
   call,
   listen,
@@ -70,6 +72,8 @@ const icons = {
   wallet,
   boxes,
   pin,
+  bookmark,
+  tack,
   chart,
   refresh,
   check,
@@ -100,8 +104,8 @@ const tabs = [
   ['more', 'More', 'grid'],
 ]
 const designs = [
-  ['b', 'After Hours', 'Dark · Default'],
-  ['c', 'Horizon', 'Light mode'],
+  ['b', 'Graphite', 'Dark · Default'],
+  ['c', 'Paper', 'Light mode'],
 ]
 const $ = (id) => document.getElementById(id),
   root = $('root'),
@@ -185,20 +189,13 @@ function toast(msg) {
 function popup(title, content, form = '', label = '') {
   sheet.className = theme
   sheet.innerHTML = `<div class="top"><h2>${esc(title)}</h2>${btn('close', icon('close'), 'round', 'Close')}</div>${form ? `<form data-form="${form}">${content}<div class="error" role="alert"></div><button class="primary">${label || (form === 'shipment' ? 'Save shipment' : 'Submit request')} ${icon('go')}</button></form>` : content}`
+  sheet.setAttribute('aria-label', title)
   if (!sheet.open) sheet.showModal()
-}
-function art(d) {
-  if (d === 'b')
-    return `<svg viewBox="0 0 156 180" class="fan" aria-hidden="true"><g transform="rotate(23 95 90)">${Array.from({ length: 13 }, (_, i) => `<rect x="${10 + i * 3.7}" y="${58 - i * 3.7}" width="96" height="123" rx="10" fill="#c2fa58" stroke="#142016" stroke-width="1.6"/>`).join('')}
-    <path fill="#152316" d="M106 25Q109 66 143 72Q109 73 106 117Q101 76 68 72Q102 67 106 25Z"/><path fill="#152316" d="M78 19Q79 33 92 34Q79 36 78 50Q77 36 64 34Q77 33 78 19Z"/></g></svg>`
-  return `<svg class="hills" viewBox="0 0 390 155" preserveAspectRatio="none" aria-hidden="true"><circle fill="#fff7bf" cx="311" cy="49" r="33"/>
-    <path fill="#a2d4fb" d="M0 98C130 58 160 108 247 68S350 20 390 38V155H0Z"/>
-    <path fill="#649ff2" d="M0 80C127 57 197 134 292 85S350 63 390 53V155H0Z"/>
-    <path fill="#376dea" d="M0 119C78 65 210 133 295 100S339 92 390 77V155H0Z"/>
-    <path fill="#234bd2" d="M0 138Q110 99 184 122T390 98V155H0Z"/></svg>`
+  sheet.scrollTop = 0
 }
 function week() {
-  let monday = shiftDay(data.today, -((new Date(data.today + 'T12:00Z').getUTCDay() + 6) % 7))
+  const base = tabDay || data.today
+  let monday = shiftDay(base, -((new Date(base + 'T12:00Z').getUTCDay() + 6) % 7))
   return `<div class="week">${Array.from({ length: 7 }, (_, i) => {
     let day = shiftDay(monday, i),
       active = day === (tabDay || data.today)
@@ -213,52 +210,88 @@ function week() {
 const allow = (p) => data?.pages.includes(p)
 const can = (a) => data?.actions.includes(a)
 const unread = () => data.inbox.filter((n) => n.unread).length
-function hero(d) {
-  let s = data.shifts.find((s) =>
+function shiftTime(s) {
+  const asMinutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5))
+  const start = asMinutes(s.start)
+  const finish = asMinutes(s.end) + (s.end <= s.start ? 1440 : 0)
+  const minutes = (Date.parse(s.until) - Date.parse(s.at)) / 60000
+  const duration = Number.isFinite(minutes) ? minutes : finish - start
+  const step = Math.ceil((finish - start + 120) / 360) * 60
+  const first = Math.floor(((start + finish) / 2 - 3 * step) / 60) * 60
+  const left = ((start - first) / (6 * step)) * 100
+  const width = ((finish - start) / (6 * step)) * 100
+  const ticks = Array.from({ length: 7 }, (_, i) => {
+    const hour = ((first + i * step) / 60 + 24) % 24
+    return '<span>' + (hour % 12 || 12) + (hour >= 12 ? ' PM' : ' AM') + '</span>'
+  }).join('')
+  return (
+    '<span class="place">' +
+    icon('pin', 17) +
+    esc(s.area) +
+    (finish >= 1440 ? ' · Overnight' : '') +
+    '<strong>' +
+    Math.floor(duration / 60) +
+    'h' +
+    (duration % 60 ? ' ' + (duration % 60) + 'm' : '') +
+    '</strong></span>' +
+    '<span class="ruler" aria-hidden="true"><span class="track"><i style="left:' +
+    left +
+    '%;width:' +
+    width +
+    '%"></i></span><span class="ticks">' +
+    ticks +
+    '</span></span>'
+  )
+}
+
+function hero() {
+  if (!allow('schedule')) return ''
+  const s = data.shifts.find((s) =>
     s.uncertain ? s.day >= data.today : Date.parse(s.until) > Date.parse(data.now),
   )
-  if (!allow('schedule')) return ''
-  if (s?.uncertain)
-    return btn(
-      'schedule',
-      art(d) +
-        '<span class="over">Check schedule · ' +
-        date(s.day) +
-        '</span><div class="shift-time uncertain">' +
-        esc(s.label) +
-        '</div><span class="hero-link">Confirm time with your manager ' +
-        icon('arrow', 16) +
-        '</span>',
-      'hero',
+  if (!s) return line('schedule', 'calendar', 'No shift posted', 'View schedule')
+  if (s.uncertain)
+    return line(
+      'shift:' + data.shifts.indexOf(s),
+      'change',
+      s.label,
+      date(s.day) + ' · Confirm time with your manager',
     )
-  const current = s && Date.parse(s.at) <= Date.parse(data.now)
-  const label = !s
-    ? 'Schedule'
-    : current
-      ? 'On shift'
-      : s.day === data.today
-        ? 'Next shift today'
-        : 'Next shift · ' + date(s.day)
-  const meta = s
-    ? `<span class="place">${icon('pin', 15)} ${esc(s.area)}${s.end <= s.start ? ' · Overnight' : ''}</span>`
-    : ''
-  const duration = s
-    ? `<div class="shift-time">${time(s.start)} <em>–</em> ${time(s.end)}</div>`
-    : '<div class="shift-time">No shift posted</div>'
+  const label =
+    Date.parse(s.at) <= Date.parse(data.now)
+      ? 'Scheduled now'
+      : 'Next shift' + (s.day === data.today ? '' : ' · ' + date(s.day))
   return btn(
-    'schedule',
-    `${art(d)}<span class="over">${d === 'b' ? '<i class="live"></i>' : ''}${esc(label)}</span>${duration}${meta}<span class="hero-link">View schedule ${icon('arrow', 16)}</span>`,
+    'day:' + s.day,
+    '<span class="over">' +
+      label +
+      icon('next', 17) +
+      '</span><span class="shift-time">' +
+      time(s.start) +
+      ' – ' +
+      time(s.end) +
+      '</span>' +
+      shiftTime(s),
     'hero',
   )
 }
-function homePage(d) {
-  let name = data.name.split(' ')[0]
-  const greeting = d === 'b' ? `<h1>Today<span>.</span></h1>` : `<h1>Hi, ${esc(name)}</h1>`
-  const desc = `<div class="day">${date(data.today, { weekday: 'long', month: 'long', day: 'numeric' })}</div>`
+
+const weekHours = () =>
+  data.hours === null ? 'Unavailable' : hours(data.hours.reduce((n, v) => n + v.seconds, 0))
+function homePage() {
+  const greeting =
+    '<div class="hello"><h1>Today</h1><span class="day">' +
+    date(data.today, { weekday: 'short', month: 'short', day: 'numeric' }) +
+    '</span></div>'
   const personal = allow('hours')
     ? btn(
         'hours',
-        `<span class="badge">${icon('clock', 20)}</span><span class="grow"><small>This week</small><b>${data.hours === null ? 'Unavailable' : hours(data.hours.reduce((n, v) => n + v.seconds, 0))}</b></span><span class="tag">${esc(data.clock)}</span>${icon('next', 16)}`,
+        '<span class="grow"><b>Hours this week</b><small>' +
+          esc(data.clock) +
+          '</small></span><strong>' +
+          weekHours() +
+          '</strong>' +
+          icon('next', 17),
         'summary',
       )
     : ''
@@ -307,28 +340,106 @@ function homePage(d) {
         (can('shipments') ? line('add', 'plus', 'Add shipment') : '') +
         '</section>'
       : ''
-  return `<div class="hello">${greeting + desc}</div>${d === 'c' && allow('schedule') ? week() : ''}${hero(d)}${personal}${team}${desk}${alerts}${d === 'b' && allow('schedule') ? heading('Your week') + week() : ''}`
+  return greeting + (allow('schedule') ? week() : '') + hero() + personal + team + desk + alerts
 }
 function note(n, i, short = false) {
-  const sym = { schedule: 'change', shipments: 'box', requests: 'requests', hours: 'clock' }[n.page] || 'bell'
+  const sym =
+    { schedule: 'change', shipments: 'truck', requests: 'requests', hours: 'clock' }[n.page] || 'bell'
   return line(
     'note:' + i,
     sym,
     n.title,
-    short ? n.when_label : n.snippet,
+    short ? n.snippet || n.when_label : [n.snippet, n.when_label].filter(Boolean).join(' · '),
     `${n.unread ? '<i class="new"></i>' : ''}${icon('next', 16)}`,
   )
 }
 const portal = (path, title = 'Open full view') =>
   __DEMO__ || data?.testRole ? '' : btn('web:' + path, esc(title) + icon('arrow', 17), 'secondary')
+let listFilter = 'All'
+const viewKey = (p) => [pinsKey(), 'view', p].join('.')
+function savedView(p) {
+  return ['inbox', 'requests', 'shipments'].includes(p) ? localStorage.getItem(viewKey(p)) || 'All' : 'All'
+}
+function filterRows(items, status, makeRow, none) {
+  const labels = ['All', ...new Set(items.map(status))]
+  if (!labels.includes(listFilter)) listFilter = 'All'
+  const saved = savedView(page)
+  const toggle =
+    listFilter !== 'All' || saved !== 'All'
+      ? btn(
+          'save-view',
+          icon('bookmark', 18),
+          'round' + (listFilter === saved ? ' pinned' : ''),
+          saved === listFilter || listFilter === 'All' ? 'Clear saved view' : 'Save as default view',
+        )
+      : ''
+  const controls =
+    labels.length > 2 || toggle
+      ? '<div class="filter-strip"><div class="filters">' +
+        labels
+          .map((l) =>
+            btn(
+              'filter:' + l,
+              esc(l) +
+                ' · ' +
+                (l === 'All' ? items.length : items.filter((item) => status(item) === l).length),
+              listFilter === l ? 'chosen' : '',
+            ),
+          )
+          .join('') +
+        '</div>' +
+        toggle +
+        '</div>'
+      : ''
+  return (
+    controls +
+    '<section>' +
+    (items
+      .map((item, i) => (listFilter === 'All' || status(item) === listFilter ? makeRow(item, i) : ''))
+      .join('') || empty(none)) +
+    '</section>'
+  )
+}
+function hoursView() {
+  const total = weekHours()
+  const largest = Math.max(8 * 3600, ...(data.hours || []).map((h) => h.seconds))
+  const rows = data.hours
+    ?.map(
+      (h) =>
+        '<div class="worked"><span>' +
+        date(h.day, { weekday: 'short', month: 'short', day: 'numeric' }) +
+        '</span><span class="bar"><i style="width:' +
+        (100 * h.seconds) / largest +
+        '%"></i></span><b>' +
+        hours(h.seconds) +
+        '</b></div>',
+    )
+    .join('')
+  return (
+    '<div class="hours-total"><span>This week</span><strong>' +
+    total +
+    '</strong><small>' +
+    esc(data.clock) +
+    '</small></div>' +
+    heading('Time recorded') +
+    '<section>' +
+    (rows || empty(data.hours === null ? 'Clockify data is unavailable.' : 'No recorded hours.')) +
+    '</section><p>Clock in and out on the shop iPad. Check with a manager if any hours look wrong.</p>' +
+    portal('/team/hours', 'Hours history')
+  )
+}
 function detail() {
+  if (__DEMO__ && ['team-day', 'sales'].includes(page)) return '<div class="ops-work" data-sample></div>'
   if (page === 'inbox')
     return (
       heading(unread() + ' unread', btn('prefs', icon('prefs', 19) + ' Alerts', 'link')) +
       (unread() ? btn('read-all', 'Mark all as read', 'link') : '') +
-      '<section>' +
-      (data.inbox.map((n, i) => note(n, i)).join('') || empty('You’re all caught up.')) +
-      '</section>' +
+      filterRows(
+        data.inbox,
+        (n) => (n.unread ? 'Unread' : 'Read'),
+        (n, i) => note(n, i),
+        'You’re all caught up.',
+      ) +
       portal('/team/inbox', 'Full inbox')
     )
   if (page === 'schedule') {
@@ -347,45 +458,41 @@ function detail() {
       portal('/team/schedule', 'Full team schedule')
     )
   }
-  if (page === 'hours')
-    return (
-      heading('This week') +
-      `<section>${data.hours?.map((h) => `<div class="line"><span class="grow">${date(h.day, { weekday: 'short', month: 'short', day: 'numeric' })}</span><b>${hours(h.seconds)}</b></div>`).join('') || empty(data.hours === null ? 'Clockify data is unavailable.' : 'No recorded hours.')}</section><p>Clock in and out on the shop iPad. Check with a manager if any hours look wrong.</p>` +
-      portal('/team/hours', 'Hours history')
-    )
+  if (page === 'hours') return hoursView()
   if (page === 'requests')
     return (
       (can('timeoff') ? btn('timeoff', icon('calendar') + ' Request time off', 'primary') : '') +
       (can('supply') ? btn('supply', icon('plus') + ' Request supplies', 'secondary') : '') +
       heading('My requests') +
-      '<section>' +
-      (data.requests
-        .map((r, i) =>
+      filterRows(
+        data.requests,
+        (r) => r.status,
+        (r, i) =>
           line(
             'request:' + i,
             r.kind === 'timeoff' ? 'calendar' : 'box',
             r.title,
             r.detail,
-            `<span class="tag">${esc(r.status)}</span>`,
+            '<span class="tag" data-status="' + esc(r.status) + '">' + esc(r.status) + '</span>',
           ),
-        )
-        .join('') || empty('No requests yet.')) +
-      '</section>' +
+        'No requests yet.',
+      ) +
       portal('/team/requests', 'All requests')
     )
   if (page === 'shipments')
     return (
       (can('shipments') ? btn('add', icon('plus') + ' Add shipment', 'primary') : '') +
       heading('Deliveries') +
-      '<section>' +
-      (data.shipments
-        .map((s, i) => line('shipment:' + i, 'truck', s.title, date(s.day) + ' · ' + s.status))
-        .join('') || empty('No deliveries assigned.')) +
-      '</section>'
+      filterRows(
+        data.shipments,
+        (s) => s.status,
+        (s, i) => line('shipment:' + i, 'truck', s.title, date(s.day) + ' · ' + s.status),
+        'No deliveries assigned.',
+      )
     )
   return (
     heading(data.role + ' tools') +
-    `<label class="search">${icon('search', 18)}<input type="search" id="find" placeholder="Find a tool" aria-label="Find a tool" autocomplete="off"></label>` +
+    `<label class="search">${icon('search', 18)}<input type="search" id="find" placeholder="Find a tool or action" aria-label="Find a tool" autocomplete="off"></label>` +
     '<div id="tool-list">' +
     toolList() +
     '</div>' +
@@ -414,7 +521,17 @@ function settingsRows() {
     (__DEMO__ ? '' : line('refresh', 'refresh', 'Refresh data') + line('logout', 'logout', 'Sign out'))
   )
 }
+const pinsKey = () => ['ops.pins', data.user || 'preview', data.role, data.testRole || 'live'].join('.')
+function pins() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(pinsKey()))
+    return new Set(Array.isArray(saved) ? saved : [])
+  } catch {
+    return new Set()
+  }
+}
 function toolList(query = '') {
+  const saved = pins()
   const groups = new Map()
   const matches = (text) => text.toLowerCase().includes(query.trim().toLowerCase())
   const add = (group, label, row) => {
@@ -422,11 +539,36 @@ function toolList(query = '') {
     if (!groups.has(group)) groups.set(group, [])
     groups.get(group).push(row)
   }
+  if (query.trim()) {
+    for (const [p, label, symbol] of [...tabs, ['inbox', 'Inbox', 'inbox']]) {
+      if (p !== 'more' && allow(p)) add('Go to', label, line(p, symbol, label))
+    }
+    for (const [key, actionName, symbol, label] of [
+      ['timeoff', 'timeoff', 'calendar', 'Request time off'],
+      ['supply', 'supply', 'requests', 'Request supplies'],
+      ['shipments', 'add', 'plus', 'Add shipment'],
+    ])
+      if (can(key)) add('Actions', label, line(actionName, symbol, label))
+  }
   if (allow('shipments'))
     add('Operations', 'Incoming shipments', line('shipments', 'truck', 'Incoming shipments'))
-  data.tools.forEach((t, i) => add(t.group || 'Operations', t.label, line('tool:' + i, t.icon, t.label)))
+  data.tools.forEach((t, i) => {
+    const pinned = saved.has(t.href || t.label)
+    const pin = btn(
+      'pin:' + i,
+      icon('tack', 17),
+      'pin' + (pinned ? ' pinned' : ''),
+      (pinned ? 'Unpin ' : 'Pin ') + t.label,
+    )
+    add(
+      pinned ? 'Pinned' : t.group || 'Operations',
+      t.label,
+      '<div class="tool">' + line('tool:' + i, t.icon, t.label, '', icon('arrow', 15)) + pin + '</div>',
+    )
+  })
+  const ordered = [...groups].sort(([a], [b]) => Number(b === 'Pinned') - Number(a === 'Pinned'))
   return (
-    Array.from(groups, ([label, rows]) => `<h3>${esc(label)}</h3><section>${rows.join('')}</section>`).join(
+    Array.from(ordered, ([label, rows]) => `<h3>${esc(label)}</h3><section>${rows.join('')}</section>`).join(
       '',
     ) || empty('No matching tools.')
   )
@@ -439,31 +581,28 @@ const modeButton = (d) =>
     d === 'b' ? 'Switch to light mode' : 'Switch to dark mode',
   )
 function phone(d) {
-  const title = Object.fromEntries(tabs)[page] || { inbox: 'Inbox', shipments: 'Shipments' }[page]
-  const brand = `<div class="brand"><i class="ops-badge" aria-hidden="true"></i>Degen <span>Ops</span></div>`
-  const head = `<header>${page === 'home' ? brand : btn('home', icon('back'), 'round', 'Back to home') + '<h1>' + title + '</h1>'}<div class="right">${modeButton(d)}${allow('inbox') && page !== 'inbox' ? btn('inbox', icon('bell', 21) + (unread() ? '<i class="new"></i>' : ''), 'round', 'Inbox') : ''}${btn(
-    'account',
-    esc(
-      data.name
-        .split(' ')
-        .map((n) => n[0])
-        .slice(0, 2)
-        .join(''),
-    ),
-    'avatar',
-    'Account',
-  )}</div></header>`
+  const title =
+    Object.fromEntries(tabs)[page] ||
+    { inbox: 'Inbox', shipments: 'Shipments', sales: 'Reports', 'team-day': 'Team schedule' }[page]
+  const brand = btn('account', '<i class="ops-badge" aria-hidden="true"></i>Degen Ops', 'brand', 'Account')
+  const head = `<header>${page === 'home' ? brand : btn('home', icon('back'), 'round', 'Back to home') + '<h1>' + title + '</h1>'}<div class="right">${modeButton(d)}${allow('inbox') && page !== 'inbox' ? btn('inbox', icon('bell', 21) + (unread() ? '<i class="new"></i>' : ''), 'round', 'Inbox') : ''}${page === 'home' ? btn('search', icon('search', 21), 'round', 'Search tools') : btn('account', icon('user', 20), 'round', 'Account')}</div></header>`
   return `<article class="${d}" data-theme="${d}">${head}${data.testRole ? btn('accounts', 'Test account · ' + esc(data.role) + ' &nbsp; / &nbsp; Switch', 'test-team') : ''}<div class="scroll">${needsRenewal() || (!data.testRole && permission === 'denied' && data.pushReady) ? line('prefs', 'bell', permission === 'denied' ? 'Notifications blocked in phone settings' : 'Enable notifications again', 'Check phone settings') : ''}${page === 'home' ? homePage(d) : detail()}</div><nav>${tabs
     .filter(([p]) => allow(p))
-    .map(([p, label, k]) => btn(p, icon(k, 21) + label, page === p ? 'active' : ''))
+    .map(([p, label, k]) =>
+      btn(
+        p,
+        icon(k, 22) + label,
+        page === p || (p === 'more' && ['sales', 'team-day'].includes(page)) ? 'active' : '',
+      ),
+    )
     .join('')}</nav></article>`
 }
 function render() {
   if (!data || retrying) return
-  if (!allow(page)) page = 'home'
+  if (!allow(page) && !(__DEMO__ && ['team-day', 'sales'].includes(page))) page = 'home'
   const gallery = compare && view.matches
   const studio = __DEMO__
-    ? `<div class="studio"><div class="word">${icon('layers', 22)} Degen Ops <span> / Preview</span></div><div class="choices">${view.matches ? btn('compare', 'Compare', compare ? 'picked' : '') : ''}${designs.map(([d, t]) => btn('theme:' + d, d === 'b' ? 'Dark' : 'Light', !gallery && theme === d ? 'picked' : '')).join('')}</div><label class="role">${icon('user', 16)}<select aria-label="Preview role" id="role">${['Employee', 'Manager', 'Admin'].map((r) => `<option ${role === r ? 'selected' : ''}>${r}</option>`).join('')}</select></label></div>`
+    ? `<div class="studio"><div class="word">${icon('layers', 22)} Degen Ops <span> / Shift preview</span></div><div class="choices">${view.matches ? btn('compare', 'Compare', compare ? 'picked' : '') : ''}${designs.map(([d, t]) => btn('theme:' + d, d === 'b' ? 'Dark' : 'Light', !gallery && theme === d ? 'picked' : '')).join('')}</div><label class="role">${icon('user', 16)}<select aria-label="Preview role" id="role">${['Employee', 'Manager', 'Admin'].map((r) => `<option ${role === r ? 'selected' : ''}>${r}</option>`).join('')}</select></label></div>`
     : ''
   root.className = __DEMO__ ? 'demo' : 'staff'
   root.innerHTML =
@@ -472,12 +611,11 @@ function render() {
       .filter(([d]) => gallery || d === theme)
       .map(
         ([d, t, sub]) =>
-          `<div class="frame">${gallery ? btn('theme:' + d, `<strong>${d.toUpperCase()}</strong> ${t}<small>${sub}</small>${icon('arrow', 16)}`, 'caption') : ''}${phone(d)}</div>`,
+          `<div class="frame">${gallery ? btn('theme:' + d, `${icon(d === 'b' ? 'moon' : 'sun', 19)} ${t}<small>${sub}</small>${icon('arrow', 16)}`, 'caption') : ''}${phone(d)}</div>`,
       )
       .join('')}</div>` +
-    (__DEMO__
-      ? '<footer>Interactive preview · Sample data only · Changes reset when you reload</footer>'
-      : '')
+    (__DEMO__ ? '<footer>Offline preview · Sample data only · Preferences stay on this device</footer>' : '')
+  if (__DEMO__) for (const host of root.querySelectorAll('[data-sample]')) sampleView(host, page)
 }
 
 function showLogin(msg = '') {
@@ -486,6 +624,7 @@ function showLogin(msg = '') {
   lastRegistration = ''
   tokenUser = null
   page = 'home'
+  listFilter = 'All'
   sheet.close()
   sheet.replaceChildren()
   root.className = 'staff'
@@ -597,7 +736,9 @@ async function refreshDashboard(nextRole) {
     const search = samePage && $('find')?.value
     data = updated
     retrying = unconfirmed = false
+    if (switching) listFilter = 'All'
     if (pending && !data.testRole && !toolOpen) {
+      listFilter = 'All'
       page = allow(pending) ? pending : 'home'
       confirmedPage = page === pending ? page : ''
       pending = ''
@@ -649,7 +790,8 @@ async function save(route, body, simulate) {
   if (__DEMO__) render()
   else await load()
 }
-function goto(p) {
+function goto(p, restore = true) {
+  listFilter = restore ? savedView(p) : 'All'
   sheet.close()
   sheet.replaceChildren()
   tabDay = ''
@@ -868,6 +1010,19 @@ async function action(cmd) {
         )
         .join(''),
     )
+  if (a === 'save-view' && ['inbox', 'requests', 'shipments'].includes(page)) {
+    const clear = listFilter === 'All' || savedView(page) === listFilter
+    if (clear) localStorage.removeItem(viewKey(page))
+    else localStorage.setItem(viewKey(page), listFilter)
+    render()
+    toast(clear ? 'Saved view cleared' : 'View saved on this phone')
+    return
+  }
+  if (a === 'filter') {
+    listFilter = k
+    render()
+    return
+  }
   if (a === 'day' || a === 'all') {
     page = 'schedule'
     tabDay = k || ''
@@ -921,6 +1076,24 @@ async function action(cmd) {
     )
   }
   if (a === 'approve' || a === 'deny') return chooseDecision(k, a)
+  if (a === 'pin' && data.tools[k]) {
+    const t = data.tools[k],
+      key = t.href || t.label,
+      saved = pins()
+    if (saved.has(key)) saved.delete(key)
+    else saved.add(key)
+    localStorage.setItem(pinsKey(), JSON.stringify([...saved]))
+    for (const list of root.querySelectorAll('#tool-list')) {
+      list.innerHTML = toolList(list.closest('article').querySelector('#find').value)
+    }
+    toast(saved.has(key) ? 'Pinned to More' : 'Unpinned')
+    return
+  }
+  if (a === 'search' && allow('more')) {
+    goto('more')
+    $('find')?.focus()
+    return
+  }
   if (a === 'tool') {
     const item = data.tools[k]
     if (data.testRole)
@@ -930,6 +1103,10 @@ async function action(cmd) {
           btn('accounts', 'Switch account', 'secondary'),
       )
     if (!__DEMO__) return openTool(item.href)
+    if (__DEMO__ && ['Team schedule', 'Financial reports'].includes(item.label)) {
+      page = item.label === 'Team schedule' ? 'team-day' : 'sales'
+      return render()
+    }
     if (__DEMO__)
       return popup(
         item.label || item.title,
@@ -1051,7 +1228,7 @@ async function action(cmd) {
     return
   }
   if (a === 'logout') return showLogin()
-  if (allow(a)) goto(a)
+  if (allow(a)) goto(a, !sheet.open)
 }
 async function submit(form) {
   const f = new FormData(form),
@@ -1090,7 +1267,7 @@ async function submit(form) {
         if (__DEMO__) deliverySample(data.shipments[0])
       }
     })
-    if (data) goto('shipments')
+    if (data) goto('shipments', false)
   } else {
     if (kind === 'timeoff' && body.start_date > body.end_date)
       throw Error('Choose an end date on or after the start.')
@@ -1106,7 +1283,7 @@ async function submit(form) {
       if (item) Object.assign(item, update)
       else data.requests.unshift({ ...update, id: data.requests.length + 1 })
     })
-    if (data) goto('requests')
+    if (data) goto('requests', false)
   }
   if (data) toast(__DEMO__ ? 'Saved in preview' : 'Saved')
 }
@@ -1156,13 +1333,23 @@ document.addEventListener('change', (e) => {
     goto('home')
   }
 })
+document.addEventListener('keydown', (e) => {
+  if (!data || sheet.open || root.inert || retrying || working) return
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    guard(() => action('search'))
+  } else if (e.target.id === 'find' && e.key === 'Enter') {
+    e.target.closest('article').querySelector('#tool-list .line')?.click()
+  } else if (e.key === 'Escape' && page !== 'home') goto('home')
+})
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'find' && data) $('tool-list').innerHTML = toolList(e.target.value)
+  if (e.target.id === 'find' && data)
+    e.target.closest('article').querySelector('#tool-list').innerHTML = toolList(e.target.value)
 })
 function setAppearance() {
   const dark = theme === 'b'
   document.documentElement.dataset.mode = theme
-  document.querySelector('meta[name=theme-color]').content = dark ? '#121416' : '#f4f7fe'
+  document.querySelector('meta[name=theme-color]').content = dark ? '#0e1015' : '#fbf8f1'
   if (Capacitor.isNativePlatform())
     SystemBars.setStyle({ style: dark ? SystemBarsStyle.Dark : SystemBarsStyle.Light }).catch(() =>
       toast('Could not update system bar colors.'),

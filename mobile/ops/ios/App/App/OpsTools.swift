@@ -33,13 +33,13 @@ final class OpsTools: CAPPlugin, CAPBridgedPlugin {
             guard let host = self.bridge?.viewController, host.presentedViewController == nil,
                   let url = URL(string: call.getString("url") ?? ""), OpsPage.trusted(url)
             else { call.reject("Cannot open this page."); return }
-            let page = OpsPage(url: url, onClose: { call.resolve() })
+            let page = OpsPage(url: url, paper: call.getBool("light") == true, onClose: { call.resolve() })
             self.activePage = page
             let nav = UINavigationController(rootViewController: page)
             nav.modalPresentationStyle = .fullScreen
             nav.overrideUserInterfaceStyle = call.getBool("light") == true ? .light : .dark
             nav.navigationBar.tintColor = nav.overrideUserInterfaceStyle == .dark
-                ? UIColor(red: 0.76, green: 0.98, blue: 0.38, alpha: 1) : .systemBlue
+                ? UIColor(red: 1, green: 0.945, blue: 0.63, alpha: 1) : .label
             host.present(nav, animated: true)
         }
     }
@@ -99,12 +99,12 @@ private final class OpsPage: UIViewController, WKNavigationDelegate, WKUIDelegat
             url.port == nil && url.user == nil && url.password == nil
     }
 
-    init(url: URL, onClose: @escaping () -> Void) {
+    init(url: URL, paper: Bool, onClose: @escaping () -> Void) {
         self.url = url
         self.onClose = onClose
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
-        config.applicationNameForUserAgent = "DegenOpsMobile/3"
+        config.applicationNameForUserAgent = paper ? "DegenOpsMobile/4 OpsPaper/1" : "DegenOpsMobile/4"
         config.allowsInlineMediaPlayback = true
         web = WKWebView(frame: .zero, configuration: config)
         super.init(nibName: nil, bundle: nil)

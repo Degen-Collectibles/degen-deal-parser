@@ -466,6 +466,15 @@ templates = Jinja2Templates(
     directory=normalize_filesystem_path(BASE_DIR / "templates"),
     context_processors=[_csrf_template_context, loyalty_template_context, mobile_template_context],
 )
+
+
+def embedded_phone_head(request: Request, *, viewport: bool = False) -> str:
+    """Two inline HTML tools don't render through TemplateResponse."""
+    if not getattr(getattr(request, "state", None), "ops_mobile_role", None):
+        return ""
+    return templates.get_template("_ops_phone.html").render(phone_viewport=viewport, **mobile_template_context(request))
+
+
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
 _live_analytics_cache: dict[str, object] = {}

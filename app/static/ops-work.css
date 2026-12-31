@@ -1,0 +1,348 @@
+[data-ops-skin='graphite'],
+.b .ops-work {
+  --ow-bg: #0e1015;
+  --ow-fg: #faf7ee;
+  --ow-dim: #b9b8b6;
+  --ow-border: #37383d;
+  --ow-line: #fff1a1;
+  --ow-signal: #ff6563;
+  --ow-surface: #191b21;
+  --ow-hi: #252730;
+}
+[data-ops-skin='paper'],
+.c .ops-work {
+  --ow-bg: #fbf8f1;
+  --ow-fg: #161619;
+  --ow-dim: #5e5b59;
+  --ow-border: #d9d5cd;
+  --ow-line: #996300;
+  --ow-signal: #bd302c;
+  --ow-surface: #fffefa;
+  --ow-hi: #eeebe3;
+}
+.ops-work {
+  font:
+    15px/1.35 dm-sans,
+    -apple-system,
+    system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  margin: 0 auto 18px;
+  min-width: 0;
+  max-width: 590px;
+  color: var(--ow-fg);
+  background: var(--ow-bg);
+}
+.ops-work *,
+.ops-work {
+  box-sizing: border-box;
+}
+.ops-work button {
+  cursor: pointer;
+  border: 0;
+  min-height: 44px;
+  color: inherit;
+  background: none;
+  border-radius: 0;
+  padding: 0;
+  font: inherit;
+  box-shadow: none;
+  touch-action: manipulation;
+}
+.ops-work button:disabled {
+  opacity: 0.33;
+  cursor: default;
+}
+.ops-work button:focus-visible {
+  outline: 2px solid var(--ow-signal);
+  outline-offset: -2px;
+}
+.ops-work small,
+.ops-work p {
+  font-size: 14px;
+  color: var(--ow-dim);
+  letter-spacing: 0;
+}
+.ops-work h3,
+.ow-original {
+  font-size: 21px;
+  font-weight: 750;
+  color: var(--ow-fg);
+  letter-spacing: -0.04em;
+  margin: 18px 0 8px;
+}
+.ow-row,
+.ow-arrows,
+.ow-view,
+.ow-days,
+.ow-period,
+.ops-work .ow-channel,
+.ops-work .ow-week {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ow-row {
+  min-height: 46px;
+  font-size: 17px;
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+.ow-row > strong {
+  font-weight: 700;
+}
+.ow-row > span {
+  font-size: 14px;
+  text-align: right;
+}
+.ow-arrows {
+  gap: 0;
+}
+.ow-arrows button {
+  width: 44px;
+  font-size: 28px;
+  line-height: 1;
+}
+.ow-view,
+.ow-days {
+  border-bottom: 1px solid var(--ow-border);
+}
+.ow-view button {
+  flex: 1;
+  border-bottom: 3px solid transparent;
+  font-size: 16px;
+  font-weight: 600;
+}
+.ow-view [aria-pressed='true'] {
+  border-color: #fd4549;
+  font-weight: 800;
+}
+.ow-days {
+  gap: 0;
+  padding: 12px 0;
+}
+.ow-days button {
+  display: grid;
+  justify-items: center;
+  flex: 1;
+  gap: 4px;
+}
+.ow-days small {
+  font-size: 12px;
+  font-weight: 550;
+}
+.ow-days b {
+  line-height: 30px;
+  width: 30px;
+  border-radius: 6px;
+  font-size: 15px;
+}
+.ow-days [aria-pressed='true'] b {
+  background: #fff1a1;
+  color: #151515;
+}
+.ops-work .ow-week {
+  width: 100%;
+  border-bottom: 1px solid var(--ow-border);
+  padding: 12px 0;
+  text-align: left;
+  font-size: 13px;
+}
+.ow-week strong {
+  flex: none;
+  width: 82px;
+}
+.ow-week span:first-of-type {
+  white-space: pre-line;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.ow-grid {
+  display: grid;
+  grid-template-columns: 53px minmax(0, 1fr);
+  padding: 7px 0;
+}
+.ow-lanes {
+  overflow-x: auto;
+  padding: 10px 0;
+}
+.ow-inner,
+.ow-times {
+  position: relative;
+}
+.ow-times {
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--ow-dim);
+}
+.ow-times span {
+  position: absolute;
+  top: 0;
+  transform: translateY(-50%);
+}
+.ow-inner i {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--ow-border);
+  pointer-events: none;
+}
+.ow-inner .ow-now {
+  background: #fd4549;
+  height: 1.5px;
+  z-index: 1;
+}
+.ow-now:before {
+  content: '';
+  display: block;
+  background: inherit;
+  border-radius: 50%;
+  width: 8px;
+  height: 8px;
+  margin-top: -3px;
+}
+.ops-work .ow-shift {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  overflow: hidden;
+  position: absolute;
+  background: #fff0bb;
+  border-left: 3px solid #db9813;
+  border-radius: 5px;
+  color: #201f1b;
+  font-size: 13px;
+  padding: 5px 7px;
+}
+.ow-shift strong,
+.ow-shift span,
+.ow-shift small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ow-shift strong {
+  font-size: 14px;
+  font-weight: 750;
+}
+.ow-shift small {
+  color: inherit;
+  font-size: 11px;
+}
+.ow-shift[data-area='Packing'] {
+  background: #dae7f5;
+  border-color: #628baf;
+}
+.ow-shift[data-area='Stream'] {
+  background: #ffe0db;
+  border-color: #fd4549;
+}
+.ow-shift[aria-pressed='true'] {
+  outline: 2px solid var(--ow-fg);
+  outline-offset: -2px;
+}
+.ow-detail:not([hidden]) {
+  display: block;
+  border-left: 3px solid var(--ow-line);
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.ow-period {
+  margin: 16px 0 10px;
+  border: 1px solid var(--ow-border);
+  padding: 3px;
+  border-radius: 9px;
+}
+.ow-period button {
+  flex: 1;
+  min-height: 39px;
+  border-radius: 6px;
+  font-weight: 650;
+}
+.ow-period [aria-pressed='true'] {
+  background: #fff1a1;
+  color: #141414;
+}
+.ow-money {
+  font-size: clamp(27px, 10cqw, 44px);
+  letter-spacing: -0.055em;
+  font-weight: 790;
+  line-height: 1.12;
+  overflow-wrap: anywhere;
+}
+.ow-plot {
+  position: relative;
+  margin: 12px 0 0;
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--ow-border);
+}
+.ow-plot svg {
+  width: 100%;
+  display: block;
+}
+.ow-plot text {
+  font-size: 11px;
+  fill: var(--ow-dim);
+}
+.ow-plot output {
+  display: block;
+  text-align: right;
+  color: var(--ow-fg);
+  padding-top: 9px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.ow-plot input.ow-scrub {
+  position: absolute;
+  top: 28px;
+  left: 15%;
+  width: 82%;
+  padding: 0;
+  margin: 0;
+  height: calc(100% - 77px);
+  opacity: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.ow-plot:focus-within {
+  outline: 2px solid var(--ow-signal);
+}
+.ops-work .ow-caption {
+  font-size: 13px;
+  margin: 9px 0;
+  line-height: 1.45;
+  letter-spacing: 0;
+}
+.ops-work .ow-channel {
+  width: 100%;
+  gap: 11px;
+  border-bottom: 1px solid var(--ow-border);
+  padding: 6px 0;
+  min-height: 52px;
+  font-weight: 570;
+  font-size: 16px;
+}
+.ow-channel span:first-child {
+  display: flex;
+}
+.ow-channel[aria-pressed='true'] span:first-child {
+  color: var(--ow-line);
+}
+.ow-channel[aria-pressed='true'] span:nth-child(2) {
+  text-decoration: underline;
+  text-decoration-color: var(--ow-line);
+  text-underline-offset: 5px;
+}
+.ow-channel strong {
+  margin-left: auto;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.ops-work .ow-warn {
+  color: var(--ow-signal);
+}

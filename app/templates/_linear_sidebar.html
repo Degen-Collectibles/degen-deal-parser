@@ -1,4 +1,5 @@
 {# Linear-style left sidebar. Fixed on desktop, icon-only on medium, slide-in drawer on mobile. #}
+{% if ops_skin %}{% include '_ops_phone.html' %}{% endif %}
 {% include '_linear_topbar_mobile.html' %}
 {# Backdrop overlay — shown on mobile when drawer is open #}
 <div class="linear-drawer-backdrop" id="linear-drawer-backdrop" aria-hidden="true"></div>

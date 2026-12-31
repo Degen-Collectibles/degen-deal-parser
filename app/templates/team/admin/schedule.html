@@ -1610,6 +1610,16 @@
 {% endif %}
 {% if flash %}<div class="ta-flash success">{{ flash }}</div>{% endif %}
 
+{% if ops_mobile and not edit_mode %}
+<div class="ops-work" data-ops-calendar>
+  <script type="application/json">{{ {
+    "days": storefront.week_days|map("string")|list, "today": today|string,
+    "rows": phone_timeline([("Storefront", storefront), ("Packing", packing), ("Stream", stream)]),
+    "closed": storefront.closure_map.keys()|list if storefront.closure_map else [],
+    "prev": prev_week|string, "next": next_week|string
+  }|tojson }}</script>
+</div>
+{% endif %}
 <details class="sch-guide-card">
     <summary>How to schedule people</summary>
     <div class="sch-guide-body">

@@ -118,10 +118,10 @@ public final class OpsActivity extends AppCompatActivity {
         Uri initial = getIntent().getData();
         if (!OpsTools.trusted(initial)) { finish(); return; }
         boolean light = getIntent().getBooleanExtra("light", false);
-        accent = Color.parseColor(light ? "#2554D9" : "#C1FB61");
+        accent = Color.parseColor(light ? "#19191C" : "#FFF1A1");
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor(light ? "#F4F7FE" : "#121416"));
+        root.setBackgroundColor(Color.parseColor(light ? "#FBF8F1" : "#0E1015"));
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), root);
         bars.setAppearanceLightStatusBars(light);
@@ -147,7 +147,7 @@ public final class OpsActivity extends AppCompatActivity {
         root.addView(web, new LinearLayout.LayoutParams(-1,0,1));
         setContentView(root);
         WebSettings settings = web.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " DegenOpsMobile/3");
+        settings.setUserAgentString(settings.getUserAgentString() + " DegenOpsMobile/4" + (light ? " OpsPaper/1" : ""));
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
