@@ -185,6 +185,12 @@ def _transition(
             ip_address=(request.client.host if request and request.client else None),
         )
     )
+    from ..config import get_settings
+    if get_settings().mobile_allowed_for(row.submitted_by_user_id):
+        from ..team.team_notifications import notify_employee
+        notify_employee(session, user_id=row.submitted_by_user_id, actor_user_id=actor.id,
+                        kind="supply_status", title="Supply request updated",
+                        body=f"{row.title} · {new_status}", link_path="/team/requests", send_text=False)
     session.commit()
     return None
 

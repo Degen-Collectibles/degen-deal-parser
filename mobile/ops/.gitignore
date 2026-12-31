@@ -1,0 +1,19 @@
+dist/
+node_modules/
+android/app/google-services.json
+ios/App/App/GoogleService-Info.plist
+*.local.*
+*.keystore
+*.jks
+www/
+staff/
+integration/
+
+# Unused Capacitor starter artwork. Native launchers use the Ops mark.
+ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png
+ios/App/App/Assets.xcassets/Splash.imageset/splash-2732x2732*.png
+android/app/src/main/res/drawable*/splash.png
+android/app/src/main/res/mipmap-*/ic_launcher*.png
+android/app/src/main/res/mipmap-anydpi-v26/ic_launcher*.xml
+android/app/src/main/res/drawable*/ic_launcher*.xml
+android/app/src/main/res/values/ic_launcher_background.xml

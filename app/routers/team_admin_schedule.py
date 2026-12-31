@@ -1910,6 +1910,7 @@ async def admin_schedule_generate_from_previous(
 
     now = utcnow()
     added = 0
+    copied_users = set()
 
     if staff_kind == STAFF_KIND_STREAM:
         stream_users: list[User] = list(
@@ -1925,7 +1926,8 @@ async def admin_schedule_generate_from_previous(
                 select(Streamer).where(Streamer.user_id.in_(uids))  # type: ignore[attr-defined]
             ).all()
         ) if uids else []
-        streamer_ids = {s.id for s in streamers if s.id is not None}
+        linked_users = {s.id: s.user_id for s in streamers if s.id is not None}
+        streamer_ids = set(linked_users)
         if not streamer_ids:
             return _redirect_back(week_start, "No stream employees to copy shifts for.")
         prev_rows = list(
@@ -1973,6 +1975,7 @@ async def admin_schedule_generate_from_previous(
                     updated_at=now,
                 )
             )
+            copied_users.add(linked_users.get(row.streamer_id))
             added += 1
     else:
         # Storefront: clone ShiftEntry rows for the roster/shifted set
@@ -2053,6 +2056,7 @@ async def admin_schedule_generate_from_previous(
                     updated_at=now,
                 )
             )
+            copied_users.add(entry.user_id)
             added += 1
 
     if added == 0:
@@ -2075,6 +2079,9 @@ async def admin_schedule_generate_from_previous(
             ip_address=(request.client.host if request.client else None),
         )
     )
+    from ..team.team_notifications import mobile_schedule_change
+    for uid in copied_users:
+        mobile_schedule_change(session, uid, current.id)
     session.commit()
     return _redirect_back(
         week_start,
@@ -2823,6 +2830,9 @@ async def admin_schedule_roster_remove(
             ip_address=(request.client.host if request.client else None),
         )
     )
+    if cleared:
+        from ..team.team_notifications import mobile_schedule_change
+        mobile_schedule_change(session, user_id, current.id)
     session.commit()
     name = (target.display_name or target.username) if target else f"#{user_id}"
     tail = f" ({cleared} shift{'s' if cleared != 1 else ''} cleared)" if cleared else ""

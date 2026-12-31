@@ -536,6 +536,13 @@ async def lifespan(app: FastAPI):
     from .loyalty.redemption_worker import start_redemption_task
     start_redemption_task(app, stop_event, background_tasks, settings)
 
+    if (settings.employee_portal_enabled and settings.team_mobile_enabled
+            and (settings.team_mobile_reminders or settings.team_mobile_push)):
+        from .team.mobile_alerts import mobile_loop
+        background_tasks.append(track_background_task(
+            asyncio.create_task(mobile_loop(stop_event), name="team-mobile"),
+            runtime_name=APP_HEARTBEAT_RUNTIME_NAME, task_name="team-mobile", stop_event=stop_event))
+
     if settings.employee_portal_enabled and settings.sms_dispatcher_enabled:
         from .team.sms_outbox import sms_dispatch_loop
         background_tasks.append(track_background_task(
@@ -677,6 +684,9 @@ if settings.employee_portal_enabled:
     app.include_router(team_inbox_router, tags=["team"])
     from .routers.team import router as team_router  # noqa: E402
     app.include_router(team_router, tags=["team"])
+    if settings.team_mobile_enabled:
+        from .routers.team_mobile import router as team_mobile_router
+        app.include_router(team_mobile_router, tags=["team-mobile"])
     from .routers.team_buylist import router as team_buylist_router  # noqa: E402
     app.include_router(team_buylist_router, tags=["team"])
 

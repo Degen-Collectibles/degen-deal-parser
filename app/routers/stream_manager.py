@@ -299,6 +299,16 @@ def stream_manager_delete_streamer(
     return RedirectResponse(url="/stream-manager?success=Streamer+removed", status_code=303)
 
 
+def _mobile_change(session, request, *streamer_ids):
+    from ..config import get_settings
+    if not get_settings().team_mobile_enabled:
+        return
+    from ..team.team_notifications import mobile_schedule_change
+    actor = getattr(request.state, "current_user", None)
+    for uid in set(session.exec(select(Streamer.user_id).where(Streamer.id.in_(streamer_ids)))):
+        mobile_schedule_change(session, uid, getattr(actor, "id", None))
+
+
 @router.post("/stream-manager/schedule/add")
 def stream_manager_add_schedule(
     request: Request,
@@ -337,6 +347,7 @@ def stream_manager_add_schedule(
         notes=(notes or "").strip() or None,
     )
     session.add(sched)
+    _mobile_change(session, request, sched.streamer_id)
     session.commit()
     return RedirectResponse(url="/stream-manager?success=Shift+added", status_code=303)
 
@@ -352,6 +363,7 @@ def stream_manager_delete_schedule(
 
     sched = session.get(StreamSchedule, schedule_id)
     if sched:
+        _mobile_change(session, request, sched.streamer_id)
         session.delete(sched)
         session.commit()
     return RedirectResponse(url="/stream-manager?success=Shift+removed", status_code=303)
@@ -376,6 +388,7 @@ def stream_manager_edit_schedule(
     if sched:
         st = start_time.strip()
         et = end_time.strip()
+        previous = sched.streamer_id
         sched.streamer_id = int(streamer_id)
         sched.date = date.strip()
         sched.start_time = st
@@ -385,6 +398,7 @@ def stream_manager_edit_schedule(
         sched.notes = (notes or "").strip() or None
         sched.updated_at = utcnow()
         session.add(sched)
+        _mobile_change(session, request, previous, sched.streamer_id)
         session.commit()
     return RedirectResponse(url="/stream-manager?success=Shift+updated", status_code=303)
 

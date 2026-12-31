@@ -460,6 +460,9 @@ async def team_login_post(
 @router.post("/team/logout", dependencies=[Depends(require_csrf)])
 def team_logout(request: Request):
     _portal_or_404()
+    if request.session.get("ops_phone"):
+        from .team_mobile import disconnect_on_web_logout
+        disconnect_on_web_logout(request)
     request.session.clear()
     return RedirectResponse(
         "/team/login?flash=You+have+been+signed+out.", status_code=303
@@ -1775,6 +1778,48 @@ def team_notifications():
     return RedirectResponse("/team/inbox?filter=updates", status_code=303)
 
 
+def _staff_downloads(settings):
+    if not settings.team_mobile_enabled or settings.team_mobile_pilot_user_id or not settings.team_mobile_all_staff:
+        return []
+    result = []
+    for label, value, hosts in (
+        ("iPhone", settings.team_mobile_ios_url, {"apps.apple.com", "testflight.apple.com"}),
+        ("Android", settings.team_mobile_android_url, {"play.google.com"}),
+    ):
+        url = value.strip()
+        if not url or "\\" in url or any(ch.isspace() for ch in url):
+            continue
+        try:
+            link = urlparse(url)
+        except ValueError:
+            continue
+        if link.scheme == "https" and link.netloc in hosts and link.path.startswith("/"):
+            result.append((label, url))
+    return result
+
+
+@router.get("/team/app", response_class=HTMLResponse)
+def team_app_install(request: Request, session: Session = Depends(get_session)):
+    """Share a stable entry point. Never put identity, credentials or invitations into the link."""
+    _portal_or_404()
+    cfg = get_settings()
+    if not cfg.team_mobile_enabled:
+        raise HTTPException(404)
+    headers = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
+    if not getattr(request.state, "current_user", None):
+        return RedirectResponse("/team/login?next=/team/app", status_code=303, headers=headers)
+    denial, user = _require_employee(request, session, resource_key="page.dashboard")
+    if denial:
+        return denial
+    downloads = _staff_downloads(cfg) if user.is_active and cfg.mobile_allowed_for(user.id) else []
+    return templates.TemplateResponse(
+        request,
+        "team/app_install.html",
+        {"request": request, "title": "Degen Ops", "downloads": downloads},
+        headers=headers,
+    )
+
+
 @router.get("/team/help", response_class=HTMLResponse)
 def team_help(
     request: Request,
@@ -1797,6 +1842,7 @@ def team_help(
             "flash": flash,
             "error": error,
             "help_page_path": _safe_next(page) or "/team/help",
+            "staff_downloads": _staff_downloads(get_settings()),
             "csrf_token": issue_token(request),
             **_nav_context(session, user),
         },

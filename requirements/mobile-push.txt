@@ -1,0 +1,2 @@
+# Optional worker dependency for Android delivery. Apple HTTP/2 is in requirements.txt.
+google-auth[requests]>=2.29,<3

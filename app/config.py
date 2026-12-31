@@ -386,6 +386,24 @@ class Settings(BaseSettings):
     debug_webhook_capture: bool = Field(default=False, alias="DEBUG_WEBHOOK_CAPTURE")
 
     # Employee portal (Phase 1)
+    team_mobile_enabled: bool = Field(default=False, alias="TEAM_MOBILE_ENABLED")
+    # An owner pilot takes priority over a stale rollout flag. Neither is open by default.
+    team_mobile_pilot_user_id: int = Field(default=0, ge=0, alias="TEAM_MOBILE_PILOT_USER_ID")
+    team_mobile_all_staff: bool = Field(default=False, alias="TEAM_MOBILE_ALL_STAFF")
+
+    def mobile_allowed_for(self, user_id: int | None) -> bool:
+        if not self.team_mobile_enabled or not user_id:
+            return False
+        if self.team_mobile_pilot_user_id:
+            return user_id == self.team_mobile_pilot_user_id
+        return self.team_mobile_all_staff
+
+    team_mobile_ios_url: str = Field(default="", alias="TEAM_MOBILE_IOS_URL")
+    team_mobile_android_url: str = Field(default="", alias="TEAM_MOBILE_ANDROID_URL")
+    team_mobile_reminders: bool = Field(default=False, alias="TEAM_MOBILE_REMINDERS")
+    team_mobile_push: bool = Field(default=False, alias="TEAM_MOBILE_PUSH")
+    team_mobile_shift_minutes: int = Field(default=60, ge=1, le=1440)
+    team_mobile_clock_grace: int = Field(default=15, ge=1, le=240)
     employee_portal_enabled: bool = Field(default=False, alias="EMPLOYEE_PORTAL_ENABLED")
     employee_pii_key: str = Field(default="", alias="EMPLOYEE_PII_KEY")
     employee_email_hash_salt: str = Field(default="", alias="EMPLOYEE_EMAIL_HASH_SALT")

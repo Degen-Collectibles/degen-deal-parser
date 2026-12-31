@@ -1,0 +1,181 @@
+function sample(role) {
+  const lead = role !== 'Employee',
+    admin = role === 'Admin'
+  return {
+    name: lead ? (admin ? 'Morgan Lee' : 'Alex Kim') : 'Jamie Park',
+    role,
+    today: '2027-01-06',
+    now: '2027-01-06T09:10:00-08:00',
+    pages: ['home', 'schedule', 'hours', 'requests', 'more', 'inbox', 'shipments'],
+    actions: ['timeoff', 'supply', ...(lead ? ['shipments'] : [])],
+    shifts: [
+      ['2027-01-06', '10:00', '18:00', 'Storefront'],
+      ['2027-01-07', '12:00', '20:00', 'Packing'],
+      ['2027-01-09', '11:00', '17:00', 'Storefront'],
+      ['2027-01-11', '10:00', '18:00', 'Storefront'],
+      ['2027-01-12', '14:00', '18:00', 'Packing'],
+    ].map(([day, start, end, area]) => ({
+      day,
+      start,
+      end,
+      area,
+      at: day + 'T' + start + ':00-08:00',
+      until: day + 'T' + end + ':00-08:00',
+    })),
+    clock: 'Off the clock',
+    hours: [
+      { day: '2027-01-04', seconds: 27000 },
+      { day: '2027-01-05', seconds: 28800 },
+    ],
+    inbox: [
+      {
+        title: 'Thursday’s shift changed',
+        snippet: 'Packing now runs from noon to 8 PM.',
+        when_label: '8:42 AM',
+        unread: true,
+        page: 'schedule',
+      },
+      {
+        title: 'Delivery expected today',
+        snippet: 'Two cases of card supplies are due at the store.',
+        when_label: '8:10 AM',
+        unread: true,
+        page: 'shipments',
+      },
+      {
+        title: 'Time off approved',
+        snippet: 'Your request for Jan 18 was approved.',
+        when_label: 'Yesterday',
+        page: 'requests',
+      },
+      {
+        title: 'Clock-out reminder',
+        snippet: 'Your timer was still running after your shift. Check Clockify on the shop iPad.',
+        when_label: 'Mon',
+        page: 'hours',
+      },
+    ],
+    requests: [
+      { id: 1, kind: 'timeoff', title: 'Time off', detail: 'Jan 18', status: 'approved' },
+      {
+        id: 2,
+        kind: 'supply',
+        title: 'Penny sleeves',
+        detail: 'Two packs',
+        status: 'submitted',
+        values: { title: 'Penny sleeves', description: 'Two packs', urgency: 'normal' },
+      },
+    ],
+    shipments: [
+      {
+        id: 1,
+        title: 'Card supplies',
+        day: '2027-01-06',
+        detail: '2 cases · Front desk',
+        status: 'expected',
+        version: 1,
+      },
+    ],
+    people: lead
+      ? [
+          { id: 1, name: 'Jamie Park' },
+          { id: 2, name: 'Alex Kim' },
+        ]
+      : [],
+    queue: [],
+    tools: [
+      ['Inventory', 'boxes'],
+      ['Degen Eye', 'scan'],
+      ['Buylist', 'list'],
+      ...(lead
+        ? [
+            ['Team schedule', 'calendar'],
+            ['Shift Tracker', 'clock'],
+            ['Team requests', 'requests'],
+            ['Live stream', 'play'],
+            ['Employees', 'users'],
+          ]
+        : []),
+      ...(admin
+        ? [
+            ['Permissions', 'lock'],
+            ['Payroll', 'wallet'],
+            ['Financial reports', 'chart'],
+            ['Admin dashboard', 'grid'],
+          ]
+        : []),
+      ['Policies', 'file'],
+      ['Profile', 'user'],
+      ['Help', 'help'],
+    ].map(([label, icon]) => ({
+      label,
+      icon,
+      group: ['Help', 'Profile', 'Policies'].includes(label)
+        ? 'My team'
+        : ['Inventory', 'Buylist', 'Degen Eye', 'Live stream'].includes(label)
+          ? 'Operations'
+          : 'Team admin',
+    })),
+  }
+}
+
+const samples = {}
+export function fixture(role = 'Employee') {
+  const employee = (samples.Employee ||= sample('Employee'))
+  if (role === 'Employee') return employee
+  const lead = (samples[role] ||= sample(role))
+  lead.queue = ['timeoff', 'supply']
+    .map((kind) => {
+      const rows = employee.requests.filter((row) => row.kind === kind && row.status === 'submitted')
+      return {
+        kind,
+        title: kind === 'supply' ? 'Supplies' : 'Time off',
+        detail: rows.length + ' pending',
+        rows,
+      }
+    })
+    .filter((item) => item.rows.length)
+  return lead
+}
+
+export function reviewSample(item) {
+  return {
+    decide: true,
+    rows: item.rows.map((row) => ({
+      id: row.id,
+      name: 'Jamie Park',
+      title: row.title,
+      detail: row.detail + (row.values.reason ? ' · ' + row.values.reason : ''),
+      urgency: row.values.urgency,
+    })),
+  }
+}
+
+export function decideSample(role, item, row, decision, notes) {
+  const entry = item.rows.find((r) => r.id === row.id)
+  entry.status = decision === 'approve' ? 'approved' : 'denied'
+  entry.notes = notes
+  samples.Employee.inbox.unshift({
+    title: entry.title + ' ' + entry.status,
+    snippet: notes || entry.detail,
+    when_label: 'Now',
+    unread: true,
+    page: 'requests',
+  })
+  fixture(role)
+}
+
+export function deliverySample(shipment) {
+  if (!shipment.people?.includes(1)) return
+  const employee = samples.Employee
+  const row = employee.shipments.find((r) => r.id === shipment.id)
+  if (row) Object.assign(row, shipment)
+  else employee.shipments.unshift({ ...shipment })
+  employee.inbox.unshift({
+    title: 'Delivery ' + shipment.status,
+    snippet: shipment.title + ' · ' + shipment.day,
+    when_label: 'Now',
+    unread: true,
+    page: 'shipments',
+  })
+}

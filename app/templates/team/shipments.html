@@ -1,0 +1,12 @@
+{% extends "team/base.html" %}
+{% block content %}
+  {% for shipment in shipments %}
+    <section class="pt-card">
+      <h2 class="pt-card-title">{{ shipment.title }}</h2>
+      <p>{{ shipment.day }} · {{ shipment.status|capitalize }}</p>
+      {% if shipment.detail %}<p>{{ shipment.detail }}</p>{% endif %}
+    </section>
+  {% else %}
+    <p>No incoming deliveries assigned.</p>
+  {% endfor %}
+{% endblock %}

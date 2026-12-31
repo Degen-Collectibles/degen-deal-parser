@@ -1,0 +1,8 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+
+    <!-- Single-color D and curved ribbon for notification and themed icons. -->
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M37,27 L51,25 Q72,23 72,43 Q72,61 53,62 L37,64 Z M48,35 V53 L52,52 Q61,51 61,43 Q61,34 52,35 Z"/>
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M27,70 Q54,61 81,70 L75,74 L78,81 Q54,73 30,81 L33,74 Z"/>
+</vector>

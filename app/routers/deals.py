@@ -272,6 +272,9 @@ def login_form(
 
 @router.post("/logout")
 def logout(request: Request):
+    if request.session.get("ops_phone"):
+        from .team_mobile import disconnect_on_web_logout
+        disconnect_on_web_logout(request)
     request.session.clear()
     return RedirectResponse(url="/team/login?flash=You+have+been+signed+out.", status_code=303)
 

@@ -12,7 +12,8 @@ discord.py
 openai
 jsonschema>=4.18
 mcp
-httpx
+httpx[http2]
+httpcore[http2]>=1.0,<2
 pydantic-settings
 python-dotenv
 PyYAML
