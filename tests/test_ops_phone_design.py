@@ -18,6 +18,10 @@ def test_phone_style_alone_never_grants_tools():
     phone.state.ops_mobile_role = "manager"
     context = mobile_template_context(phone)
     assert context["ops_skin"] == "paper"
+    assert not context["phone_stream_edit"]
+    for role in ("employee", "manager", "admin", "reviewer"):
+        phone.state.ops_mobile_role = role
+        assert mobile_template_context(phone)["phone_stream_edit"] == (role in ("admin", "reviewer"))
     assert context["phone_tool"]("/team/admin/schedule")
     assert not context["phone_tool"]("/reports")
     assert not context["phone_tool"]("/inventory")

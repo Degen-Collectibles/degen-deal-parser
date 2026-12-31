@@ -87,6 +87,9 @@ def mobile_template_context(request):
     if not role:
         return {"ops_skin": style}
 
+    # Match the legacy reviewer gate on the two stream write endpoints.
+    from ..auth import LEGACY_REVIEWER_ROLES
+
     def phone_tool(href):
         return mobile_tool_allowed(role, href)
 
@@ -94,6 +97,7 @@ def mobile_template_context(request):
         "ops_mobile": True,
         "ops_skin": style,
         "phone_timeline": _timeline,
+        "phone_stream_edit": role in LEGACY_REVIEWER_ROLES,
         "phone_tool": phone_tool,
         "phone_items": lambda items: [item for item in items if phone_tool(item["href"])],
     }

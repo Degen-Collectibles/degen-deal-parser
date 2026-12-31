@@ -120,6 +120,22 @@ def test_directory(env, mounted, uid, checks):
                 assert "/static/ops-phone.css" in result.text, "Missing phone styles"
                 if path == "/team/admin/schedule":
                     assert "data-ops-calendar" in result.text
+                if path.startswith("/tiktok/streamer?"):
+                    assert ('title="Edit stream goal"' in result.text) == (uid == 3)
+                if path == "/tiktok/streamer/surprise-set-prices":
+                    from app.routers.tiktok_streamer import _save_surprise_set_manual_price
+
+                    _save_surprise_set_manual_price(session, "Test Cards", 42)
+                    prices = phone.get(path)
+                    assert "Test Cards" in prices.text
+                    assert ('class="price-input"' in prices.text) == (uid == 3)
+                    assert ('class="clear-btn"' in prices.text) == (uid == 3)
+                    if uid != 3:
+                        headers = {"X-CSRF-Token": phone.get(mobile + "/session").json()["csrf"]}
+                        for suffix in ("goal", "surprise-set-price"):
+                            denied = phone.post("/tiktok/streamer/" + suffix, json={}, headers=headers,
+                                                follow_redirects=False)
+                            assert denied.status_code == 403
                 if path == "/tiktok/streamer/config":
                     assert uid == 3 and "datetime-local" in result.text
                     token = re.search(r'"X-CSRF-Token": "([A-Za-z0-9_-]+)"', result.text)
