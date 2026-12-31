@@ -22,7 +22,9 @@ from ..team.mobile import (
     PILOT_ALERTS,
     Delivery,
     Device,
+    Installation,
     Push,
+    PushProblem,
     Recipient,
     account_epoch,
     active_device,
@@ -31,7 +33,7 @@ from ..team.mobile import (
     receiving_lead,
     shifts,
 )
-from ..team.mobile_alerts import screen
+from ..team.mobile_alerts import PROVIDER_ERRORS, screen
 from ..team.mobile_tools import directory
 from ..team.pii import encrypt_pii
 from ..team.team_notifications import notify_employee
@@ -72,7 +74,32 @@ def mobile_session(request: Request):
     }
 
 
-class Login(BaseModel):
+class InstallInfo(BaseModel):
+    installation: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+
+def detach_installation(session, installation, keep=None):
+    if not installation:
+        return
+    link = session.get(Installation, digest(installation), with_for_update=True)
+    if link and link.device_id != keep:
+        phone = session.get(Device, link.device_id)
+        if phone:
+            phone.enabled, phone.encrypted = False, b""
+        session.delete(link)
+        session.flush()
+
+
+@router.post("/device/release", dependencies=protected)
+def release_installation(form: InstallInfo, session: Database):
+    # Also usable after the signed session expires. Never reveal device
+    # existence or permit reads, enrollment, or delivery with this capability.
+    detach_installation(session, form.installation)
+    session.commit()
+    return {"ok": True}
+
+
+class Login(InstallInfo):
     username: str = Field(min_length=1, max_length=250)
     password: SecretStr = Field(max_length=1024)
 
@@ -96,6 +123,8 @@ async def mobile_login(request: Request, form: Login, session: Database):
     if not get_settings().mobile_allowed_for(request.session["user_id"]):
         request.session.clear()
         raise HTTPException(403, "Phone access is limited to the pilot.")
+    detach_installation(session, form.installation)
+    session.commit()
     request.session.pop("ops_phone", None)
     return {"ok": True, "csrf": issue_token(request)}
 
@@ -118,14 +147,16 @@ def disconnect_on_web_logout(request):
 
 
 @router.post("/logout", dependencies=protected)
-def mobile_logout(request: Request, session: Database):
+def mobile_logout(request: Request, session: Database, form: InstallInfo | None = None):
+    if form:
+        detach_installation(session, form.installation)
     disconnect(request, session)
     session.commit()
     request.session.clear()
     return {"ok": True}
 
 
-class Registration(BaseModel):
+class Registration(InstallInfo):
     enable: bool
     platform: Literal["android", "ios"] | None = None
     token: SecretStr | None = None
@@ -139,6 +170,7 @@ def device(
     session: Database,
 ):
     if not form.enable:
+        detach_installation(session, form.installation)
         disconnect(request, session)
         session.commit()
         return {"ok": True}
@@ -164,8 +196,19 @@ def device(
     row.encrypted = encrypt_pii(token)
     row.enabled = True
     row.epoch = account_epoch(user)
-    row.expires = utcnow() + timedelta(days=30)
+    # A credential-bound push lease must not outlive an idle login.
+    row.expires = utcnow() + timedelta(seconds=get_settings().session_max_age_seconds)
     session.add(row)
+    if form.installation:
+        session.flush()
+        detach_installation(session, form.installation, keep=row.id)
+        previous = session.exec(select(Installation).where(Installation.device_id == row.id)).first()
+        key = digest(form.installation)
+        if previous and previous.key != key:
+            session.delete(previous)
+            session.flush()
+        if not session.get(Installation, key):
+            session.add(Installation(key=key, device_id=row.id))
     session.commit()
     request.session["ops_phone"] = row.id
     return {"ok": True}
@@ -289,6 +332,24 @@ def dashboard(request: Request, user: CurrentStaff, session: Database):
                 )
     tools = directory(session, user, nav, cache)
     device = active_device(session, user, request.session.get("ops_phone"), utcnow())
+    push_issue = ""
+    if not device and request.session.get("ops_phone"):
+        prior = session.get(Device, request.session["ops_phone"])
+        if prior and not prior.enabled and prior.user_id == user.id and prior.epoch == account_epoch(user):
+            last = session.exec(
+                select(Push)
+                .where(Push.device_id == prior.id, Push.user_id == user.id,
+                       Push.state.in_(("failed", "retired", "accepted", "opened")))
+                .order_by(Push.id.desc())
+            ).first()
+            if last and last.state == "retired":
+                push_issue = "This phone registration expired. Enable alerts again."
+            elif last and last.state == "failed":
+                problem = session.get(PushProblem, last.id)
+                if problem and problem.reason == PROVIDER_ERRORS["apple_token"]:
+                    push_issue = problem.reason
+    uncertain = []
+    roster = shifts(session, user.id, now, uncertain=uncertain) if "schedule" in pages else []
     return {
         "ok": True,
         "data": {
@@ -306,7 +367,10 @@ def dashboard(request: Request, user: CurrentStaff, session: Database):
             "queue": queue,
             "requests": requests,
             "tools": tools,
-            "shifts": shifts(session, user.id, now) if "schedule" in pages else [],
+            "shifts": roster,
+            "unconfirmedShifts": sorted(uncertain, key=lambda row: row["day"]),
+            "pushIssue": push_issue,
+            "renewPush": bool(request.session.get("ops_phone") and not device),
             "shipments": list_shipments(session, user, lead) if "shipments" in pages else [],
             "ownerPilot": get_settings().team_mobile_pilot_user_id == user.id,
             "canShareApp": bool(
@@ -678,7 +742,13 @@ def test_status(phone: PilotPhone, session: Database):
         .where(Push.device_id == phone.id, Push.user_id == phone.user_id, Push.kind.in_(tuple(PILOT_ALERTS)))
         .order_by(Push.id.desc())
         .limit(8)
-    )
+    ).all()
+    problems = {
+        row.push_id: row.reason
+        for row in session.exec(
+            select(PushProblem).where(PushProblem.push_id.in_([job.id for job in jobs]))
+        )
+    }
     now = utcnow()
     return {
         "ok": True,
@@ -691,6 +761,7 @@ def test_status(phone: PilotPhone, session: Database):
                 else job.state,
                 "queued": job.queued.replace(tzinfo=now.tzinfo).isoformat(),
                 "attempts": job.attempts,
+                "reason": problems.get(job.id, "") if job.state in {"pending", "failed"} else "",
             }
             for job in jobs
         ],

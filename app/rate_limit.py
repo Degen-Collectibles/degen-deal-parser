@@ -31,7 +31,9 @@ def _ensure_table() -> None:
         _TABLE_READY = True
 
 
-def check(key: str, *, max_requests: int, window_seconds: float) -> bool:
+def check(
+    key: str, *, max_requests: int, window_seconds: float, reservation: list[int] | None = None
+) -> bool:
     """Return True if allowed; False if rate-limited.
 
     Hits are stored in the application database so auth-facing limits survive
@@ -61,13 +63,11 @@ def check(key: str, *, max_requests: int, window_seconds: float) -> bool:
             if hits >= max_requests:
                 session.commit()
                 return False
-            session.add(
-                RateLimitHit(
-                    bucket_key=key,
-                    created_at=now,
-                    expires_at=now + window,
-                )
-            )
+            hit = RateLimitHit(bucket_key=key, created_at=now, expires_at=now + window)
+            session.add(hit)
+            if reservation is not None:
+                session.flush()
+                reservation.append(hit.id)
             session.commit()
             return True
     except OperationalError:
@@ -110,9 +110,10 @@ def rate_limited_or_429(
     key_prefix: str,
     max_requests: int = 3,
     window_seconds: float = 900.0,
+    reservation: list[int] | None = None,
 ) -> Optional[JSONResponse]:
     key = f"{key_prefix}:{_client_ip(request)}"
-    if check(key, max_requests=max_requests, window_seconds=window_seconds):
+    if check(key, max_requests=max_requests, window_seconds=window_seconds, reservation=reservation):
         return None
     retry_after = int(window_seconds)
     return JSONResponse(

@@ -7,7 +7,15 @@ const OpsTools = registerPlugin('OpsTools')
 const origin = 'https://ops.degencollectibles.com'
 let csrf = '',
   busy = false
-export async function call(route, body) {
+// The Team session cookie is refreshed on responses, including reads.
+// Serialize responses so an older cookie cannot undo a newer logout.
+let requests = Promise.resolve()
+export function call(route, body) {
+  const response = requests.then(() => request(route, body))
+  requests = response.catch(() => {})
+  return response
+}
+async function request(route, body) {
   const write = body !== undefined
   const path = '/team/mobile/v1/' + route
   const headers = {
@@ -50,10 +58,13 @@ export async function call(route, body) {
     )
   }
   if (data?.csrf) csrf = data.csrf
+  if (route === 'pilot/opened' && status === 404) throw Error('Test is no longer available.')
   if (status === 401) throw Error(route === 'login' ? 'Check your username and password.' : 'Sign in again.')
   if (status === 403)
     throw Error(data?.detail === 'csrf_invalid' ? 'Sign in again.' : 'Access is unavailable.')
-  if (status === 429) throw Error('Too many attempts. Wait a few minutes.')
+  if (status === 409 && (route === 'pilot/status' || route === 'pilot/test'))
+    throw Object.assign(Error('Please renew notifications.'), { renewPhone: true })
+  if (status === 429) throw Error('Too many attempts. Please wait up to 15 minutes.')
   if (status < 200 || status >= 300 || !data?.ok)
     throw Error(
       typeof data?.detail === 'string' && status < 500 ? data.detail : 'Could not complete this action.',
@@ -124,6 +135,17 @@ export async function listen({ open, resume, back, fail, registered }) {
       fail(e.message)
     }
   })
+}
+export async function phonePermission() {
+  if (__MODE__ === 'integration' || __DEMO__) return 'granted'
+  try {
+    return (await PushNotifications.checkPermissions()).receive
+  } catch {
+    return 'unknown'
+  }
+}
+export function noteTap() {
+  if (Capacitor.isNativePlatform()) OpsTools.pendingAlert().catch(() => {})
 }
 export async function register(ask) {
   if (!Capacitor.isNativePlatform()) throw Error('Push needs a phone build.')

@@ -50,6 +50,19 @@ class Device(SQLModel, table=True):
     enabled: bool = True
 
 
+class Installation(SQLModel, table=True):
+    """A random per-install capability can only retire its own registration."""
+    __tablename__ = "team_mobile_installation"
+    key: str = Field(primary_key=True)
+    device_id: str = Field(unique=True)
+
+
+class PushProblem(SQLModel, table=True):
+    __tablename__ = "team_mobile_push_problem"
+    push_id: int = Field(primary_key=True)
+    reason: str
+
+
 class Reminder(SQLModel, table=True):
     __tablename__ = "team_mobile_reminder"
     key: str = Field(primary_key=True)
@@ -126,7 +139,7 @@ def local_instant(day, minute, tz):
     return local
 
 
-def shifts(session: Session, uid: int, now: datetime, days=21):
+def shifts(session: Session, uid: int, now: datetime, days=21, *, uncertain=None):
     today = now.date()
     first = today - timedelta(days=max(1, today.weekday()))
     last = today + timedelta(days=days)
@@ -145,10 +158,20 @@ def shifts(session: Session, uid: int, now: datetime, days=21):
     ).all()
     result = {}
 
-    def add(day, start, end, area):
+    # Preserve posted text separately for display. Only unambiguous times
+    # participate in planning, clock checks and automatic alerts.
+    def display_only(day, label, area):
+        if uncertain is None or any(r.start_date <= day <= r.end_date for r in leave):
+            return
+        item = {"day": day.isoformat(), "label": label or "Time to be confirmed", "area": area}
+        if item not in uncertain:
+            uncertain.append(item)
+
+    def add(day, start, end, area, label):
         at = local_instant(day, start, now.tzinfo)
         until = local_instant(day, end, now.tzinfo)
         if not at or not until or until <= at or end - start > 1440:
+            display_only(day, label, area)
             return
         if any(r.start_date <= (until - timedelta(seconds=1)).date() and r.end_date >= day for r in leave):
             return
@@ -174,8 +197,12 @@ def shifts(session: Session, uid: int, now: datetime, days=21):
     for row in rows:
         if row.calendar_kind == "storefront" and row.shift_date in closed:
             continue
-        for start, end in parse_shift_ranges(row.label):
-            add(row.shift_date, start, end, row.calendar_kind.capitalize())
+        area = row.calendar_kind.capitalize()
+        ranges = parse_shift_ranges(row.label)
+        if not ranges:
+            display_only(row.shift_date, row.label, area)
+        for start, end in ranges:
+            add(row.shift_date, start, end, area, row.label)
 
     streams = session.exec(
         select(StreamSchedule)
@@ -190,18 +217,25 @@ def shifts(session: Session, uid: int, now: datetime, days=21):
     for row in streams:
         try:
             day = date.fromisoformat(row.date)
+        except (TypeError, ValueError):
+            continue
+        label = f"{row.start_time} – {row.end_time}"
+        try:
             st, et = (
                 time.fromisoformat(row.start_time),
                 time.fromisoformat(row.end_time),
             )
-        except ValueError:
+        except (TypeError, ValueError):
+            display_only(day, label, "Stream")
             continue
         if et == st:
+            display_only(day, label, "Stream")
             continue
         add(
             day,
             st.hour * 60 + st.minute,
             et.hour * 60 + et.minute + (1440 if et < st else 0),
             "Stream",
+            label,
         )
     return sorted(result.values(), key=lambda row: row["at"])

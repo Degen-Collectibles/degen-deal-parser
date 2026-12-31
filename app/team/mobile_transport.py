@@ -67,9 +67,30 @@ def _apple(token, job, ttl):
             content=json.dumps(body).encode(),
             extensions={"timeout": {"connect": 5, "read": 8, "write": 5, "pool": 5}},
         )
-    if r.status == 410:
+    return apple_result(r.status, r.content)
+
+
+def apple_result(status, body):
+    """Map provider responses to safe codes. Never persist the raw body."""
+    import json
+
+    if status == 200:
+        return "accepted"
+    if status == 410:
         return "retire"
-    return "accepted" if r.status == 200 else "retry"
+    if status == 429:
+        return "apple_busy"
+    if status >= 500:
+        return "apple_outage"
+    try:
+        reason = json.loads(body).get("reason")
+    except (ValueError, AttributeError, TypeError):
+        reason = None
+    if reason in ("BadDeviceToken", "DeviceTokenNotForTopic"):
+        return "apple_token"
+    if status in (401, 403):
+        return "apple_auth"
+    return "apple_request"
 
 
 @lru_cache(maxsize=1)

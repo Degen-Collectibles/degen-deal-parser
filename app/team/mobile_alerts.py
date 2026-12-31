@@ -21,6 +21,7 @@ from .mobile import (
     Delivery,
     Device,
     Push,
+    PushProblem,
     Recipient,
     Reminder,
     active_device,
@@ -230,6 +231,38 @@ def relevant(session, user, job, now):
     return True
 
 
+PROVIDER_ERRORS = {
+    "apple_auth": "Apple rejected the server credentials. Contact an admin.",
+    "apple_token": "Apple rejected this phone registration. Enable alerts again.",
+    "apple_request": "Apple rejected this notification. Contact an admin.",
+    "apple_busy": "Apple temporarily limited delivery. Try again later.",
+    "apple_outage": "Apple delivery is unavailable. Try again in 15 minutes.",
+    "retry": "Could not reach the notification service.",
+}
+
+
+def delivery_failure(session, row, now, code):
+    pilot = row.kind in PILOT_ALERTS
+    if pilot or code == "apple_token":
+        session.merge(PushProblem(push_id=row.id, reason=PROVIDER_ERRORS[code]))
+    delay = 30 * 2 ** min(row.attempts, 4)
+    if pilot:
+        delay = 30 if row.attempts == 1 else 60
+    if code == "apple_outage":
+        delay = max(900, delay)
+    if code == "apple_busy":
+        delay = max(60, delay)
+    retry_at = now + timedelta(seconds=delay)
+    if (
+        code in ("apple_request", "apple_auth", "apple_token")
+        or row.attempts >= (3 if pilot else 4)
+        or retry_at + timedelta(seconds=45) >= row.expires.replace(tzinfo=UTC)
+    ):
+        row.state = "failed"
+    else:
+        row.due = retry_at
+
+
 def dispatch(session, job_id, now, sender):
     cfg = get_settings()
     if not cfg.team_mobile_enabled or not cfg.team_mobile_push:
@@ -250,11 +283,11 @@ def dispatch(session, job_id, now, sender):
     actor = session.get(User, row.user_id)
     try:
         device = active_device(session, actor, row.device_id, now) if actor and actor.is_active else None
-        if (
-            not device
-            or row.expires.replace(tzinfo=UTC) <= now
-            or not relevant(session, actor, row, local_now)
-        ):
+        if row.expires.replace(tzinfo=UTC) <= now:
+            row.state = "skipped"
+            if row.kind in PILOT_ALERTS:
+                row.state = "failed" if session.get(PushProblem, row.id) else "expired"
+        elif not device or not relevant(session, actor, row, local_now):
             row.state = "skipped"
         else:
             outcome = sender(device, row)
@@ -265,7 +298,12 @@ def dispatch(session, job_id, now, sender):
             elif outcome == "accepted":
                 row.state = "accepted"
             else:
-                raise RuntimeError("Provider unavailable")
+                code = outcome if outcome in PROVIDER_ERRORS else "retry"
+                if code == "apple_token":
+                    device.enabled, device.encrypted = False, b""
+                    session.add(device)
+                log.warning("Team push job %d attempt %d failed (%s)", job_id, row.attempts, code)
+                delivery_failure(session, row, now, code)
     except Exception as exc:  # noqa: BLE001 - isolate delivery failures and redact provider details
         # Provider exceptions may include device URLs. Never log them.
         log.warning(
@@ -274,10 +312,7 @@ def dispatch(session, job_id, now, sender):
             row.attempts,
             type(exc).__name__,
         )
-        if row.attempts >= 4:
-            row.state = "failed"
-        else:
-            row.due = now + timedelta(seconds=30 * 2**row.attempts)
+        delivery_failure(session, row, now, "retry")
     session.add(row)
     session.commit()
 

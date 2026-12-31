@@ -8,6 +8,8 @@
 	<string>$(CAPACITOR_DEBUG)</string>
     <key>NSCameraUsageDescription</key>
     <string>Scan cards and photograph products in Degen Ops.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>Save an exported image to Photos when you choose Save Image.</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>Select product photos or attachments to upload to Degen Ops.</string>
 	<key>CFBundleDevelopmentRegion</key>
