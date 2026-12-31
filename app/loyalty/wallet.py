@@ -18,7 +18,7 @@ from sqlalchemy import delete, text, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel import Session, select
 
-from .config import pilot_allows, pilot_customers
+from .config import pilot_allows, pilot_customers, pilot_matches_session
 from . import apple_pass, google_pass, member_codes
 from .models import LoyaltyWalletCard as Card, LoyaltyWalletEnrollment as Enrollment, now_utc
 
@@ -103,7 +103,7 @@ def create(engine, settings, shop, customer, session_hash, *, now=None):
         if engine.dialect.name == 'postgresql':
             session.execute(text('SELECT pg_advisory_xact_lock(:key)'),
                             {'key': _lock_key('loyalty-wallet-create', shop, gid)})
-        if member_codes.access_blocked(session, shop, gid):
+        if not pilot_matches_session(session, settings) or member_codes.access_blocked(session, shop, gid):
             raise WalletError('wallet_enrollment_unavailable')
         session.exec(delete(Enrollment).where(Enrollment.expires_at < now - KEEP))
         session.exec(update(Enrollment).where(Enrollment.shop == shop, Enrollment.customer_id == gid,
@@ -116,7 +116,9 @@ def create(engine, settings, shop, customer, session_hash, *, now=None):
     return token, now + LIFETIME
 
 
-def _live(token, settings, now):
+def _live(session, token, settings, now):
+    if not pilot_matches_session(session, settings):
+        return (False,)
     conditions = (Enrollment.token_hash == _hash(token), Enrollment.shop == settings.loyalty_shop_domain,
                   Enrollment.used_at.is_(None), Enrollment.expires_at > now)
     try:
@@ -134,7 +136,7 @@ def valid(engine, settings, token, *, now=None):
     if not isinstance(token, str) or not TOKEN.fullmatch(token):
         return False
     with Session(engine) as session:
-        return session.exec(select(Enrollment.id).where(*_live(token, settings, now or now_utc()))).first() is not None
+        return session.exec(select(Enrollment.id).where(*_live(session, token, settings, now or now_utc()))).first() is not None
 
 
 def _claim(session, settings, token, platform, now):
@@ -142,7 +144,7 @@ def _claim(session, settings, token, platform, now):
         raise WalletError('invalid_platform')
     if not isinstance(token, str) or not TOKEN.fullmatch(token):
         return None
-    return session.exec(update(Enrollment).where(*_live(token, settings, now))
+    return session.exec(update(Enrollment).where(*_live(session, token, settings, now))
                         .values(used_at=now, platform=platform).returning(Enrollment.customer_id)).scalar_one_or_none()
 
 

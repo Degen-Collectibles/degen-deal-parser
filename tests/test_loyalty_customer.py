@@ -131,6 +131,8 @@ def test_pkce_signin_cross_customer_isolation_and_discovery_cache(store, monkeyp
     numpy = pytest.importorskip('numpy')
     png = cv2.imdecode(numpy.frombuffer(qr_response.content, numpy.uint8), cv2.IMREAD_GRAYSCALE)
     code, _, _ = cv2.QRCodeDetector().detectAndDecode(png)
+    if not code:  # Some valid masks evade the default detector. Never retry a wrong value.
+        code, _, _ = cv2.QRCodeDetectorAruco().detectAndDecode(png)
     assert member_codes.resolve(store.engine, settings, SHOP, code) == '101'
 
     # Second login on the same app reuses cached discovery documents.

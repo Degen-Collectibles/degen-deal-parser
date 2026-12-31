@@ -207,6 +207,8 @@ def test_qr_image_is_a_png_of_the_link(store):
     cv2 = pytest.importorskip('cv2'); numpy = pytest.importorskip('numpy')
     image = cv2.imdecode(numpy.frombuffer(result.content, numpy.uint8), cv2.IMREAD_COLOR)
     decoded, _, _ = cv2.QRCodeDetector().detectAndDecode(image)
+    if not decoded:  # Some valid masks evade the default detector. Never retry a wrong value.
+        decoded, _, _ = cv2.QRCodeDetectorAruco().detectAndDecode(image)
     assert decoded == BASE + page
 
 

@@ -3,11 +3,12 @@ import json
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
-from sqlalchemy import or_, update
+from sqlalchemy import and_, or_, update
 from sqlmodel import select
 from .domain import Review, fingerprint, gid, timestamp
 from .models import LoyaltyEntitlement, LoyaltyInbox, LoyaltyReconciliation
-from .service import LEASE_SECONDS, LostLease, dump, insert_missing, naive
+from .service import (LEASE_SECONDS, PILOT_EXCLUSION, LostLease, account_or_reward_exists,
+                      dump, insert_missing, naive, pin_program)
 
 
 @dataclass(frozen=True)
@@ -28,9 +29,7 @@ class Reconciler:
         def operation(s):
             insert_missing(s,LoyaltyReconciliation,dict(shop=self.policy.shop_domain,policy_hash=self.policy.digest()),['shop'])
             row=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==self.policy.shop_domain).with_for_update()).one()
-            if not row.policy_hash:
-                row.policy_hash=self.policy.digest();s.add(row)
-            if row.policy_hash!=self.policy.digest():
+            if not pin_program(row, self.policy):
                 row.status='review';row.reason='program_policy_changed';s.add(row);return None
             if row.lease_until and row.lease_until>current: return None
             if not row.window_end:
@@ -95,7 +94,16 @@ class Reconciler:
         current=naive(now)
         if not 1<=limit<=100:raise ValueError('invalid_recovery_limit')
         def operation(s):
+            # Only skip the periodic sweep. New webhooks and overlapping
+            # updated-order scans always recheck identity and evidence.
+            order = LoyaltyEntitlement
+            compact = and_(order.status == 'excluded', order.reason == 'outside_customer_pilot',
+                order.observed_evidence_json == PILOT_EXCLUSION, order.customer_id.is_not(None),
+                order.account_id.is_(None), order.revision == 0, order.posted_points == 0,
+                order.identity_hold.is_(False), order.manual_hold.is_(False),
+                ~account_or_reward_exists(order.shop, order.customer_id, order.order_id))
             rows=s.exec(select(LoyaltyEntitlement).where(LoyaltyEntitlement.shop==self.policy.shop_domain,
+                ~compact,
                 LoyaltyEntitlement.next_check_at<=current,
                 or_(LoyaltyEntitlement.lease_until.is_(None),LoyaltyEntitlement.lease_until<=current))
                 .order_by(LoyaltyEntitlement.next_check_at,LoyaltyEntitlement.id).limit(limit).with_for_update()).all()

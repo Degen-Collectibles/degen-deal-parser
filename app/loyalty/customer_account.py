@@ -9,11 +9,13 @@ import re
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
-from sqlalchemy import text, update
+from sqlalchemy import or_, text, update
 from sqlmodel import Session, select
 
 from . import member_codes
-from .models import LoyaltyWalletCard, LoyaltyWalletEnrollment, RewardsAppMember, RewardsDeletionRequest, now_utc
+from .models import (LoyaltyAccount, LoyaltyEntitlement, LoyaltyRedemption, LoyaltyWalletCard,
+                     LoyaltyWalletEnrollment, RewardsAppMember, RewardsDeletionRequest, now_utc)
+from .redemption import available, blocking_review
 from .service import insert_missing
 from .wallet import _write_transaction, _lock_key as wallet_lock_key
 
@@ -67,9 +69,46 @@ def is_closed(engine, shop, customer):
         ).first() is not None
 
 
-def issue_member_code_if_open(engine, settings, shop, customer):
-    """Atomically verify web account is open and return/issue its member code."""
-    member_codes._customer(customer)
+class IdentificationBlocked(ValueError):
+    """The held account cannot safely be identified at the register."""
+
+
+def _check_order_holds(session, shop, gid, identification_only):
+    # Require positive evidence for every hold. Lock orders before the account
+    # as in Store.finish so reassignment cannot race this code issuance.
+    order = LoyaltyEntitlement
+    identity = (LoyaltyAccount.shop == shop, LoyaltyAccount.customer_id == gid)
+    account_id = select(LoyaltyAccount.id).where(*identity).scalar_subquery()
+    holds = session.exec(select(order.status, order.reason, order.account_id, order.customer_id,
+                                order.identity_hold, order.manual_hold).where(
+        order.shop == shop, or_(order.customer_id == gid, order.account_id == account_id),
+        or_(order.status.not_in(('eligible', 'excluded')), order.identity_hold, order.manual_hold),
+    ).order_by(order.id).with_for_update(read=True)).all()
+    if not identification_only:
+        if holds:
+            # A previously clean dashboard can no longer advertise spending.
+            raise ValueError('mobile_order_hold_changed')
+        return
+    if not holds:
+        raise IdentificationBlocked()
+    account = session.exec(select(LoyaltyAccount).where(*identity).with_for_update(read=True)).first()
+    if not account or account.identity_hold:
+        raise IdentificationBlocked()
+    allowed = {('review', 'canonical_fetch_failed'), ('review', 'edit_or_exchange_review'),
+               ('pending', 'awaiting_canonical'), ('shadow', 'calculated')}
+    if any(row.customer_id != gid or row.account_id != account.id or row.identity_hold or row.manual_hold
+           or (row.status, row.reason) not in allowed for row in holds):
+        raise IdentificationBlocked()
+    balance, _ = available(session, account)
+    if balance < 0 or session.exec(select(LoyaltyRedemption.id).where(
+        LoyaltyRedemption.account_id == account.id, LoyaltyRedemption.state == 'review', blocking_review(),
+    ).limit(1)).first() is not None:
+        raise IdentificationBlocked()
+
+
+def issue_member_code_if_open(engine, settings, shop, customer, *, identification_only: bool | None = None):
+    """Verify account access and issue its code. Recheck the dashboard hold state before issuing a code."""
+    gid = member_codes._customer(customer)
 
     def work(session):
         if engine.dialect.name == 'postgresql':
@@ -83,6 +122,8 @@ def issue_member_code_if_open(engine, settings, shop, customer):
         ).first()
         if closed_row is not None:
             return None
+        if identification_only is not None:
+            _check_order_holds(session, shop, gid, identification_only)
         return member_codes.issue_in_session(session, settings, shop, customer)
 
     return _write_transaction(engine, work)

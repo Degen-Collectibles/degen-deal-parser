@@ -25,7 +25,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..loyalty import adventure, customer_account, member_codes
-from ..loyalty.config import pilot_allows, policy_from_settings
+from ..loyalty.config import pilot_allows, pilot_matches_program, policy_from_settings, posting_gates
 from ..loyalty.levels import LEVELS, LevelEvidenceError, customer_level, levels_gates, levels_start_at
 from ..loyalty.queries import ledger_snapshot
 from ..loyalty.redemption import Redemptions
@@ -84,6 +84,12 @@ def build_router(engine, settings):
             return None
         return Fernet(settings.loyalty_customer_session_key.get_secret_value().encode())
 
+    def program_available():
+        try:
+            return pilot_matches_program(engine, settings)
+        except SQLAlchemyError:
+            return False
+
     def allow_anon(request: Request):
         if not anon_budget.allow(settings.loyalty_pos_total_requests):
             return False
@@ -101,7 +107,7 @@ def build_router(engine, settings):
             data = json.loads(key.decrypt(raw.encode(), ttl=ttl))
             if (data.get('use') == name and data.get('shop') == settings.loyalty_shop_domain
                     and data['expires_at'] > time.time()
-                    and (name != SESSION or pilot_allows(settings, data.get('customer')))):
+                    and (name != SESSION or (pilot_allows(settings, data.get('customer')) and program_available()))):
                 return data
         except (InvalidToken, KeyError, TypeError, ValueError):
             pass
@@ -126,7 +132,7 @@ def build_router(engine, settings):
         return {
             'pilot': settings.loyalty_pilot_enabled or settings.loyalty_pilot_customer_ids is not None,
             'redemption_available': can_redeem,
-            'earning_paused': not (settings.loyalty_processing_enabled and settings.loyalty_posting_enabled),
+            'earning_paused': bool(posting_gates(settings)),
             'wallet_available': not wallet_gates(settings) and bool(platforms(settings)),
             'scan_available': not member_codes.gates(settings),
             'levels_enabled': not bool(levels_gates(settings)),
@@ -187,7 +193,7 @@ def build_router(engine, settings):
             raise ValueError('missing customer')
         return match[1]
 
-    def dashboard(customer: str):
+    def member_balance(customer: str):
         shop = settings.loyalty_shop_domain
         snapshot, _ = ledger_snapshot(engine, shop, customer)
         snapshot.pop('customer_id')
@@ -196,6 +202,11 @@ def build_router(engine, settings):
         snapshot['available_points'] = overview['available_points']
         snapshot['reserved_points'] = overview['reserved_points']
         snapshot['needs_review'] |= overview['needs_review']
+        return snapshot, redemptions
+
+    def dashboard(customer: str):
+        shop = settings.loyalty_shop_domain
+        snapshot, redemptions = member_balance(customer)
         redemption_ready = not bool(redemption_gates(settings)) and redemptions.issuance_ready(shop)
         signup = urlsplit(settings.loyalty_allocation_signup_url)
         signup_url = signup.geturl() if signup.scheme == 'https' and signup.netloc in (
@@ -204,7 +215,7 @@ def build_router(engine, settings):
             'snapshot': snapshot,
             'announcements': settings.loyalty_customer_announcements,
             'signup_url': signup_url,
-            'choices': reward_choices(overview['available_points']),
+            'choices': reward_choices(snapshot['available_points']),
             'redemption_ready': redemption_ready,
         }
         if not levels_gates(settings) and not snapshot['needs_review'] and not snapshot['updates_pending']:
@@ -238,7 +249,7 @@ def build_router(engine, settings):
             return denied(403)
         if not allow_member(customer):
             return denied(429)
-        if not schema_ready(engine, include_customer=True):
+        if not schema_ready(engine, include_customer=True) or not program_available():
             return denied(503)
         shop = settings.loyalty_shop_domain
         try:
@@ -254,20 +265,28 @@ def build_router(engine, settings):
                 return JSONResponse({}, headers=HEADERS)
             data = dashboard(customer)
             data.update(capabilities(redemption_ready=data.pop('redemption_ready')))
-            if not data['snapshot']['needs_review'] and not data['snapshot']['updates_pending']:
+            held = data['snapshot']['needs_review'] or data['snapshot']['updates_pending']
+            if not held:
                 try:
                     data['adventure'] = adventure.collection(engine, shop, customer, receipts)
                 except (SQLAlchemyError, ZoneInfoNotFoundError, ValueError, OverflowError) as exc:
                     logging.getLogger(__name__).warning('Rewards binder unavailable (%s)', type(exc).__name__)
                     data['adventure'] = None
             data['push_available'] = False
-            if data['snapshot']['needs_review']:
-                data['scan_available'] = data['wallet_available'] = False
+            data['identification_only'] = False
+            if held:
+                data['redemption_available'] = data['wallet_available'] = False
             if data['scan_available']:
-                code = customer_account.issue_member_code_if_open(engine, settings, shop, customer)
-                if code is None:
-                    return denied(410)
-                data['native_card'] = base64.b64encode(qr_png(code)).decode('ascii')
+                try:
+                    code = customer_account.issue_member_code_if_open(
+                        engine, settings, shop, customer, identification_only=held)
+                except customer_account.IdentificationBlocked:
+                    data['scan_available'] = False
+                else:
+                    if code is None:
+                        return denied(410)
+                    data['identification_only'] = held
+                    data['native_card'] = base64.b64encode(qr_png(code)).decode('ascii')
             return JSONResponse(jsonable_encoder(data), headers=HEADERS)
         except (OSError, SQLAlchemyError, ValueError):
             return denied(503)
@@ -324,6 +343,8 @@ def build_router(engine, settings):
             return unavailable()
         if not allow_anon(request):
             return too_many()
+        if not program_available():
+            return unavailable()
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
@@ -353,6 +374,8 @@ def build_router(engine, settings):
             return unavailable()
         if not allow_anon(request):
             return too_many()
+        if not program_available():
+            return unavailable()
         flow = read_cookie(request, key, FLOW, 600)
         if (not code or len(code) > 4096 or not flow or not state.isascii()
                 or not secrets.compare_digest(flow['state'], state)):
@@ -396,12 +419,19 @@ def build_router(engine, settings):
         if not schema_ready(engine, include_customer=True):
             return Response(status_code=503, headers=HEADERS)
         try:
+            # A cached profile is not sufficient to authorize a fresh QR.
+            snapshot, _ = member_balance(customer)
+            if snapshot['needs_review']:
+                return Response(status_code=403, headers=HEADERS)
             code = customer_account.issue_member_code_if_open(
-                engine, settings, settings.loyalty_shop_domain, customer
+                engine, settings, settings.loyalty_shop_domain, customer,
+                identification_only=snapshot['updates_pending'],
             )
             if code is None:
                 return Response(status_code=403, headers=HEADERS)
             return Response(qr_png(code), media_type='image/png', headers=HEADERS)
+        except customer_account.IdentificationBlocked:
+            return Response(status_code=403, headers=HEADERS)
         except member_codes.MemberCodeError as exc:
             return Response(status_code=403 if str(exc) == 'member_access_blocked' else 503, headers=HEADERS)
         except (OSError, SQLAlchemyError, ValueError):

@@ -189,7 +189,7 @@ def authorize_level_discount(
     reauthorize=None,
 ) -> tuple[int, dict]:
     """Atomically verify eligibility, level match, and record an append-only authorization."""
-    if not pilot_allows(settings, customer):
+    if not pilot_allows(settings, customer, now=now):
         raise LevelDiscountBlocked('account_not_eligible')
     if levels_gates(settings):
         raise ValueError('level_discount_unavailable')
@@ -205,7 +205,7 @@ def authorize_level_discount(
             LoyaltyAccount.shop == shop, LoyaltyAccount.customer_id == gid,
         ).with_for_update()).first()
         if (discount_blocked(session, shop, gid, lock=True) or levels_gates(settings)
-                or not pilot_allows(settings, customer) or not pilot_matches_session(session, settings)):
+                or not pilot_allows(settings, customer, now=now) or not pilot_matches_session(session, settings)):
             raise LevelDiscountBlocked('account_not_eligible')
         needs_review, updates_pending = _account_flags_in_session(session, shop, customer)
         if needs_review or updates_pending:

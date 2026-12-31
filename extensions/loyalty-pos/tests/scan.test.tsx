@@ -73,6 +73,42 @@ test('another card needs explicit confirmation and can be declined',async()=>{
   expect(f.raw.cart.setCustomer).not.toHaveBeenCalled();
   expect(f.raw.cart.current.value.customer.id).toBe(100);
 });
+test.each(['cart','legacy','level','allocation'])('a scan cannot transfer a discounted sale to a new customer (%s)',async kind=>{
+  const f=fixture(),cart=f.raw.cart.current.value;
+  cart.customer={id:100};
+  const discount={discountDescription:'DEGEN-'+'A'.repeat(32),amount:5};
+  if(kind==='cart')Object.assign(cart,{cartDiscounts:[discount]});
+  if(kind==='legacy')Object.assign(cart,{cartDiscount:discount});
+  if(kind==='level')Object.assign(cart.lineItems[0],{discounts:[{discountDescription:'Degen Silver #42',amount:2.5}]});
+  if(kind==='allocation')Object.assign(cart.lineItems[0],{discountAllocations:[{allocatedAmount:{amount:'5.00',currencyCode:'USD'}}]});
+  vi.stubGlobal('fetch',vi.fn(async()=>reply({customer_id:'101'})));
+  render(<MemberScan api={f.api}/>);open();f.scan(CODE);
+  expect(await screen.findByText(/Cannot switch customers/)).toBeTruthy();
+  expect(screen.queryByText('Switch to scanned customer')).toBeNull();
+  expect(f.raw.cart.setCustomer).not.toHaveBeenCalled();
+  expect(cart.customer.id).toBe(100);
+});
+test('a guest cart can still get a customer with an ordinary promotion but not a leftover reward',async()=>{
+  const f=fixture(),cart=f.raw.cart.current.value;
+  const discount={discountDescription:'DEGEN-'+'A'.repeat(32),amount:5};
+  Object.assign(cart,{cartDiscounts:[discount]});
+  vi.stubGlobal('fetch',vi.fn(async()=>reply({customer_id:'101'})));
+  render(<MemberScan api={f.api}/>);open();f.scan(CODE);
+  expect(await screen.findByText(/Cannot switch customers/)).toBeTruthy();
+  expect(f.raw.cart.setCustomer).not.toHaveBeenCalled();
+  discount.discountDescription='WINTERSALE';
+  f.scan(CODE);
+  expect(await screen.findByText('Customer added to the cart.')).toBeTruthy();
+  expect(f.raw.cart.setCustomer).toHaveBeenCalledOnce();
+});
+test('the register cannot change the customer after checkout has locked the cart',async()=>{
+  const f=fixture();
+  Object.assign(f.raw.cart.current.value,{editable:false});
+  vi.stubGlobal('fetch',vi.fn(async()=>reply({customer_id:'101'})));
+  render(<MemberScan api={f.api}/>);open();f.scan(CODE);
+  expect(await screen.findByText(/cannot be edited/)).toBeTruthy();
+  expect(f.raw.cart.setCustomer).not.toHaveBeenCalled();
+});
 test.each(['card','cart','connection'])('switch fails closed if %s changes during confirmation',async change=>{
   const f=fixture(); f.raw.cart.current.value.customer={id:100};
   vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(reply({customer_id:'101'})).mockResolvedValueOnce(reply({customer_id:'102'})));

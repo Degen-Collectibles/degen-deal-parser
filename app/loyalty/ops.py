@@ -45,16 +45,22 @@ def replay(store,shop,ids,request_key,authorize):
     return store.transaction(operation)
 
 
-def correct(store,shop,entitlement_id,expected_revision,target,request_key,reason,reference,authorize,*,pilot_customers=None):
+def correct(store,shop,entitlement_id,expected_revision,target,request_key,reason,reference,authorize,*,policy):
     key(request_key);key(reference);whole(target);whole(expected_revision)
     if reason not in ('erroneous_award','refund_review','reconciliation'):
         raise ValueError('invalid_correction_reason')
     current=naive();business_key='correction:'+request_key
     def operation(s):
         actor=authorize(s,'admin.loyalty.correct')
+        # Match the posting lock order and reject changed programs before any ledger write.
+        program=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==shop).with_for_update()).first()
+        if not program or policy.shop_domain!=shop or not policy.accepts_pin(program.policy_hash):
+            raise Review('program_policy_changed')
         row=s.exec(select(LoyaltyEntitlement).where(LoyaltyEntitlement.id==entitlement_id,LoyaltyEntitlement.shop==shop).with_for_update()).first()
         if row is None:raise ValueError('unknown_entitlement')
-        if pilot_customers is not None and row.customer_id not in pilot_customers:
+        if not row.policy_hash:
+            raise Review('program_policy_changed')
+        if not policy.for_order(row.policy_hash).allows_customer(row.customer_id):
             raise Review('outside_customer_pilot')
         previous=s.exec(select(LoyaltyLedger).where(LoyaltyLedger.shop==shop,LoyaltyLedger.business_key==business_key)).first()
         if previous:
@@ -95,7 +101,7 @@ def verify_attachment(store, policy, entitlement_id, expected_revision, evidence
     def operation(s):
         actor=authorize(s,'admin.loyalty.correct')
         program=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==policy.shop_domain).with_for_update()).first()
-        if not program or program.policy_hash!=policy.digest():raise Review('program_policy_changed')
+        if not program or not policy.accepts_pin(program.policy_hash):raise Review('program_policy_changed')
         row=s.exec(select(LoyaltyEntitlement).where(LoyaltyEntitlement.id==entitlement_id,LoyaltyEntitlement.shop==policy.shop_domain).with_for_update()).first()
         if row is None:raise ValueError('unknown_entitlement')
         proof={'kind':'verified_attachment','customer_id':row.customer_id,'at':at.isoformat(),
@@ -114,7 +120,7 @@ def verify_attachment(store, policy, entitlement_id, expected_revision, evidence
         if not row.customer_id or evidence.get('customer_id')!=row.customer_id:raise Review('identity_reassignment')
         account=s.exec(select(LoyaltyAccount).where(LoyaltyAccount.shop==row.shop,LoyaltyAccount.customer_id==row.customer_id).with_for_update()).first()
         if account and account.identity_hold:raise Review('identity_merge_review')
-        result=calculate(evidence,policy,proof)
+        result=calculate(evidence,policy.for_order(row.policy_hash),proof)
         if result.state!='eligible':raise Review('attachment_order_ineligible')
         if row.basis_hash and row.basis_hash!=result.basis_hash:raise Review('original_basis_changed')
         row.attachment_json=dump(proof);row.revision+=1
