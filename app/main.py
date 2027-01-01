@@ -880,9 +880,23 @@ async def message_attachment_fallback(
     return RedirectResponse(url=original_url, status_code=307)
 
 
+OPS_CREDENTIAL_ASSOCIATION = "/.well-known/apple-app-site-association"
+
+
+@app.api_route(OPS_CREDENTIAL_ASSOCIATION, methods=["GET", "HEAD"], include_in_schema=False)
+async def ops_credential_association(request: Request):
+    """Allow Password AutoFill only for the signed Ops app on the staff host."""
+    if request.url.hostname != "ops.degencollectibles.com":
+        raise HTTPException(status_code=404)
+    return JSONResponse(
+        {"webcredentials": {"apps": ["7689QG2HXQ.com.degencollectibles.ops"]}},
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 @app.middleware("http")
 async def attach_current_user(request: Request, call_next):
-    if is_public_path(request.url.path) or request.url.path.startswith(
+    if request.url.path == OPS_CREDENTIAL_ASSOCIATION or is_public_path(request.url.path) or request.url.path.startswith(
             ("/api/loyalty/pos/customers/", "/api/loyalty/pos/member-codes/", "/rewards/card/", "/rewards/app/")):
         request.state.current_user = None
         return await call_next(request)
