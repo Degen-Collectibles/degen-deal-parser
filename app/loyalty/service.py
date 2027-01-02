@@ -10,7 +10,7 @@ import logging
 import random
 import time
 from uuid import uuid4
-from sqlalchemy import func, or_, text, update
+from sqlalchemy import case, func, or_, text, update
 from sqlalchemy.exc import OperationalError, DBAPIError
 from sqlmodel import Session, select
 from .domain import Review, RULE_VERSION, calculate, fingerprint, gid, timestamp, whole
@@ -187,7 +187,8 @@ class Store:
             candidates = s.exec(select(LoyaltyInbox).where(LoyaltyInbox.shop==shop,
                 LoyaltyInbox.order_id.is_not(None),LoyaltyInbox.available_at<=current,
                 or_(LoyaltyInbox.status=='queued', (LoyaltyInbox.status=='processing') & (LoyaltyInbox.lease_until<=current)))
-                .order_by(LoyaltyInbox.available_at,LoyaltyInbox.id).limit(50)).all()
+                # Live deliveries and admin actions go ahead of background sweeps.
+                .order_by(case((LoyaltyInbox.topic=='reconciliation',1),else_=0),LoyaltyInbox.available_at,LoyaltyInbox.id).limit(50)).all()
             for inbox in candidates:
                 token = uuid4().hex
                 # Lock order before inbox in every transaction. Conditional UPDATE
@@ -224,6 +225,16 @@ class Store:
             insert_missing(s,LoyaltyReconciliation,dict(shop=lease.shop),['shop'])
             program=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==lease.shop).with_for_update()).one()
             row,inbox = self.locked(s,lease,current)
+            if row.manual_hold and row.reason in ('review_resolved','resolved_review_changed'):
+                from .review import is_managed, recheck_resolved
+                if is_managed(row):
+                    # Administrator resolutions never recalculate or post here.
+                    inbox.status,inbox.reason=recheck_resolved(s,row,lease,evidence,policy,program)
+                    row.checked_at=current; row.next_check_at=current+timedelta(hours=6)
+                    row.lease_token=None; row.lease_until=None
+                    inbox.completed_at=current; inbox.lease_until=None; inbox.lease_token=None
+                    s.add(row); s.add(inbox)
+                    return 0
             delta=0; observed=None; attached=None
             try:
                 clean = canonical_evidence(evidence)
@@ -344,7 +355,12 @@ class Store:
             inbox.status='review' if inbox.attempts>=8 else 'queued'
             inbox.reason=reason; inbox.available_at=current+timedelta(seconds=min(3600,15*2**min(inbox.attempts,8)))
             inbox.lease_token=None; inbox.lease_until=None
-            row.status='review'; row.reason=reason; row.lease_token=None; row.lease_until=None
+            if not (row.manual_hold and row.reason in ('review_resolved','resolved_review_changed')):
+                row.status='review'; row.reason=reason
+            elif inbox.status=='review':
+                from .review import reopen_unverifiable
+                reopen_unverifiable(row,inbox.topic,reason)
+            row.lease_token=None; row.lease_until=None
             row.next_check_at=current+timedelta(hours=6)
             s.add(row); s.add(inbox)
         self.transaction(operation)

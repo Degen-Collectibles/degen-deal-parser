@@ -1,4 +1,5 @@
 """Internal Ops balances/history/exceptions; no public or Shopify write surface."""
+from datetime import timedelta
 import json
 import re
 from uuid import uuid4
@@ -16,9 +17,9 @@ from ..loyalty.domain import Review,gid,fingerprint
 from ..loyalty.models import LoyaltyAccount,LoyaltyEntitlement,LoyaltyInbox,LoyaltyLedger,LoyaltyReconciliation
 from ..loyalty.schema import schema_ready
 from ..loyalty.service import Store
-from ..loyalty import ops
+from ..loyalty import ops, review
 from ..loyalty.models import LoyaltyRedemption, RewardsDeletionRequest, now_utc
-from ..loyalty.redemption import Redemptions, RedemptionError
+from ..loyalty.redemption import Redemptions, RedemptionError, conflict_details, conflict_hash, fully_refunded
 from .. import shared
 
 settings=get_settings()
@@ -61,7 +62,35 @@ LABELS={
     'channel_excluded':'Online purchases are excluded','prelaunch':'Purchase predates launch',
     'location_excluded':'Store location is outside this program',
     'refund_allocation_unverified':'Refund details need administrator review',
+    'review_resolved':'Review resolved by an administrator',
+    'resolved_review_changed':'Order changed after its review was resolved; check it again',
+    'identity_hold_released':'Customer merge hold released by an administrator',
+    'reward_exception_manual_hold':'Reward refund exception; order points need review',
+    'earning_refund_review':'Refunded reward is waiting on this order\'s points review',
+    'reward_discount_conflict':'Reward was combined with another discount or the code did not match',
+    'order_identity_mismatch':'Order belongs to a different customer or is a test order',
+    'multiple_reward_orders_review':'More than one order matched this reward',
+    'administrator_override_forfeit':'Administrator charged the points for this reward',
+    'administrator_override_release':'Administrator returned the held points for this reward',
+    'reconciliation_fetch_failed':'Could not reach Shopify',
+    'older_order_access_unverified':'Access to orders older than 60 days is not verified',
 }
+
+LIMITS={
+    'identity':'The customer on this order changed. It can only be closed with 0 points, and it stays linked to the original customer.',
+    'never_awarded':'This order never earned points. Closing it confirms the order earns nothing. Points cannot be added here.',
+    'no_evidence':'There are no usable Shopify details for this order, so it can only be closed with 0 points. To keep points, queue a fresh Shopify check first.',
+    'outdated_evidence':'Shopify reported a newer change or refund than the details saved here. Queue a fresh Shopify check to keep points, or close the order with 0 points.',
+    'reward_restored':'The reward used on this order was refunded, so the order must be closed with 0 points.',
+    'outside_pilot':'This customer is outside the rewards pilot for this order, so it can only be closed with 0 points.',
+}
+
+
+def scan_alert(scan,processing,now):
+    if not processing or scan is None:return None
+    if scan.status=='review':return 'review'
+    if scan.completed_through and now-scan.completed_through>timedelta(hours=1):return 'stale'
+    return None
 
 
 def display_reason(value):
@@ -77,7 +106,7 @@ def loyalty_page(request:Request,customer_id:str=Query(default='',max_length=100
     except Review:raise HTTPException(400,'use_shopify_customer_or_order_id') from None
     ready=schema_ready(store.engine)
     history_orders={};rows=[];history=[];inbox=[];scan=None;balance=None;counts=[];can_correct=False;can_replay=False;rewards=[]
-    deletion_requests=[]
+    deletion_requests=[];resolutions={};holds=[];alert=None;alert_scan=None
     if ready:
         with Session(store.engine) as s:
             can_correct=has_permission(s,user,'admin.loyalty.correct');can_replay=has_permission(s,user,'admin.loyalty.reconcile')
@@ -111,12 +140,22 @@ def loyalty_page(request:Request,customer_id:str=Query(default='',max_length=100
             if can_replay:
                 inbox=s.exec(select(LoyaltyInbox).where(LoyaltyInbox.shop==settings.loyalty_shop_domain,LoyaltyInbox.status.in_(['queued','processing','review'])).order_by(LoyaltyInbox.received_at).limit(50)).all()
                 scan=s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==settings.loyalty_shop_domain)).first()
+            if can_correct or can_replay:
+                alert_scan=scan if can_replay else s.exec(select(LoyaltyReconciliation).where(LoyaltyReconciliation.shop==settings.loyalty_shop_domain)).first()
+                alert=scan_alert(alert_scan,settings.loyalty_processing_enabled,now_utc())
+            if can_correct:
+                try:policy=policy_from_settings(settings)
+                except (ValueError,AttributeError):policy=None
+                resolutions={row.id:review.page_options(s,row,policy) for row in rows if row.status=='review' or row.identity_hold}
+                if not order:holds=review.held_accounts(s,settings.loyalty_shop_domain,customer)
     gates=list(dict.fromkeys(posting_gates(settings)+([] if ready else ['schema_not_ready'])))
     response=shared.templates.TemplateResponse(request=request,name='loyalty.html',context=dict(request=request,current_user=user,title='POS loyalty',
         deletion_requests=deletion_requests,as_of=now_utc(),rows=rows,history=history,history_orders=history_orders,inbox=inbox,scan=scan,balance=balance,counts=counts,customer_id=customer_id,order_id=order_id,
         page=page,gates=gates,receiving=settings.loyalty_receiving_enabled,processing=settings.loyalty_processing_enabled,posting=settings.loyalty_posting_enabled,
         can_correct=can_correct,can_replay=can_replay,diagnostics=can_correct or can_replay,rewards=rewards,
         evidence_hashes={row.id:fingerprint(json.loads(row.observed_evidence_json)) for row in rows} if can_correct else {},
+        resolutions=resolutions,limits=LIMITS,holds=holds,scan_alert=alert,alert_scan=alert_scan,
+        conflict_details=conflict_details,conflict_hash=conflict_hash,fully_refunded=fully_refunded,
         reward_observation_hash=lambda reward:fingerprint(json.loads(reward.observed_order_json)),
         reward_evidence_hash=lambda reward:fingerprint(json.loads(reward.evidence_json)),
         display_reason=display_reason,display_id=lambda value:value.rsplit('/',1)[-1] if value else 'Unattached',
@@ -160,6 +199,23 @@ def adjudicate_reward(request:Request,redemption_id:int=Form(gt=0),reference:str
     try:
         Redemptions(store,posting_allowed=lambda:not posting_gates(settings),
             policy_getter=lambda:policy_from_settings(settings)).adjudicate_reviewed(
+                settings.loyalty_shop_domain,redemption_id,evidence_hash,decision,reference,
+                lambda s,p:authorize(s,request,p))
+    except ValueError:raise HTTPException(409,'reward_review_conflict') from None
+    return RedirectResponse('/loyalty',status_code=303)
+
+
+@router.post('/loyalty/rewards/override')
+def override_reward(request:Request,redemption_id:int=Form(gt=0),reference:str=Form(max_length=80),
+                    evidence_hash:str=Form(min_length=64,max_length=64),decision:str=Form(max_length=10),
+                    override_verified:str=Form(default='',max_length=3)):
+    auth(request,'admin.loyalty.correct')
+    if not schema_ready(store.engine):raise HTTPException(503,'loyalty_schema_not_ready')
+    if decision=='forfeit' and posting_gates(settings):raise HTTPException(503,'loyalty_posting_not_ready')
+    if override_verified!='yes':raise HTTPException(400,'reward_verification_required')
+    try:
+        Redemptions(store,posting_allowed=lambda:not posting_gates(settings),
+            policy_getter=lambda:policy_from_settings(settings)).override_conflict(
                 settings.loyalty_shop_domain,redemption_id,evidence_hash,decision,reference,
                 lambda s,p:authorize(s,request,p))
     except ValueError:raise HTTPException(409,'reward_review_conflict') from None
@@ -226,6 +282,40 @@ def correct_order(request:Request,entitlement_id:int=Form(gt=0),expected_revisio
                     lambda s,p:authorize(s,request,p), policy=policy_from_settings(settings))
     except Review:raise HTTPException(409,'loyalty_correction_conflict') from None
     except ValueError:raise HTTPException(400,'invalid_correction_request') from None
+    return RedirectResponse('/loyalty',status_code=303)
+
+
+@router.post('/loyalty/resolve-review')
+def resolve_order_review(request:Request,entitlement_id:int=Form(gt=0),expected_revision:int=Form(ge=0),
+                         evidence_hash:str=Form(min_length=64,max_length=64),target_points:int=Form(ge=0),
+                         request_key:str=Form(max_length=80),reference:str=Form(max_length=80),
+                         confirmed:str=Form(default='',max_length=3)):
+    auth(request,'admin.loyalty.correct')
+    if not schema_ready(store.engine):raise HTTPException(503,'loyalty_schema_not_ready')
+    if confirmed!='yes':raise HTTPException(400,'resolution_confirmation_required')
+    try:
+        review.resolve_review(store,settings.loyalty_shop_domain,entitlement_id,expected_revision,evidence_hash,target_points,
+            request_key,reference,lambda s,p:authorize(s,request,p),policy=policy_from_settings(settings),
+            posting_allowed=not posting_gates(settings))
+    except Review as exc:
+        if str(exc)=='posting_paused':raise HTTPException(503,'loyalty_posting_not_ready') from None
+        raise HTTPException(409,'loyalty_resolution_conflict') from None
+    except ValueError:raise HTTPException(400,'invalid_resolution_request') from None
+    return RedirectResponse('/loyalty',status_code=303)
+
+
+@router.post('/loyalty/release-identity-hold')
+def release_identity_hold(request:Request,account_id:int=Form(gt=0),hold_hash:str=Form(min_length=64,max_length=64),
+                          request_key:str=Form(max_length=80),reference:str=Form(max_length=80),
+                          attested:str=Form(default='',max_length=3)):
+    auth(request,'admin.loyalty.correct')
+    if not schema_ready(store.engine):raise HTTPException(503,'loyalty_schema_not_ready')
+    if attested!='yes':raise HTTPException(400,'attestation_required')
+    try:
+        review.release_identity_hold(store,settings.loyalty_shop_domain,account_id,hold_hash,True,request_key,reference,
+            lambda s,p:authorize(s,request,p))
+    except Review:raise HTTPException(409,'loyalty_identity_hold_conflict') from None
+    except ValueError:raise HTTPException(400,'invalid_release_request') from None
     return RedirectResponse('/loyalty',status_code=303)
 
 

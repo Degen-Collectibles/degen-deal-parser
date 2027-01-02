@@ -41,14 +41,18 @@ def build_router(engine, settings, provider_factory=None):
         if provider_factory is None and not resolve_shopify_access_token(settings):
             raise RedemptionError('redemption_unavailable')
         access=POSAccess.from_settings(settings)
-        if not budget.allow(settings.loyalty_pos_total_requests): raise RedemptionError('rate_limited')
         if sum(len(k)+len(v) for k,v in request.scope['headers'])>8192:
             raise RedemptionError('invalid_request')
-        if len(request.headers.getlist('authorization'))!=1:
-            raise AuthenticationRequired()
+        try:
+            if len(request.headers.getlist('authorization'))!=1:
+                raise AuthenticationRequired()
+            session=access.authenticate(request.headers.get('authorization'))
+        except AuthenticationRequired:
+            if not budget.reject(settings.loyalty_pos_total_requests): raise RedemptionError('rate_limited')
+            raise
+        if not budget.allow(settings.loyalty_pos_total_requests): raise RedemptionError('rate_limited')
         if request.url.query:
             raise RedemptionError('invalid_request')
-        session=access.authenticate(request.headers.get('authorization'))
         if not budget.allow(settings.loyalty_pos_session_requests,session): raise RedemptionError('rate_limited')
         if not re.fullmatch(r'[1-9][0-9]{0,15}',customer_id) or int(customer_id)>9007199254740991:
             raise RedemptionError('invalid_request')

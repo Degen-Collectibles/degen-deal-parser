@@ -18,6 +18,11 @@ def install_schema(engine):
             )).first():
                 raise RuntimeError('loyalty_redemption_migration_incomplete')
         SQLModel.metadata.create_all(connection, tables=TABLES + CUSTOMER_TABLES)
+        if 'session_revision' not in {c['name'] for c in inspect(connection).get_columns('rewards_app_member')}:
+            connection.execute(text(
+                'ALTER TABLE rewards_app_member ADD COLUMN session_revision INTEGER NOT NULL DEFAULT 0'))
+            # Every earlier row records at least one closure.
+            connection.execute(text('UPDATE rewards_app_member SET session_revision = 1'))
         # Existing DEV reservations survive the additive reconciliation upgrade.
         columns = {c['name'] for c in inspect(connection).get_columns('loyalty_redemption')}
         if 'evidence_json' not in columns:

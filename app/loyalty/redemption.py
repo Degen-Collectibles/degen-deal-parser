@@ -21,6 +21,54 @@ from .member_codes import discount_blocked
 
 HOLD_STATES = ('reserved', 'ready', 'cancelling', 'review')
 REWARD_REASONS = ('reward_redeemed', 'reward_restored')
+# Failures raised before any order is observed, so no order-backed remedy exists.
+CONFLICT_REASONS = ('reward_discount_conflict', 'order_identity_mismatch', 'multiple_reward_orders_review')
+CONFLICT_PREFIX = 'conflict:'
+# Terminal administrator decision. Kept in review_cause so the queue can skip it.
+OVERRIDDEN = 'administrator_override'
+
+
+def overridden(row):
+    return getattr(row, 'review_cause', '') == OVERRIDDEN
+
+
+def conflict_error(reason, order_ids=()):
+    """Attach discovered order IDs as a hint for administrators only."""
+    error = RedemptionError(reason)
+    ids = []
+    for value in list(order_ids)[:2]:
+        try: ids.append(gid('Order', value).rsplit('/', 1)[-1])
+        except ValueError: pass
+    error.matched_orders = ids
+    return error
+
+
+def conflict_details(row):
+    """(cause, matched order IDs) for an unspent reward stuck before observation."""
+    if (row.state != 'review' or row.debit_ledger_id or row.restore_ledger_id or row.order_id
+            or row.observed_order_json != '{}' or row.evidence_json != '{}' or row.manual_decision_hash):
+        return None
+    cause, _, ids = (row.review_cause or '').removeprefix(CONFLICT_PREFIX).partition(':')
+    if (row.review_cause or '').startswith(CONFLICT_PREFIX) and cause in CONFLICT_REASONS:
+        return cause, [gid('Order', i) for i in ids.split(',') if i.isdigit()]
+    if row.reason in CONFLICT_REASONS:
+        return row.reason, []
+    return None
+
+
+def conflict_hash(row):
+    # Excludes retry counters, which the worker advances continuously.
+    return fingerprint(['reward-conflict', row.id, row.reason, row.review_cause, row.points,
+                        row.expires_at.isoformat()])
+
+
+def fully_refunded(row):
+    from .domain import full_refund
+    try:
+        canonical = json.loads(row.observed_order_json)
+        return bool(canonical) and full_refund(canonical)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
 
 
 def blocking_review():
@@ -181,11 +229,14 @@ class Redemptions:
         order_id = gid('Order', evidence['order_id'])
         def operation(s):
             row = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id).with_for_update()).one()
+            if overridden(row):
+                return row.first_observed_at or naive()
             if evidence['customer_id'] != row.customer_id or evidence['code'] != row.code:
                 raise RedemptionError('order_identity_mismatch')
             if row.order_id and row.order_id != order_id:
                 raise RedemptionError('order_conflict')
             row.order_id = order_id
+            if row.review_cause.startswith(CONFLICT_PREFIX): row.review_cause = ''
             if 'canonical_order' in evidence:
                 canonical = canonical_evidence(evidence['canonical_order'])
                 if canonical['id'] != order_id or canonical['customer_id'] != row.customer_id or canonical['test']:
@@ -299,7 +350,7 @@ class Redemptions:
             else:
                 row = s.exec(select(Redemption).where(
                     Redemption.shop == shop, Redemption.id == id).with_for_update()).one()
-            if row.state not in allowed[state]:
+            if row.state not in allowed[state] or overridden(row):
                 return row
             # Deactivation waited on the provider. An observed sale or a debit
             # under this row lock supersedes an earlier inconclusive lookup.
@@ -334,6 +385,9 @@ class Redemptions:
                     LoyaltyReconciliation.shop == shop).with_for_update()).first()
                 if not program or not program.policy_hash or not pin_program(program, policy):
                     raise RedemptionError('program_policy_changed')
+            decided = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id,
+                                                      Redemption.review_cause == OVERRIDDEN)).first()
+            if decided is not None: return decided
             # Same ordering as the earning worker: entitlement -> account -> reservation.
             insert_missing(s, Entitlement, dict(shop=shop, order_id=order_id), ['shop','order_id'])
             order = s.exec(select(Entitlement).where(Entitlement.shop == shop, Entitlement.order_id == order_id).with_for_update()).one()
@@ -342,6 +396,10 @@ class Redemptions:
             if order.lease_token and order.lease_until and order.lease_until > current:
                 raise RedemptionError('order_busy')
             account, row = _lock_checkout(s, shop, id)
+            if overridden(row):
+                # Decided during this attempt. Roll back the entitlement insert.
+                raise RedemptionError('reward_already_decided')
+            if row.review_cause.startswith(CONFLICT_PREFIX): row.review_cause = ''
             if self.policy_getter is not None and not policy.for_order(order.policy_hash).allows_customer(
                     row.customer_id, now=now):
                 raise RedemptionError('customer_unavailable')
@@ -455,7 +513,14 @@ class Redemptions:
         transient = reason in ('program_policy_changed', 'posting_paused', 'provider_retry', 'order_busy', 'order_changed_retry', 'stale_order_snapshot')
         def operation(s):
             row = s.exec(select(Redemption).where(Redemption.shop == shop, Redemption.id == id).with_for_update()).one()
-            if row.state == 'restored': return
+            if row.state == 'restored' or overridden(row): return
+            if (reason in CONFLICT_REASONS and row.state in HOLD_STATES and not row.order_id
+                    and not row.debit_ledger_id
+                    and (not row.review_cause or row.review_cause.startswith(CONFLICT_PREFIX))):
+                # row.reason keeps the first failure, which can hide this conflict.
+                ids = [i for i in getattr(exc, 'matched_orders', ()) if isinstance(i, str) and i.isdigit()][:2]
+                marker = f'{CONFLICT_PREFIX}{reason}:' + ','.join(ids)
+                row.review_cause = marker if len(marker) <= 100 else f'{CONFLICT_PREFIX}{reason}:'
             if not transient and row.manual_decision_hash and row.manual_decision_hash == fingerprint(json.loads(row.observed_order_json)):
                 # The explicit decision covers this qualification failure, but a
                 # concurrent or unreflected receipt must remain pending.
@@ -490,7 +555,8 @@ class Redemptions:
             ordering = (Redemption.checked_at.asc().nullsfirst(), Redemption.id)
             rows = list(s.exec(query.where(active, due_active).order_by(*ordering).limit(quota)).all())
             if len(rows) < limit:
-                rows += list(s.exec(query.where(~active, Redemption.state != 'restored', due_history,
+                rows += list(s.exec(query.where(~active, Redemption.state != 'restored',
+                    Redemption.review_cause != OVERRIDDEN, due_history,
                     or_(read_all_orders, and_(Redemption.debit_ledger_id.is_(None), Redemption.state != 'cancelled'),
                         Redemption.created_at >= current-timedelta(days=60), Redemption.checked_at.is_(None),
                         Redemption.work_generation > Redemption.acknowledged_generation))
@@ -654,8 +720,13 @@ class Redemptions:
             # Keep exception earning under explicit review, including delayed
             # pre-refund snapshots arriving after an administrator restores points.
             if decision == 'restore':
-                if not order.manual_hold: order.reason = 'reward_exception_manual_hold'
-                order.manual_hold = True; order.status = 'review'
+                from .review import RESOLVED, canonical_or_none, is_resolved, materially_same
+                resolved = canonical_or_none(json.loads(order.evidence_json), order.order_id) if is_resolved(order) else None
+                # An administrator who already closed this exact refunded order at
+                # zero points has nothing further to review.
+                if resolved is None or not materially_same(resolved, canonical):
+                    if not order.manual_hold or order.reason == RESOLVED: order.reason = 'reward_exception_manual_hold'
+                    order.manual_hold = True; order.status = 'review'
             row.state = 'restored' if row.restore_ledger_id else 'committed'
             row.reason = 'administrator_exception_'+decision
             row.manual_decision_hash = expected_hash
@@ -667,6 +738,84 @@ class Redemptions:
                     shop=shop, redemption_id=id, decision=decision, reference=reference,
                     evidence_hash=expected_hash, debit_ledger_id=row.debit_ledger_id,
                     restore_ledger_id=row.restore_ledger_id))))
+            return row.id
+        return self.store.transaction(operation)
+
+    def override_conflict(self, shop, id, expected_hash, decision, reference, authorize):
+        """Final administrator decision for a reward stuck before any order was observed.
+
+        The matched order is unverified and may belong to someone else, so a
+        forfeit is charged against an existing purchase of the same account.
+        Later reconciliation never revisits either decision.
+        """
+        from .ops import key
+        from ..models import AuditLog
+        key(reference)
+        if decision not in ('forfeit', 'release'): raise RedemptionError('invalid_decision')
+        def operation(s):
+            actor = authorize(s, 'admin.loyalty.correct')
+            initial = s.exec(select(Redemption.account_id, Redemption.customer_id).where(
+                Redemption.shop == shop, Redemption.id == id)).first()
+            if initial is None: raise RedemptionError('redemption_not_found')
+            current = naive()
+            anchor = None
+            if decision == 'forfeit':
+                # Same ordering as settlement: program -> entitlement -> account -> reservation.
+                self.require_ready(shop, s, customer=initial.customer_id)
+                funded = select(Ledger.id).where(Ledger.entitlement_id == Entitlement.id,
+                    Ledger.account_id == initial.account_id, Ledger.reason.not_in(REWARD_REASONS)).exists()
+                anchor = s.exec(select(Entitlement).where(Entitlement.shop == shop,
+                    Entitlement.account_id == initial.account_id, Entitlement.customer_id == initial.customer_id,
+                    Entitlement.identity_hold.is_(False), funded,
+                    or_(Entitlement.lease_until.is_(None), Entitlement.lease_until <= current))
+                    .order_by(Entitlement.id).limit(1).with_for_update()).first()
+            account, row = _lock_checkout(s, shop, id)
+            if row.account_id != initial.account_id: raise RedemptionError('stale_order_snapshot')
+            if overridden(row):
+                prior = json.loads(row.evidence_json)
+                if prior.get('decision') == decision and prior.get('reviewed_hash') == expected_hash:
+                    return row.id
+                raise RedemptionError('reward_not_resolvable')
+            details = conflict_details(row)
+            if details is None: raise RedemptionError('reward_not_resolvable')
+            if row.expires_at > current: raise RedemptionError('reward_not_expired')
+            if conflict_hash(row) != expected_hash: raise RedemptionError('stale_order_snapshot')
+            if account.identity_hold: raise RedemptionError('identity_review')
+            cause, matched = details
+            proof = dict(administrator_override=True, decision=decision, cause=cause, previous_reason=row.reason,
+                matched_order_ids=matched, reviewed_hash=expected_hash, reference=reference,
+                points=row.points, rule_version=row.rule_version)
+            if decision == 'forfeit':
+                if anchor is None: raise RedemptionError('no_ledger_anchor')
+                if anchor.account_id != account.id or anchor.customer_id != account.customer_id or anchor.identity_hold:
+                    raise RedemptionError('identity_review')
+                proof.update(ledger_entitlement_id=anchor.id,
+                             resulting_points_semantics='purchase_earning_entitlement_only')
+                latest = s.exec(select(func.max(Ledger.revision)).where(Ledger.entitlement_id == anchor.id)).one()
+                anchor.revision = max(anchor.revision, latest or 0) + 1
+                entry = Ledger(shop=shop, account_id=account.id, entitlement_id=anchor.id,
+                    revision=anchor.revision, business_key=f'redemption:{row.id}:reward_redeemed',
+                    delta=-row.points, resulting_points=anchor.posted_points, reason='reward_redeemed',
+                    rule_version=row.rule_version, evidence_hash=fingerprint(proof), evidence_json=dump(proof),
+                    actor_user_id=actor.id, created_at=current)
+                s.add(anchor); s.add(entry); s.flush()
+                row.debit_ledger_id = entry.id
+                row.state = 'committed'
+            else:
+                row.state = 'cancelled'
+            row.reason = 'administrator_override_' + decision
+            row.review_cause = OVERRIDDEN
+            row.evidence_json = dump(proof)
+            row.manual_decision_hash = fingerprint(proof)
+            row.failure_count = 0
+            row.acknowledged_generation = row.work_generation
+            row.checked_at = current
+            s.add(row)
+            s.add(AuditLog(actor_user_id=actor.id, action='loyalty.reward_override',
+                resource_key='admin.loyalty.correct', details_json=dump(dict(
+                    shop=shop, redemption_id=id, decision=decision, cause=cause, reference=reference,
+                    points=row.points, matched_order_ids=matched, debit_ledger_id=row.debit_ledger_id,
+                    attestation='reward_usage_verified_in_shopify_final_decision'))))
             return row.id
         return self.store.transaction(operation)
 
@@ -709,6 +858,7 @@ async def prepare(redemptions, provider, row):
 
 
 async def reconcile(redemptions, provider, row, *, allow_prepare=True, cashier_cancel=False):
+    if overridden(row): return row
     try:
         result = await _reconcile(redemptions, provider, row, allow_prepare=allow_prepare, cashier_cancel=cashier_cancel)
         proof = json.loads(result.observed_order_json if result.manual_decision_hash else result.evidence_json) if result and result.evidence_json != '{}' else None
@@ -721,6 +871,8 @@ async def reconcile(redemptions, provider, row, *, allow_prepare=True, cashier_c
         return result
     except Exception as exc:
         await asyncio.to_thread(redemptions.failed, row.shop, row.id, exc, row.work_generation)
+        if isinstance(exc, RedemptionError) and str(exc) == 'reward_already_decided':
+            return await asyncio.to_thread(redemptions.get, row.shop, row.id)
         raise
 
 
