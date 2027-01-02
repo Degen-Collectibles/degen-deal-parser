@@ -257,8 +257,8 @@ class LoyaltyLevelDiscountAudit(SQLModel, table=True):
 class RewardsAppMember(SQLModel, table=True):
     """Customer web app closure state, isolated from the store points ledger.
 
-    Stores only the shop domain, numeric Shopify customer ID, and closure
-    timestamp; never stores contact details, names, or OAuth tokens.
+    Stores only the shop domain, numeric Shopify customer ID, closure
+    timestamp and closure count; never stores contact details, names, or OAuth tokens.
     """
     __tablename__ = 'rewards_app_member'
     __table_args__ = (UniqueConstraint('shop', 'customer', name='uq_rewards_app_member'),)
@@ -266,6 +266,8 @@ class RewardsAppMember(SQLModel, table=True):
     shop: str = Field(max_length=255)
     customer: str = Field(max_length=32)
     deletion_requested_at: Optional[datetime] = None
+    # Incremented on each closure. Sessions bound to an older value stay invalid.
+    session_revision: int = Field(default=0, sa_column_kwargs={'server_default': '0'})
 
 
 TABLES = [m.__table__ for m in (LoyaltyAccount,LoyaltyEntitlement,LoyaltyLedger,LoyaltyInbox,LoyaltyReconciliation,LoyaltyRedemption,LoyaltyMemberCode,LoyaltyWalletEnrollment,LoyaltyWalletCard,LoyaltyLevelDiscountAudit)]

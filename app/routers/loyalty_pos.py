@@ -38,13 +38,24 @@ class ReadBudget:
     """Bounded per-process global and session budgets; no DB/customer writes.
 
     Multi-process deployment also needs a reviewed aggregate ingress limit.
-    Invalid tokens consume the global budget, not unbounded identity buckets.
+    Unauthenticated traffic has its own budget, so it cannot starve staff.
     """
     def __init__(self):
         self.lock = threading.Lock()
         self.started = time.monotonic()
         self.total = 0
         self.sessions = {}
+        self._anonymous = None
+
+    @property
+    def anonymous(self):
+        if self._anonymous is None:
+            self._anonymous = ReadBudget()
+        return self._anonymous
+
+    def reject(self, maximum):
+        """Charge a failed authentication. False once the anonymous budget is spent."""
+        return self.anonymous.allow(maximum)
 
     def allow(self, maximum, session=None):
         with self.lock:
@@ -75,7 +86,7 @@ def build_router(engine, settings):
     async def preflight(request: Request, customer_id: str):
         try:POSAccess.from_settings(settings)
         except ValueError:return error('pos_read_unavailable',503)
-        if not budget.allow(settings.loyalty_pos_total_requests):return error('rate_limited',429)
+        # No shared limit here: preflights carry no credentials and do no I/O.
         if sum(len(k)+len(v) for k,v in request.scope['headers']) > 8192 or len(request.url.path) > 200:
             return error('request_too_large',431)
         requested = {h.strip().lower() for h in request.headers.get('access-control-request-headers','').split(',') if h.strip()}
@@ -92,19 +103,21 @@ def build_router(engine, settings):
             access = POSAccess.from_settings(settings)
         except ValueError:
             return error('pos_read_unavailable',503)
-        if not budget.allow(settings.loyalty_pos_total_requests):
-            return error('rate_limited',429)
         headers = request.scope['headers']
         if sum(len(k)+len(v) for k,v in headers) > 8192 or len(request.headers.get('authorization','')) > 4096:
             return error('request_too_large',431)
         if len(request.scope.get('query_string',b'')) > 2048 or len(request.url.path) > 200:
             return error('invalid_request',400)
-        if len(request.headers.getlist('authorization')) != 1:
-            return error('authentication_required',401)
         try:
+            if len(request.headers.getlist('authorization')) != 1:
+                raise AuthenticationRequired()
             session = access.authenticate(request.headers.get('authorization'))
         except AuthenticationRequired:
+            if not budget.reject(settings.loyalty_pos_total_requests):
+                return error('rate_limited',429)
             return error('authentication_required',401)
+        if not budget.allow(settings.loyalty_pos_total_requests):
+            return error('rate_limited',429)
         if not budget.allow(settings.loyalty_pos_session_requests, session):
             return error('rate_limited',429)
         # A GET must not carry a request body. Do not buffer attacker-controlled bodies.
@@ -166,7 +179,7 @@ def build_router(engine, settings):
             return error('level_discount_unavailable', 503)
         try:POSAccess.from_settings(settings)
         except ValueError:return error('level_discount_unavailable', 503)
-        if not budget.allow(settings.loyalty_pos_total_requests):return error('rate_limited', 429)
+        # No shared limit here: preflights carry no credentials and do no I/O.
         if sum(len(k) + len(v) for k, v in request.scope['headers']) > 8192 or len(request.url.path) > 200:
             return error('request_too_large', 431)
         requested = {h.strip().lower() for h in request.headers.get('access-control-request-headers', '').split(',') if h.strip()}
@@ -186,18 +199,20 @@ def build_router(engine, settings):
             access = POSAccess.from_settings(settings)
         except ValueError:
             return error('level_discount_unavailable', 503)
-        if not budget.allow(settings.loyalty_pos_total_requests):
-            return error('rate_limited', 429)
         if sum(len(k) + len(v) for k, v in request.scope['headers']) > 8192 or len(request.headers.get('authorization', '')) > 4096:
             return error('request_too_large', 431)
         if len(request.url.path) > 200 or len(request.scope.get('query_string', b'')) > 0:
             return error('invalid_request', 400)
-        if len(request.headers.getlist('authorization')) != 1:
-            return error('authentication_required', 401)
         try:
+            if len(request.headers.getlist('authorization')) != 1:
+                raise AuthenticationRequired()
             session_hash = access.authenticate(request.headers.get('authorization'))
         except AuthenticationRequired:
+            if not budget.reject(settings.loyalty_pos_total_requests):
+                return error('rate_limited', 429)
             return error('authentication_required', 401)
+        if not budget.allow(settings.loyalty_pos_total_requests):
+            return error('rate_limited', 429)
         if not budget.allow(settings.loyalty_pos_session_requests, session_hash):
             return error('rate_limited', 429)
         origin = request.headers.get('origin')

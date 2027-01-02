@@ -9,7 +9,7 @@ from datetime import timezone
 import json
 from .reward_policy import variant_ids
 from .domain import Policy, calculate, gid, cents, full_refund
-from .redemption import RedemptionError
+from .redemption import RedemptionError, conflict_error
 from .service import naive, canonical_evidence
 from .shopify_reader import Reader
 from ..inventory.shopify import shopify_graphql_request
@@ -232,7 +232,7 @@ class DiscountProvider:
             }''',{'query':'discount_code:'+row.code})
             conn=data['orders']
             if conn['pageInfo']['hasNextPage'] or len(conn['nodes'])>1:
-                raise RedemptionError('multiple_reward_orders_review')
+                raise conflict_error('multiple_reward_orders_review',[n.get('id') for n in conn['nodes'] if isinstance(n,dict)])
             if not conn['nodes']: return None
             order_id=gid('Order',conn['nodes'][0]['id'])
         reader=Reader(self.client,self.domain,self.token,request_limit=100)
@@ -244,13 +244,13 @@ class DiscountProvider:
           } }
         }''',{'id':order_id})
         extra=data['order'];apps=extra['discountApplications']
-        if gid('Order',extra['id'])!=order_id:raise RedemptionError('order_identity_mismatch')
+        if gid('Order',extra['id'])!=order_id:raise conflict_error('order_identity_mismatch',[order_id])
         if naive(extra['updatedAt']) != naive(order['updated_at']):
             raise RedemptionError('order_changed_retry')
         if apps['pageInfo']['hasNextPage'] or len(apps['nodes'])!=1 or apps['nodes'][0].get('code')!=row.code:
-            raise RedemptionError('reward_discount_conflict')
+            raise conflict_error('reward_discount_conflict',[order_id])
         if order['customer_id']!=row.customer_id or order['test']:
-            raise RedemptionError('order_identity_mismatch')
+            raise conflict_error('order_identity_mismatch',[order_id])
         observed_at=row.first_observed_at or naive()
         if getattr(self, 'observation', None):
             observed_at=await self.observation(dict(order_id=order_id,customer_id=order['customer_id'],code=row.code,canonical_order=order))

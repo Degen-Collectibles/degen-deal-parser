@@ -25,6 +25,9 @@
 .loyalty-page .history-points {text-align:right;flex-shrink:0}
 .loyalty-page .small {font-size:13px}.loyalty-page h2 {font-size:20px}
 .loyalty-page .technical {overflow-wrap:anywhere}
+.loyalty-page form.decision label.confirm {flex-direction:row;align-items:flex-start;gap:8px;flex-basis:100%}
+.loyalty-page form.decision input[type=checkbox] {width:auto;flex-shrink:0;margin-top:3px}
+.loyalty-page form.decision label {max-width:100%}
 @media (max-width:767.98px) {
  .loyalty-body .linear-mobile-topbar {margin:0;width:100%}
  .loyalty-page {padding:16px} .loyalty-page section {padding:14px}
@@ -38,6 +41,10 @@
 {% include '_linear_sidebar.html' %}
 <main class="linear-main"><div class="loyalty-page">
 <h1>POS loyalty</h1>
+{% if scan_alert and (can_correct or can_replay) %}<section class="alert" role="alert">
+<strong>{{ 'The Shopify order scan stopped with an error.' if scan_alert == 'review' else 'The Shopify order scan is more than an hour behind.' }}</strong>
+<p class="small">Last completed scan (UTC): {{ alert_scan.completed_through.strftime('%Y-%m-%d %H:%M') if alert_scan.completed_through else 'Never run' }}{% if alert_scan.reason %} · {{ display_reason(alert_scan.reason) }}{% endif %}.
+Purchases or refunds missed by Shopify notifications may not show up here until the scan catches up. Check that the loyalty worker is running and can reach Shopify.</p></section>{% endif %}
 <p>Earn 1 point per eligible dollar spent in store.</p>
 <p class="muted">Attach an existing customer in Shopify POS using email or phone. Use their Shopify customer ID to check points here.</p>
 <p class="muted">For a missing balance, confirm that the invited email and the in-store profile belong to the same customer. If two profiles match, pause and ask a manager. Do not create another profile or transfer points.</p>
@@ -68,6 +75,19 @@ I verified erasure and the confirmation email for #{{ item.customer }}.</label>
 <button type="submit">Look up</button>
 </form>
 {% if balance is not none %}<p class="balance">{{ balance }} points</p>{% endif %}
+{% if can_correct and holds %}<section class="alert"><h2>Customer merge holds</h2>
+<p>Shopify reported that these customer profiles were merged, so their rewards are paused. Releasing a hold lets that one customer use their points again. It does not combine or move points between profiles. Each profile is released separately.</p>
+<div class="orders">{% for hold in holds %}<article>
+<strong><a href="/loyalty?customer_id={{ display_id(hold.customer_id) }}">Customer #{{ display_id(hold.customer_id) }}</a></strong>
+{% if hold.others %}<p class="small">Merged with {% for other in hold.others %}customer #{{ display_id(other) }}{% if not loop.last %}, {% endif %}{% endfor %} · reported {{ hold.received_at.strftime('%Y-%m-%d %H:%M') }} UTC</p>{% endif %}
+<details><summary>Release hold for customer #{{ display_id(hold.customer_id) }}</summary>
+<p class="small">Orders paused only by this hold will be checked again automatically. Orders whose customer changed in the merge may still need their own review.</p>
+<form class="decision" method="post" action="/loyalty/release-identity-hold">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="request_key" value="{{ request_key }}-hold-{{ hold.id }}">
+<input type="hidden" name="account_id" value="{{ hold.id }}"><input type="hidden" name="hold_hash" value="{{ hold.token }}">
+<label>Hold case reference (no personal data) <input name="reference" pattern="[A-Za-z0-9_\-]{1,80}" maxlength="80" required></label>
+<label class="confirm"><input type="checkbox" name="attested" value="yes" required> I checked this merge in Shopify and confirm that customer #{{ display_id(hold.customer_id) }} may use the points on this account.</label>
+<button type="submit">Release merge hold</button></form></details></article>{% endfor %}</div></section>{% endif %}
 {% if (can_correct or can_replay) and rewards %}
 <section><h2>Reward redemptions</h2>
 <p>Pending rewards reserve points until the sale is verified. Verified partial refunds retain the reward debit and allow future rewards. Other evidence conflicts require review.</p>
@@ -98,6 +118,18 @@ I verified erasure and the confirmation email for #{{ item.customer }}.</label>
 </form>
 {% endif %}
 {% if can_correct and reward.state == 'review' and reward.debit_ledger_id and not reward.restore_ledger_id and not reward.manual_decision_hash %}
+{% if fully_refunded(reward) %}
+<p>Shopify shows order {{ display_id(reward.order_id) }} as fully refunded. You can give the {{ reward.points }} reward points back to the customer. The points earned on that order must be 0 first.</p>
+<form class="decision" method="post" action="/loyalty/rewards/adjudicate">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="redemption_id" value="{{ reward.id }}">
+<input type="hidden" name="evidence_hash" value="{{ reward_observation_hash(reward) }}">
+<input type="hidden" name="decision" value="restore">
+<label>Refund review reference <input name="reference" required maxlength="80" pattern="[A-Za-z0-9_\-]+"></label>
+<label class="confirm"><input type="checkbox" name="exception_verified" value="yes" required> I confirmed in Shopify that this sale was fully refunded and approve giving the reward points back.</label>
+<button type="submit" {% if gates %}disabled{% endif %}>Restore refunded reward points</button>
+</form>
+{% endif %}
 <form method="post" action="/loyalty/rewards/resolve">
 <input type="hidden" name="evidence_hash" value="{{ reward_evidence_hash(reward) }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -106,6 +138,26 @@ I verified erasure and the confirmation email for #{{ item.customer }}.</label>
 <label><input type="checkbox" name="debit_verified" value="yes" required> I reviewed the sale and refunds. Keep the existing reward debit; no points are restored.</label>
 <button type="submit">Resolve review and retain debit</button>
 </form>
+{% endif %}
+{% set conflict = conflict_details(reward) if can_correct else none %}
+{% if conflict %}
+{% if conflict[0] != reward.reason %}<p>{{ display_reason(conflict[0]) }}</p>{% endif %}
+<p>A Shopify order may have used this reward, but it could not be verified automatically. The {{ reward.points }} points stay on hold until you decide.
+{% if conflict[1] %}Possible match: {% for id in conflict[1] %}<a href="/loyalty?order_id={{ display_id(id) }}">order {{ display_id(id) }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
+{% if reward.expires_at > as_of %}<p class="small">You can decide after this reward code expires at {{ reward.expires_at.strftime('%H:%M') }} UTC.</p>
+{% else %}
+<p class="small">Look up the sale in Shopify first. This decision is final: the reward will not be checked again, even if the sale is refunded later.</p>
+<form class="decision" method="post" action="/loyalty/rewards/override">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="redemption_id" value="{{ reward.id }}">
+<input type="hidden" name="evidence_hash" value="{{ conflict_hash(reward) }}">
+<label>Decision <select name="decision" required><option value="">Choose…</option>
+<option value="forfeit" {% if gates %}disabled{% endif %}>Charge {{ reward.points }} points (the reward was used)</option>
+<option value="release">Give back {{ reward.points }} points (the reward was not used)</option></select></label>
+<label>Review reference <input name="reference" required maxlength="80" pattern="[A-Za-z0-9_\-]+"></label>
+<label class="confirm"><input type="checkbox" name="override_verified" value="yes" required> I checked in Shopify whether this reward was used and understand this decision is final.</label>
+<button type="submit">Apply final reward decision</button>
+</form>{% endif %}
 {% endif %}
 {% if can_correct and reward.state == 'review' and reward.reason == 'unused_code_requires_review' and not reward.debit_ledger_id %}
 <form method="post" action="/loyalty/rewards/release">
@@ -141,6 +193,25 @@ I verified erasure and the confirmation email for #{{ item.customer }}.</label>
 <label>Verified attachment time (UTC) <input name="attached_at" placeholder="YYYY-MM-DDTHH:MM:SSZ" maxlength="40" required></label>
 <label>Case reference (no contact data) <input name="reference" pattern="[A-Za-z0-9_-]{1,80}" maxlength="80" required></label>
 <button type="submit">Verify and queue check</button></form></details>{% endif %}
+{% set fix = resolutions.get(row.id) %}
+{% if fix %}<details><summary>Resolve review</summary>
+<p class="small">Choose the final points for this order and close the review. While an order is under review, the customer cannot use rewards. After you close it, the points stay fixed. If Shopify later reports a change such as a new refund, the order comes back for review.</p>
+{% if fix.account_hold %}<p class="small">Release this customer's merge hold before resolving the order.</p>
+{% elif fix.busy %}<p class="small">A Shopify check for this order is waiting or running. Reload this page after it finishes.</p>
+{% elif not fix.possible %}<p class="small">{{ limits.get(fix.limit, '') }} This change is larger than the 10,000 points allowed at once.</p>
+{% else %}
+{% if fix.limit %}<p class="small">{{ limits[fix.limit] }}</p>
+{% else %}<p class="small">Currently {{ row.posted_points }} posted. You can choose {{ fix.low }} to {{ fix.high }}. Spend on a resolved order does not count toward the customer's level.</p>{% endif %}
+{% if row.reason in ('attachment_outside_window','attachment_timing_unverified') and row.customer_id %}<p class="small">If you can prove when the customer was attached, verify the attachment timing above instead. Closing this review ends that option.</p>{% endif %}
+{% if gates and fix.high != fix.low or gates and fix.high != row.posted_points %}<p class="small">Points updates are paused, so you can only keep the current amount for now.</p>{% endif %}
+<form class="decision" method="post" action="/loyalty/resolve-review">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="request_key" value="{{ request_key }}-resolve-{{ row.id }}">
+<input type="hidden" name="entitlement_id" value="{{ row.id }}"><input type="hidden" name="expected_revision" value="{{ row.revision }}">
+<input type="hidden" name="evidence_hash" value="{{ evidence_hashes[row.id] }}">
+<label>Final points for this order <input type="number" name="target_points" min="{{ fix.low }}" max="{{ fix.high }}" step="1" required {% if fix.low == fix.high %}value="{{ fix.high }}" readonly{% endif %}></label>
+<label>Resolution reference (no personal data) <input name="reference" pattern="[A-Za-z0-9_\-]{1,80}" maxlength="80" required></label>
+<label class="confirm"><input type="checkbox" name="confirmed" value="yes" required> I reviewed this order and its refunds in Shopify and approve these final points.</label>
+<button type="submit">Resolve review and save points</button></form>{% endif %}</details>{% endif %}
 {% if row.account_id %}<details><summary>Correct points</summary>
 <p class="small">Records a compensating entry and pauses further changes to this order for administrator review.</p>
 <form method="post" action="/loyalty/correct">

@@ -9,7 +9,7 @@ import re
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
-from sqlalchemy import or_, text, update
+from sqlalchemy import and_, func, or_, text, update
 from sqlmodel import Session, select
 
 from . import member_codes
@@ -58,6 +58,46 @@ def _member_row(session, shop, customer):
     ).one()
 
 
+class StaleSession(ValueError):
+    """The session predates this member's latest closure."""
+
+
+def _revision(session, shop, customer):
+    value = session.exec(select(RewardsAppMember.session_revision).where(
+        RewardsAppMember.shop == shop, RewardsAppMember.customer == customer)).first()
+    return 0 if value is None else value
+
+
+def _closures(session, shop):
+    return int(session.exec(select(func.coalesce(func.sum(RewardsAppMember.session_revision), 0)).where(
+        RewardsAppMember.shop == shop)).one())
+
+
+def session_revision(engine, shop, customer):
+    with Session(engine) as session:
+        return _revision(session, shop, customer)
+
+
+def closure_count(engine, shop):
+    """Shop-wide and monotonic, so a sign-in can be dated before identity is known."""
+    with Session(engine) as session:
+        return _closures(session, shop)
+
+
+def revision_for_login(engine, shop, customer, started):
+    """Refuse to bind a sign-in that began before a closure to the newer revision."""
+    with Session(engine) as session:
+        revision = _revision(session, shop, customer)
+        if revision and _closures(session, shop) != started:
+            raise StaleSession()
+        return revision
+
+
+def _expect(session, shop, customer, expected):
+    if expected is not None and _revision(session, shop, customer) != expected:
+        raise StaleSession()
+
+
 def is_closed(engine, shop, customer):
     with Session(engine) as session:
         return session.exec(
@@ -82,7 +122,8 @@ def _check_order_holds(session, shop, gid, identification_only):
     holds = session.exec(select(order.status, order.reason, order.account_id, order.customer_id,
                                 order.identity_hold, order.manual_hold).where(
         order.shop == shop, or_(order.customer_id == gid, order.account_id == account_id),
-        or_(order.status.not_in(('eligible', 'excluded')), order.identity_hold, order.manual_hold),
+        or_(order.status.not_in(('eligible', 'excluded')), order.identity_hold,
+            and_(order.manual_hold, order.reason != 'review_resolved')),
     ).order_by(order.id).with_for_update(read=True)).all()
     if not identification_only:
         if holds:
@@ -106,7 +147,8 @@ def _check_order_holds(session, shop, gid, identification_only):
         raise IdentificationBlocked()
 
 
-def issue_member_code_if_open(engine, settings, shop, customer, *, identification_only: bool | None = None):
+def issue_member_code_if_open(engine, settings, shop, customer, *, identification_only: bool | None = None,
+                              expected_revision=None):
     """Verify account access and issue its code. Recheck the dashboard hold state before issuing a code."""
     gid = member_codes._customer(customer)
 
@@ -122,6 +164,7 @@ def issue_member_code_if_open(engine, settings, shop, customer, *, identificatio
         ).first()
         if closed_row is not None:
             return None
+        _expect(session, shop, customer, expected_revision)
         if identification_only is not None:
             _check_order_holds(session, shop, gid, identification_only)
         return member_codes.issue_in_session(session, settings, shop, customer)
@@ -140,7 +183,7 @@ def deletion_pending(engine, shop, customer):
         return _pending(session, shop, customer)
 
 
-def close_account(engine, shop, customer, *, request_deletion=False):
+def close_account(engine, shop, customer, *, request_deletion=False, expected_revision=None):
     """Close customer web access and revoke active member codes, cards, and links.
 
     Lock order matches wallet issuance (LoyaltyWalletEnrollment rows first,
@@ -174,6 +217,10 @@ def close_account(engine, shop, customer, *, request_deletion=False):
             .values(revoked_at=now)
         )
         member = _member_row(session, shop, customer)
+        if expected_revision is not None and expected_revision != member.session_revision:
+            raise StaleSession()
+        if member.deletion_requested_at is None or not member.session_revision:
+            member.session_revision += 1
         member.deletion_requested_at = member.deletion_requested_at or now
         session.add(member)
         if request_deletion:
@@ -184,16 +231,20 @@ def close_account(engine, shop, customer, *, request_deletion=False):
     _write_transaction(engine, work)
 
 
-def reopen_account(engine, shop, customer):
+def reopen_account(engine, shop, customer, *, expected_revision=None):
     """Reopen customer web access. Previously revoked codes/cards remain revoked."""
     member_codes._customer(customer)
 
     def work(session):
         if engine.dialect.name == 'postgresql':
             session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _lock_key(shop, customer)})
-        member = _member_row(session, shop, customer)
+        _expect(session, shop, customer, expected_revision)
         if _pending(session, shop, customer):
             raise ValueError('deletion_pending')
+        member = session.exec(select(RewardsAppMember).where(
+            RewardsAppMember.shop == shop, RewardsAppMember.customer == customer).with_for_update()).first()
+        if member is None:
+            return
         member.deletion_requested_at = None
         session.add(member)
 

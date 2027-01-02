@@ -75,7 +75,9 @@ async def loyalty_loop(stop_event,settings,store):
                         reason=str(exc) if isinstance(exc,Review) else 'reconciliation_fetch_failed'
                         try:await asyncio.to_thread(scanner.fail,scan,reason)
                         except LostLease:pass
-                        log.warning('loyalty reconciliation paused reason=%s',reason)
+                        behind=naive()-scan.start>timedelta(hours=1)
+                        log.log(logging.ERROR if behind else logging.WARNING,
+                                'loyalty reconciliation paused reason=%s behind=%s',reason,behind)
             except Exception:
                 # Fixed log text; provider exceptions may contain tokens or bodies.
                 log.error('loyalty cycle failed; durable backlog retained')

@@ -35,7 +35,7 @@ def build_router(engine, settings):
     @router.options(PATH, include_in_schema=False)
     async def preflight(request: Request):
         if gates(settings): return error('member_scan_unavailable')
-        if not budget.allow(settings.loyalty_pos_total_requests): return error('rate_limited')
+        # No shared limit here: preflights carry no credentials and do no I/O.
         requested = {h.strip().lower() for h in request.headers.get('access-control-request-headers', '').split(',') if h.strip()}
         if (request.headers.get('origin') not in SHOPIFY_ORIGINS
                 or request.headers.get('access-control-request-method') != 'POST'
@@ -49,12 +49,12 @@ def build_router(engine, settings):
         try:
             if gates(settings): raise MemberCodeError('member_scan_unavailable')
             access = POSAccess.from_settings(settings)
-            if not budget.allow(settings.loyalty_pos_total_requests): raise MemberCodeError('rate_limited')
             if sum(len(k) + len(v) for k, v in request.scope['headers']) > 8192:
                 raise MemberCodeError('request_too_large')
             if len(request.headers.getlist('authorization')) != 1:
                 raise AuthenticationRequired()
             session = access.authenticate(request.headers.get('authorization'))
+            if not budget.allow(settings.loyalty_pos_total_requests): raise MemberCodeError('rate_limited')
             # Wrong guesses spend the same per-session budget as real scans.
             if not budget.allow(settings.loyalty_pos_session_requests, session): raise MemberCodeError('rate_limited')
             origin = request.headers.get('origin')
@@ -76,6 +76,7 @@ def build_router(engine, settings):
             if customer is None: raise MemberCodeError('unknown_code')
             return response({'customer_id': customer})
         except AuthenticationRequired:
+            if not budget.reject(settings.loyalty_pos_total_requests): return error('rate_limited')
             return response({'error': 'authentication_required'}, 401)
         except MemberCodeError as exc:
             return error(str(exc))
