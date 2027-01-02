@@ -205,6 +205,10 @@ def relevant(session, user, job, now):
         return False
     if job.kind in PILOT_ALERTS and get_settings().team_mobile_pilot_user_id != user.id:
         return False
+    if job.kind == "pilot_message" and not get_settings().team_mobile_messages:
+        return False
+    if job.kind == "pilot_swap" and not get_settings().team_mobile_swaps:
+        return False
     if job.screen == "schedule" and not has_permission(session, user, "page.schedule"):
         return False
     if job.screen == "hours" and not has_permission(session, user, "page.hours"):
@@ -218,6 +222,12 @@ def relevant(session, user, job, now):
         )
     ):
         return False
+    if job.kind == "team_message":
+        from .messaging import relevant as message_relevant
+        return message_relevant(session, user, job.guard)
+    if job.kind == "shift_swap":
+        from .shift_swaps import relevant as swap_relevant
+        return swap_relevant(session, user, job.guard)
     if job.kind == "arrival":
         delivery = session.get(Delivery, int(job.guard.split(":")[0]))
         return (
@@ -317,14 +327,14 @@ def dispatch(session, job_id, now, sender):
     session.commit()
 
 
-def tick():
+def tick(messages_only=False):
     from ..routers.team import _portal_now
     from .mobile_transport import send
 
     cfg = get_settings()
     if not (cfg.employee_portal_enabled and cfg.team_mobile_enabled):
         return
-    if cfg.team_mobile_reminders:
+    if cfg.team_mobile_reminders and not messages_only:
         with managed_session() as session:
             ids = session.exec(select(User.id).where(User.is_active == True)).all()
         for uid in ids:
@@ -344,7 +354,7 @@ def tick():
         with managed_session() as session:
             ids = session.exec(
                 select(Push.id)
-                .where(Push.state == "pending", Push.due <= utcnow())
+                .where(Push.state == "pending", Push.due <= utcnow(), Push.kind.in_(("team_message", "pilot_message", "pilot_swap")) if messages_only else True)
                 .order_by(Push.due)
                 .limit(100)
             ).all()
@@ -354,12 +364,19 @@ def tick():
 
 
 async def mobile_loop(stop):
+    loop = asyncio.get_running_loop()
+    full_check = 0
     while not stop.is_set():
+        settings = get_settings()
+        quick = settings.team_mobile_messages and settings.team_mobile_push
+        messages_only = quick and loop.time() < full_check
         try:
-            await asyncio.to_thread(tick)
+            if not messages_only:
+                full_check = loop.time() + 45
+            await asyncio.to_thread(tick, messages_only)
         except Exception as exc:  # noqa: BLE001 - isolate delivery failures and redact provider details
             log.error("Mobile alert worker failed (%s)", type(exc).__name__)
         try:
-            await asyncio.wait_for(stop.wait(), timeout=45)
+            await asyncio.wait_for(stop.wait(), timeout=3 if quick else 45)
         except TimeoutError:
             pass

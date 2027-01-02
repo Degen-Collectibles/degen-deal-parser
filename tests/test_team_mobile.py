@@ -621,6 +621,9 @@ def test_pilot_on_one_phone_receipts_and_payloads(env, monkeypatch):
     from app.team import mobile_transport
     from app.team.mobile import PILOT_ALERTS
 
+    monkeypatch.setattr(get_settings(), "team_mobile_messages", True)
+    monkeypatch.setattr(get_settings(), "team_mobile_swaps", True)
+
     session, _ = env
     monkeypatch.setattr(get_settings(), "team_mobile_pilot_user_id", 3)
     monkeypatch.setenv("OPS_APNS_ENV", "production")
@@ -653,6 +656,8 @@ def test_pilot_on_one_phone_receipts_and_payloads(env, monkeypatch):
             body = json.loads(req.call_args.kwargs["content"])
             assert body["aps"]["alert"]["body"] == "Test · " + label
             assert body["screen"] == screen and body["pilotReceipt"] == row.guard
+            if kind in {"pilot_message", "pilot_swap"}:
+                assert body["view"] == ("messages" if kind == "pilot_message" else "swaps")
         assert owner.get("pilot/status").json()["tests"][0]["state"] == "accepted"
         assert owner.post("pilot/opened", json=receipt).is_success
         assert owner.post("pilot/opened", json=receipt).is_success
@@ -661,7 +666,7 @@ def test_pilot_on_one_phone_receipts_and_payloads(env, monkeypatch):
     assert owner.get("dashboard").json()["data"]["inbox"] == before
     for model in (Delivery, ShiftEntry, ClockifyTimeEntry):
         assert not session.exec(select(model)).all()
-    assert len(session.exec(select(Push)).all()) == 4
+    assert len(session.exec(select(Push)).all()) == len(PILOT_ALERTS)
 
 
 def test_pilot_limit_and_stop(env, monkeypatch):
