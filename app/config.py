@@ -392,6 +392,9 @@ class Settings(BaseSettings):
     team_mobile_enabled: bool = Field(default=False, alias="TEAM_MOBILE_ENABLED")
     # An owner pilot takes priority over a stale rollout flag. Neither is open by default.
     team_mobile_pilot_user_id: int = Field(default=0, ge=0, alias="TEAM_MOBILE_PILOT_USER_ID")
+    team_mobile_messages: bool = Field(default=False, alias="TEAM_MOBILE_MESSAGES")
+    team_mobile_agent: bool = Field(default=False, alias="TEAM_MOBILE_AGENT")
+    team_mobile_swaps: bool = Field(default=False, alias="TEAM_MOBILE_SWAPS")
     team_mobile_all_staff: bool = Field(default=False, alias="TEAM_MOBILE_ALL_STAFF")
 
     def mobile_allowed_for(self, user_id: int | None) -> bool:

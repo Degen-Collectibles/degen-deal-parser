@@ -74,6 +74,8 @@ PILOT_ALERTS = {
     "pilot_change": ("Shift changed", "schedule"),
     "pilot_clock": ("Clock-out reminder", "hours"),
     "pilot_shipment": ("Incoming shipment", "shipments"),
+    "pilot_message": ("New message", "inbox"),
+    "pilot_swap": ("Shift swap", "schedule"),
 }
 
 

@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from secrets import token_hex
 from typing import Annotated, Literal
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, SecretStr
@@ -17,7 +18,7 @@ from ..config import get_settings
 from ..csrf import issue_token, require_csrf
 from ..db import get_session
 from ..models import AuditLog, SupplyRequest, TimeOffRequest, User, utcnow
-from ..team import mobile_pilot
+from ..team import messaging, mobile_agent, mobile_pilot, shift_swaps
 from ..team.mobile import (
     PILOT_ALERTS,
     Delivery,
@@ -33,8 +34,8 @@ from ..team.mobile import (
     receiving_lead,
     shifts,
 )
-from ..team.mobile_alerts import PROVIDER_ERRORS, screen
 from ..team.mobile_access import mobile_tool_allowed
+from ..team.mobile_alerts import PROVIDER_ERRORS, screen
 from ..team.mobile_tools import directory
 from ..team.pii import encrypt_pii
 from ..team.team_notifications import notify_employee
@@ -64,6 +65,32 @@ def staff(request: Request, session: Database):
 
 
 CurrentStaff = Annotated[User, Depends(staff)]
+
+
+def swap_access(user: CurrentStaff, session: Database):
+    if not get_settings().team_mobile_swaps:
+        raise HTTPException(404)
+    if not shift_swaps.can_see(session, user):
+        raise HTTPException(403)
+    return user
+
+
+SwapStaff = Annotated[User, Depends(swap_access)]
+
+
+@router.get("/swaps")
+def swap_board(user: SwapStaff, session: Database):
+    return shift_swaps.Roster(session, user, team._portal_now()).view()
+
+
+@router.post("/swaps", dependencies=protected)
+def propose_swap(form: shift_swaps.Proposal, user: SwapStaff, session: Database):
+    return shift_swaps.propose(session, user, team._portal_now(), form)
+
+
+@router.post("/swaps/{key}", dependencies=protected)
+def respond_to_swap(key: int, form: shift_swaps.Decision, user: SwapStaff, session: Database):
+    return shift_swaps.decide(session, user, team._portal_now(), key, form.action)
 
 
 @router.get("/session")
@@ -249,6 +276,14 @@ def dashboard(request: Request, user: CurrentStaff, session: Database):
     actions, requests, inbox, queue, people = [], [], [], [], []
     cache = {}
     lead = receiving_lead(session, user)
+    if get_settings().team_mobile_agent and user.role in messaging.ROLES:
+        actions.append("agent")
+        if manager_agent_enabled(user):
+            actions.append("managerAgent")
+    if "inbox" in pages and messaging.allowed(session, user):
+        actions.append("messages")
+    if get_settings().team_mobile_swaps and "schedule" in pages and shift_swaps.can_see(session, user):
+        actions.append("swaps")
     if eligible(session, user):
         pages.append("shipments")
     if lead:
@@ -369,6 +404,7 @@ def dashboard(request: Request, user: CurrentStaff, session: Database):
             "queue": queue,
             "requests": requests,
             "tools": tools,
+            "messageUnread": messaging.unread(session, 0, user.id) if "messages" in actions else 0,
             "shifts": roster,
             "unconfirmedShifts": sorted(uncertain, key=lambda row: row["day"]),
             "pushIssue": push_issue,
@@ -692,7 +728,7 @@ async def decide_request(
 
 class TestAlert(BaseModel):
     model_config = {"extra": "forbid"}
-    kind: Literal["pilot_upcoming", "pilot_change", "pilot_clock", "pilot_shipment"]
+    kind: Literal["pilot_upcoming", "pilot_change", "pilot_clock", "pilot_shipment", "pilot_message", "pilot_swap"]
 
 
 class Receipt(BaseModel):
@@ -717,6 +753,10 @@ def send_test(form: TestAlert, phone: PilotPhone, session: Database, user: Curre
     from ..rate_limit import check
 
     label, target = PILOT_ALERTS[form.kind]
+    if form.kind == "pilot_message" and not messaging.allowed(session, user):
+        raise HTTPException(403)
+    if form.kind == "pilot_swap" and not get_settings().team_mobile_swaps:
+        raise HTTPException(403)
     if target in ("schedule", "hours") and not has_permission(session, user, "page." + target):
         raise HTTPException(403)
     if not check("ops-phone-test:" + str(user.id), max_requests=10, window_seconds=600):
@@ -814,9 +854,40 @@ TestAccount = Annotated[mobile_pilot.TestTeam, Depends(test_team)]
 sandbox = APIRouter(prefix="/pilot/roles/{role}")
 
 
+def practice(account: TestAccount):
+    from ..team.mobile_practice import Practice
+
+    return Practice(account)
+
+
+@sandbox.get("/swaps")
+def preview_swaps(account: TestAccount):
+    return practice(account).view()
+
+
+@sandbox.post("/swaps", dependencies=protected)
+def preview_offer(form: shift_swaps.Proposal, account: TestAccount):
+    return practice(account).propose(form)
+
+
+@sandbox.post("/swaps/{key}", dependencies=protected)
+def preview_decide(key: int, form: shift_swaps.Decision, account: TestAccount):
+    return practice(account).decide(key, form.action)
+
+
 @sandbox.get("/dashboard")
 def test_dashboard(account: TestAccount):
-    return account.dashboard(team._nav_context(account.session, account.actor))
+    result = account.dashboard(team._nav_context(account.session, account.actor))
+    data = result["data"]
+    if get_settings().team_mobile_swaps and "schedule" in data["pages"] and account.allowed("page.schedule"):
+        data["actions"].append("swaps")
+        data["shifts"] = practice(account).mine
+    if get_settings().team_mobile_agent:
+        data["actions"].append("agent")
+    if get_settings().team_mobile_messages and "inbox" in data["pages"] and account.allowed("page.announcements"):
+        data["actions"].append("messages")
+        data["messageUnread"] = messaging.unread(account.session, account.accounts[account.role].owner_id, account.actor.id)
+    return result
 
 
 @sandbox.get("/queue/{kind}")
@@ -862,5 +933,127 @@ def test_supply(form: Supply, account: TestAccount, item_id: int | None = None):
 def test_cancel(kind: RequestKind, item_id: int, account: TestAccount):
     return account.request(kind, item_id=item_id)
 
+
+def manager_agent_enabled(user):
+    if not get_settings().team_mobile_agent:
+        return False
+    from .tiktok_listing_assistant import manager_chat_enabled
+
+    return manager_chat_enabled(user)
+
+
+def agent_manager(user: CurrentStaff):
+    if not manager_agent_enabled(user):
+        raise HTTPException(403)
+    return user
+
+
+ManagerAgent = Annotated[User, Depends(agent_manager)]
+
+
+@router.post("/agent/help", dependencies=protected)
+def team_answers(form: mobile_agent.Question, user: CurrentStaff, session: Database):
+    return mobile_agent.help_answer(session, user, form, team._portal_now())
+
+
+@sandbox.post("/agent/help", dependencies=protected)
+def preview_answers(form: mobile_agent.Question, account: TestAccount):
+    sample = account.dashboard(team._nav_context(account.session, account.actor))[
+        "data"
+    ]
+    if get_settings().team_mobile_swaps and "schedule" in sample["pages"] and account.allowed("page.schedule"):
+        sample["board"] = practice(account)
+        sample["shifts"] = sample["board"].mine
+    return mobile_agent.help_answer(
+        account.session, account.actor, form, account.now, sample=sample
+    )
+
+
+@router.get("/agent")
+def agent_history(user: ManagerAgent, session: Database):
+    from ..tiktok import shop_chat
+
+    return {"ok": True, "rows": shop_chat.conversations(session, user.id, user)}
+
+
+def agent_result(state):
+    return {
+        "ok": True,
+        "version": state["version"],
+        "turns": [
+            {"question": turn["question"], "answer": turn["answer"]}
+            for turn in state["turns"]
+        ],
+    }
+
+
+@router.get("/agent/{key}")
+def open_agent(key: UUID, user: ManagerAgent, session: Database):
+    from ..tiktok import shop_chat
+
+    state = shop_chat.transcript(session, user.id, key)
+    shop_chat.check_access(state, user)
+    if not state["turns"]:
+        raise HTTPException(404, "Conversation unavailable.")
+    return agent_result(state)
+
+
+class AgentTurn(BaseModel):
+    conversation: UUID
+    request_id: UUID
+    version: int = Field(ge=0)
+    message: str = Field(min_length=1, max_length=3500)
+
+
+@router.post("/agent/ask", dependencies=protected)
+def ask_agent(form: AgentTurn, user: ManagerAgent, session: Database):
+    from ..tiktok import shop_chat
+
+    # Restrict phone turns to existing read-only tools. Never accept client-selected tools.
+    tools = shop_chat.MANAGER_TOOLS - {"inventory", "products", "prepare_draft"}
+    turn = shop_chat.Turn(**form.model_dump())
+    return agent_result(
+        shop_chat.respond(session, user.id, turn, user=user, narrow_to=tools)
+    )
+
+
+def chat_session(user: CurrentStaff, session: Database):
+    return messaging.enabled(session, user)
+
+
+def test_chat(account: TestAccount):
+    return messaging.Chat.sandbox(account)
+
+
+def install_messages(target, context):
+    dependency = Depends(context)
+
+    @target.get("/messages")
+    def chat_index(chat=dependency):
+        return chat.index()
+
+    @target.get("/messages/status")
+    def message_status(chat=dependency):
+        return {"ok": True, "unread": messaging.unread(chat.s, chat.space, chat.uid)}
+
+    @target.get("/messages/{room}")
+    def history(room: str, before: int | None = None, chat=dependency):
+        return chat.history(room, before)
+
+    @target.post("/messages/send", dependencies=protected)
+    def send_message(form: messaging.Send, chat=dependency):
+        return chat.send(form)
+
+    @target.post("/messages/{room}/read", dependencies=protected)
+    def seen(room: str, form: messaging.Seen, chat=dependency):
+        return chat.seen(room, form.through)
+
+    @target.post("/messages/{room}/leave", dependencies=protected)
+    def leave(room: str, chat=dependency):
+        return chat.leave(room)
+
+
+install_messages(router, chat_session)
+install_messages(sandbox, test_chat)
 
 router.include_router(sandbox)

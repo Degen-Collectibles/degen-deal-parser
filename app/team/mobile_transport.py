@@ -21,7 +21,16 @@ BODY = "You have a team update. Open the app for details."
 def content(job):
     if job.kind in PILOT_ALERTS:
         label, target = PILOT_ALERTS[job.kind]
-        return f"Test · {label}", {"screen": target, "pilotReceipt": job.guard}
+        route = {"screen": target, "pilotReceipt": job.guard}
+        if job.kind == "pilot_message":
+            route["view"] = "messages"
+        if job.kind == "pilot_swap":
+            route["view"] = "swaps"
+        return f"Test · {label}", route
+    if job.kind == "team_message":
+        return "New message in Degen Ops", {"screen": "inbox", "view": "messages", "room": job.guard.partition(":")[0]}
+    if job.kind == "shift_swap":
+        return BODY, {"screen": "schedule", "view": "swaps"}
     return BODY, {"screen": job.screen}
 
 
